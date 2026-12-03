@@ -32,6 +32,7 @@ def test_cli_rules_list():
     assert "engineering-standards" in result.stdout
     assert "language" in result.stdout
     assert "github-cicd" in result.stdout
+    assert "ui-text-management" in result.stdout
 
 
 def test_cli_dry_run(tmp_path: Path):
@@ -83,6 +84,7 @@ def test_cli_init_full(tmp_path: Path, mocker):
     assert "<!-- ag-init:rule:github-cicd:start -->" in content
     assert "<!-- ag-init:rule:project-profile:start -->" in content
     assert "<!-- ag-init:rule:toolkit-integration:start -->" in content
+    assert "<!-- ag-init:rule:ui-text-management:start -->" in content
 
     # Verify .gitignore
     gitignore = target / ".gitignore"
@@ -190,6 +192,7 @@ def test_cli_update_workspace_mocked(tmp_path: Path, mocker):
     assert "<!-- ag-init:rule:github-cicd:start -->" in content
     assert "<!-- ag-init:rule:project-profile:start -->" in content
     assert "<!-- ag-init:rule:toolkit-integration:start -->" in content
+    assert "<!-- ag-init:rule:ui-text-management:start -->" in content
 
 
 def test_cli_update_self_dry_run():

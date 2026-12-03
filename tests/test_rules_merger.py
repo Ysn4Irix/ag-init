@@ -13,6 +13,7 @@ def test_rule_registry_builtins():
     assert "github-cicd" in ids
     assert "project-profile" in ids
     assert "toolkit-integration" in ids
+    assert "ui-text-management" in ids
 
     lang_rule = registry.get_rule("language")
     assert lang_rule is not None
@@ -33,6 +34,12 @@ def test_rule_registry_builtins():
     assert toolkit_rule is not None
     assert toolkit_rule.default is True
     assert "Precedence" in toolkit_rule.content
+
+    ui_text_rule = registry.get_rule("ui-text-management")
+    assert ui_text_rule is not None
+    assert ui_text_rule.category == "localization"
+    assert ui_text_rule.default is True
+    assert "UI Text Management" in ui_text_rule.content
 
 
 def test_custom_rule_loading(tmp_path: Path):
