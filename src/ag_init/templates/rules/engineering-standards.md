@@ -25,7 +25,7 @@ description: Project-wide engineering standards, code quality, UI/UX accessibili
 2. Inspect the affected areas.
 3. For substantial work, write a short plan in `docs/plans/{task-slug}.md`.
 4. Implement in focused, coherent changes.
-5. Verify (§ 5), update docs (§ 11), and report (§ 13).
+5. Verify (§ 5), update docs (§ 12), and report (§ 14).
 
 - Keep changes in scope. No unrelated cleanup, reformatting, or drive-by fixes; report them as follow-ups instead.
 - Keep compatibility with existing data, interfaces, and integrations unless a breaking change is requested.
@@ -71,31 +71,38 @@ These rules apply to every subagent (AG Kit `/orchestrate`, `/coordinate`, Antig
 - **Badges (stricter than antislop R-09):** do not use badges, pills, chips, or colored or rounded label containers for metadata, technology or framework names, feature descriptions, or informational labels. Render these as plain or secondary text. Badges are allowed only for dynamic status, alerts, and counts; chips only for real interactions such as selectable filters. Do not create badge variants for decoration. When unsure, use plain text.
 - **Reviews:** report decorative badges and other UI slop as numbered findings. Remove them only inside the current task scope or after the user approves the findings (antislop "After" mode).
 
-## 8. Error Handling & Reliability
+## 8. UI Design Preview
+
+- Before implementing major UI changes (such as net-new pages or complex layouts), create a Generative UI artifact to visualize and preview the proposed design (or an HTML/ASCII wireframe preview if Generative UI artifacts are unavailable in the active runtime).
+- Review the preview before proceeding with implementation.
+- Refine the design based on feedback and approval.
+- Do not use this requirement for minor UI fixes or simple styling adjustments.
+
+## 9. Error Handling & Reliability
 
 - Handle errors explicitly; never swallow meaningful failures.
 - Show users actionable messages without sensitive details.
 - Follow the project's logging conventions (structured where supported) and never log credentials, tokens, or personal data.
 - Handle cancellation, timeouts, retries, and cleanup. Never retry non-idempotent operations in a way that can duplicate them.
 
-## 9. Dependencies & Configuration
+## 10. Dependencies & Configuration
 
 - Prefer existing dependencies and platform capabilities. Add a dependency only after checking its maintenance, license, security record, and size or runtime cost, and give the reason in the report.
 - Use the Project Profile's package manager and lockfile. Never edit lockfiles by hand. Make no unrequested upgrades.
 - Document every new environment variable in `.env.example`.
 
-## 10. Performance
+## 11. Performance
 
 - Avoid unnecessary renders, requests, queries, and heavy dependencies. Paginate, cache, batch, and lazy-load where real usage calls for it.
 - Measure before adding complex optimizations.
 
-## 11. Documentation
+## 12. Documentation
 
 - Keep docs in sync with implemented behavior. Never describe planned work as implemented.
 - Update setup, usage, configuration, and troubleshooting docs when the change affects them. Record non-obvious decisions.
 - Follow the File Locations table for where files go.
 
-## 12. Definition of Done
+## 13. Definition of Done
 
 As applicable, the work:
 - is implemented as requested, with existing behavior and data compatibility preserved;
@@ -105,7 +112,7 @@ As applicable, the work:
 - leaves no unintended files, debug output, or unrelated changes;
 - has its limitations and assumptions disclosed.
 
-## 13. Completion Report
+## 14. Completion Report
 
 End implementation work with:
 - **Implemented:** what changed and why.

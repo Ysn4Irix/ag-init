@@ -28,7 +28,7 @@ When instructions conflict, apply the first that matches:
 - **Language (replaces AG Kit `universal-rules` › Language Handling).** See § Language.
 - **Design direction (reconciles AG Kit `design-rules` with antislop R-37).** See the Design Direction Protocol below.
 - **Badges (tightens antislop R-09).** See § 7. This project allows fewer badges than antislop does.
-- **File locations (extends § 11).** See the File Locations table below.
+- **File locations (extends § 12).** See the File Locations table below.
 - **Final checks.** AG Kit `checklist.py` is required before a release or deploy, or when the user asks for final checks. For everyday tasks, the project's own checks (see § Project Profile) are enough.
 
 ### Intake Protocol
