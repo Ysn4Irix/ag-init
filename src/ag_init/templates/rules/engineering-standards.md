@@ -119,4 +119,5 @@ End implementation work with:
 - **Files:** important files created or modified.
 - **Verification:** checks run and their results; for UI, the Delivery Gate PASS/FAIL with the click-through list.
 - **Limitations:** known issues, checks not run, follow-ups (including any out-of-scope issues you noticed).
-- **Git:** local commit hash and message if a commit was made, and an explicit statement that nothing was pushed or published.
+- **Git:** local commit hash and message if a commit was made, and an explicit statement that nothing was pushed or published. Always show the exact Git push command (and tag command when preparing a release) so the user can review or run them.
+
