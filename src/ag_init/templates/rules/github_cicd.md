@@ -47,7 +47,7 @@ Local commits and local repository maintenance need no approval. These need expl
 - Creating GitHub releases, publishing packages, deploying.
 - Writing MCP configuration outside the repo (for example `node .agents/hooks/sync-mcp.mjs --apply`).
 
-### Tagging & Release Pushes
+### Tagging & Pushes to `main`
 - Never push commits or tags without explicit user authorization.
-- Whenever the user authorizes pushing commits for a release or versioned change on `main` (per the SemVer table above), update the project version and `CHANGELOG.md`, commit, create an appropriate SemVer tag (`MAJOR.MINOR.PATCH`), and push both commits and tags.
-- Always show the exact commands executed (or the exact push/tag commands to review) in the completion report.
+- Whenever the user authorizes pushing commits to `main`, automatically determine the next SemVer version (`vMAJOR.MINOR.PATCH`) from the changes since the last tag (per the SemVer table above; use `PATCH` when only docs, tests, CI, or refactors changed), update the project version and `CHANGELOG.md` when applicable, commit, create the `vMAJOR.MINOR.PATCH` tag, and push both `main` and the tag.
+- Always show the exact commands executed (or the exact push and tag commands to review) in the completion report.
