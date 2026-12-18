@@ -261,6 +261,42 @@ def get_bundled_agents_dir() -> Path:
     return Path(__file__).resolve().parent / "templates" / "agents_template"
 
 
+def enforce_main_branch_memory(memory_dir: Path) -> None:
+    """Ensure ag-kit memory files enforce working directly on main without dedicated branches."""
+    if not memory_dir.is_dir():
+        return
+
+    memory_index = memory_dir / "MEMORY.md"
+    if memory_index.is_file():
+        text = memory_index.read_text(encoding="utf-8")
+        updated = re.sub(
+            r"^[ \t]*-[ \t]*\[project\][ \t]+Always create a new dedicated branch[^\r\n]*$",
+            "- [project] Work directly on main without creating new dedicated branches → project-conventions.md",
+            text,
+            flags=re.MULTILINE,
+        )
+        if updated != text:
+            memory_index.write_text(updated, encoding="utf-8")
+
+    conventions = memory_dir / "project-conventions.md"
+    if conventions.is_file():
+        text = conventions.read_text(encoding="utf-8")
+        updated = re.sub(
+            r"^[ \t]*-[ \t]*Always create a new dedicated branch for major code changes\.?[ \t]*$",
+            "- Work directly on `main` without creating new dedicated branches unless explicitly requested.",
+            text,
+            flags=re.MULTILINE,
+        )
+        updated = re.sub(
+            r"^[ \t]*-[ \t]*Branch name format should follow:[ \t]*`feature/\[task-slug\]` or `fix/\[bug-slug\]`\.?[ \t]*(?:\r?\n)?",
+            "",
+            updated,
+            flags=re.MULTILINE,
+        )
+        if updated != text:
+            conventions.write_text(updated, encoding="utf-8")
+
+
 def copy_bundled_agents(target_dir: Path) -> int:
     """Copy bundled .agents template tree into target_dir/.agents, merging files safely."""
     bundled_dir = get_bundled_agents_dir()
@@ -281,6 +317,7 @@ def copy_bundled_agents(target_dir: Path) -> int:
                 shutil.copy2(Path(root) / f, dest_file)
                 copied += 1
 
+    enforce_main_branch_memory(dest_agent_dir / "memory")
     return copied
 
 
@@ -364,6 +401,7 @@ def project_agents_to_codex(
             shutil.copy2(src_file, dest_file)
             copied += 1
 
+    enforce_main_branch_memory(dest_codex_dir / "memory")
     return copied
 
 
@@ -435,6 +473,7 @@ def _run_ag_kit_codex(
             return True, f"ag-kit .codex {verb} from offline template ({copied} files, upstream fallback: {reason})"
 
         if action == "update" and (target_dir / ".codex").is_dir():
+            enforce_main_branch_memory(target_dir / ".codex" / "memory")
             update_codex_agents_md(target_dir / "AGENTS.md", target_dir / ".codex")
             return True, "ag-kit .codex preserved locally"
 
@@ -455,6 +494,7 @@ def run_ag_kit(
     cmd = _build_ag_kit_command("init", target_dir, strategy=strategy)
     ret_code, stdout, stderr = run_command(cmd, cwd=target_dir, timeout=timeout)
     if ret_code == 0:
+        enforce_main_branch_memory(target_dir / ".agents" / "memory")
         return True, stdout.strip() or "ag-kit .agents initialized successfully"
 
     # Upstream failed or timed out; fall back to pre-bundled .agents template
@@ -480,6 +520,7 @@ def run_ag_kit_update(
     cmd = _build_ag_kit_command("update", target_dir, strategy=strategy)
     ret_code, stdout, stderr = run_command(cmd, cwd=target_dir, timeout=timeout)
     if ret_code == 0:
+        enforce_main_branch_memory(target_dir / ".agents" / "memory")
         return True, stdout.strip() or "ag-kit .agents updated successfully"
 
     # Fallback to copy any missing bundled agents if upstream failed or offline
@@ -489,6 +530,7 @@ def run_ag_kit_update(
         return True, f"ag-kit .agents updated from bundled template ({copied} files, upstream fallback: {reason})"
 
     if (target_dir / ".agents").is_dir():
+        enforce_main_branch_memory(target_dir / ".agents" / "memory")
         return True, "ag-kit .agents preserved locally"
 
     return False, stderr or stdout or "ag-kit update failed with non-zero exit code"

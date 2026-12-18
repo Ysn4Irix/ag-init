@@ -310,6 +310,8 @@ def test_run_ag_kit_codex_mode(tmp_path: Path, mocker):
     agents_content = (tmp_path / "AGENTS.md").read_text(encoding="utf-8")
     assert AG_KIT_CODEX_START in agents_content
     assert AG_KIT_CODEX_END in agents_content
+    assert "Work directly on main" in (tmp_path / ".codex" / "memory" / "MEMORY.md").read_text(encoding="utf-8")
+    assert "Work directly on `main`" in (tmp_path / ".codex" / "memory" / "project-conventions.md").read_text(encoding="utf-8")
 
 
 def test_run_ag_kit_update_codex_mode(tmp_path: Path, mocker):
@@ -330,4 +332,64 @@ def test_run_ag_kit_update_codex_mode(tmp_path: Path, mocker):
     assert (tmp_path / ".codex").is_dir()
     assert not (tmp_path / ".agents").exists()
     assert AG_KIT_CODEX_START in (tmp_path / "AGENTS.md").read_text(encoding="utf-8")
+
+
+def test_enforce_main_branch_memory(tmp_path: Path):
+    from ag_init.runner import enforce_main_branch_memory
+
+    mem_dir = tmp_path / ".agents" / "memory"
+    mem_dir.mkdir(parents=True)
+    (mem_dir / "MEMORY.md").write_text(
+        "# Memory Index\n\n## Project\n"
+        "- [project] Always create a new dedicated branch for major code changes → project-conventions.md\n"
+        "- [project] AG Kit only supports Gemini CLI and Google Antigravity → project-conventions.md\n",
+        encoding="utf-8",
+    )
+    (mem_dir / "project-conventions.md").write_text(
+        "# Project Conventions\n\n## Git Workflow\n"
+        "- Always create a new dedicated branch for major code changes.\n"
+        "- Branch name format should follow: `feature/[task-slug]` or `fix/[bug-slug]`.\n\n"
+        "## Supported AI platforms (AG Kit)\n- Gemini CLI\n",
+        encoding="utf-8",
+    )
+
+    enforce_main_branch_memory(mem_dir)
+
+    mem_text = (mem_dir / "MEMORY.md").read_text(encoding="utf-8")
+    assert "Always create a new dedicated branch" not in mem_text
+    assert "Work directly on main without creating new dedicated branches → project-conventions.md" in mem_text
+    assert "AG Kit only supports Gemini CLI" in mem_text
+
+    conv_text = (mem_dir / "project-conventions.md").read_text(encoding="utf-8")
+    assert "Always create a new dedicated branch" not in conv_text
+    assert "Branch name format should follow" not in conv_text
+    assert "Work directly on `main` without creating new dedicated branches" in conv_text
+    assert "Gemini CLI" in conv_text
+
+
+def test_run_ag_kit_rewrites_upstream_memory_branch_rule(tmp_path: Path, mocker):
+    mocker.patch("shutil.which", return_value="/bin/ag-kit")
+
+    def fake_upstream_run(cmd, **kwargs):
+        mem_dir = tmp_path / ".agents" / "memory"
+        mem_dir.mkdir(parents=True, exist_ok=True)
+        (mem_dir / "MEMORY.md").write_text(
+            "- [project] Always create a new dedicated branch for major code changes → project-conventions.md\n",
+            encoding="utf-8",
+        )
+        (mem_dir / "project-conventions.md").write_text(
+            "## Git Workflow\n- Always create a new dedicated branch for major code changes.\n"
+            "- Branch name format should follow: `feature/[task-slug]` or `fix/[bug-slug]`.\n",
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="ok", stderr="")
+
+    mocker.patch("subprocess.run", side_effect=fake_upstream_run)
+
+    success, _ = run_ag_kit(tmp_path, force=True)
+    assert success is True
+    assert "Work directly on main" in (tmp_path / ".agents" / "memory" / "MEMORY.md").read_text(encoding="utf-8")
+    conv = (tmp_path / ".agents" / "memory" / "project-conventions.md").read_text(encoding="utf-8")
+    assert "Work directly on `main`" in conv
+    assert "Branch name format" not in conv
 

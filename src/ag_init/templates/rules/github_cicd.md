@@ -26,7 +26,7 @@ Never commit secrets. Never bypass, skip, or weaken failing checks. Never releas
 ### Commits
 - Use Conventional Commits (`feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `chore:`, `ci:`; append `!` for breaking changes).
 - Commit locally after a task passes verification. Each commit is one logical change, and no commit has failing checks unless the user asks for a WIP commit.
-- Prefer a local branch (`feat/<slug>`, `fix/<slug>`) for multi-step work.
+- Work directly on `main` without creating new dedicated branches unless explicitly requested by the user.
 - Never amend, rebase, or squash commits that may already exist on a remote.
 
 ### Versioning (SemVer)
