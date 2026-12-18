@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -16,6 +17,7 @@ ANTISLOP_POINTER_START = "<!-- antislop:start -->"
 ANTISLOP_POINTER_END = "<!-- antislop:end -->"
 AG_KIT_CODEX_START = "<!-- ag-kit:codex:start -->"
 AG_KIT_CODEX_END = "<!-- ag-kit:codex:end -->"
+AG_KIT_GITHUB_TARBALL_URL = "https://github.com/vudovn/ag-kit/archive/refs/heads/main.tar.gz"
 
 _CODEX_SKIP_FILES = {
     "antigravity.json",
@@ -440,11 +442,96 @@ def copy_bundled_codex(target_dir: Path, strategy: str = "merge") -> int:
 
 
 def _build_ag_kit_command(action: str, project_dir: Path, strategy: str) -> List[str]:
-    """Build ag-kit CLI command preferring global binary and falling back to npx."""
+    """Build ag-kit CLI command preferring npx @latest so stale global installs are avoided."""
     args = [action, "--force", "--quiet", "--no-backup", "-p", str(project_dir.resolve()), "--strategy", strategy]
+    if shutil.which("npx") is not None:
+        return ["npx", "--yes", "@vudovn/ag-kit@latest"] + args
     if shutil.which("ag-kit") is not None:
         return ["ag-kit"] + args
-    return ["npx", "--yes", "@vudovn/ag-kit"] + args
+    return ["npx", "--yes", "@vudovn/ag-kit@latest"] + args
+
+
+def extract_agents_from_tarball(
+    tgz_path: Path,
+    dest_agents_dir: Path,
+    strategy: str = "merge",
+) -> int:
+    """Extract */.agents/* files from an upstream ag-kit GitHub archive into dest_agents_dir."""
+    copied = 0
+    dest_agents_dir.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(tgz_path, "r:gz") as tar:
+        for member in tar.getmembers():
+            marker = "/.agents/"
+            idx = member.name.find(marker)
+            if idx == -1:
+                continue
+            rel_path = member.name[idx + len(marker):]
+            if not rel_path or ".." in rel_path.split("/") or rel_path.startswith("/"):
+                continue
+            dest_path = dest_agents_dir / rel_path
+            if member.isdir():
+                dest_path.mkdir(parents=True, exist_ok=True)
+            elif member.isfile():
+                if dest_path.exists() and strategy != "replace":
+                    continue
+                dest_path.parent.mkdir(parents=True, exist_ok=True)
+                extracted = tar.extractfile(member)
+                if extracted is not None:
+                    with open(dest_path, "wb") as out:
+                        out.write(extracted.read())
+                    copied += 1
+
+    enforce_main_branch_memory(dest_agents_dir / "memory")
+    return copied
+
+
+def download_github_agents_tree(
+    dest_agents_dir: Path,
+    strategy: str = "merge",
+    timeout: int = 20,
+    url: str = AG_KIT_GITHUB_TARBALL_URL,
+) -> int:
+    """Download the latest .agents/ tree directly from the official vudovn/ag-kit GitHub main branch."""
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tgz_path = Path(tmp_dir) / "ag-kit-main.tar.gz"
+        req = urllib.request.Request(url, headers={"User-Agent": "ag-init"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp, open(tgz_path, "wb") as out:
+                shutil.copyfileobj(resp, out)
+        except Exception:
+            return 0
+        return extract_agents_from_tarball(tgz_path, dest_agents_dir, strategy=strategy)
+
+
+def sync_bundled_agents_template(
+    timeout: int = 20,
+    url: str = AG_KIT_GITHUB_TARBALL_URL,
+) -> int:
+    """Refresh bundled templates/agents_template from the official vudovn/ag-kit GitHub repo."""
+    bundled_dir = get_bundled_agents_dir()
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        staged_agents = Path(tmp_dir) / ".agents"
+        count = download_github_agents_tree(staged_agents, strategy="replace", timeout=timeout, url=url)
+        if count == 0 or not staged_agents.is_dir():
+            return 0
+
+        preserve_reports: Optional[Path] = None
+        existing_reports = bundled_dir / ".ag-kit" / "reports"
+        if existing_reports.is_dir():
+            preserve_reports = Path(tmp_dir) / "preserved_reports"
+            shutil.copytree(existing_reports, preserve_reports)
+
+        if bundled_dir.exists():
+            shutil.rmtree(bundled_dir)
+        shutil.copytree(staged_agents, bundled_dir)
+
+        if preserve_reports is not None:
+            dest_reports = bundled_dir / ".ag-kit" / "reports"
+            dest_reports.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(preserve_reports, dest_reports)
+
+        enforce_main_branch_memory(bundled_dir / "memory")
+        return count
 
 
 def _run_ag_kit_codex(
@@ -457,15 +544,21 @@ def _run_ag_kit_codex(
     verb = "initialized" if action == "init" else "updated"
     with tempfile.TemporaryDirectory() as tmp_dir:
         staging_dir = Path(tmp_dir)
+        staged_agents = staging_dir / ".agents"
         # Always stage with `init` because staging_dir has no prior .agents/ tree
         cmd = _build_ag_kit_command("init", staging_dir, strategy="replace")
         ret_code, stdout, stderr = run_command(cmd, cwd=staging_dir, timeout=timeout)
 
-        staged_agents = staging_dir / ".agents"
         if ret_code == 0 and staged_agents.is_dir():
             copied = project_agents_to_codex(staged_agents, target_dir, strategy=strategy)
             update_codex_agents_md(target_dir / "AGENTS.md", target_dir / ".codex")
             return True, f"ag-kit .codex {verb} successfully ({copied} files)"
+
+        gh_count = download_github_agents_tree(staged_agents, strategy="replace", timeout=min(timeout, 20))
+        if gh_count > 0 and staged_agents.is_dir():
+            copied = project_agents_to_codex(staged_agents, target_dir, strategy=strategy)
+            update_codex_agents_md(target_dir / "AGENTS.md", target_dir / ".codex")
+            return True, f"ag-kit .codex {verb} from github.com/vudovn/ag-kit ({copied} files)"
 
         copied = copy_bundled_codex(target_dir, strategy=strategy)
         if copied > 0:
@@ -480,6 +573,40 @@ def _run_ag_kit_codex(
         return False, stderr or stdout or f"ag-kit {action} failed for codex projection"
 
 
+def _execute_ag_kit_antigravity(
+    action: str,
+    target_dir: Path,
+    strategy: str = "merge",
+    timeout: int = 35,
+) -> Tuple[bool, str]:
+    """Run upstream ag-kit for .agents/, falling back to GitHub main archive then bundled template."""
+    verb = "initialized" if action == "init" else "updated"
+    cmd = _build_ag_kit_command(action, target_dir, strategy=strategy)
+    ret_code, stdout, stderr = run_command(cmd, cwd=target_dir, timeout=timeout)
+    if ret_code == 0:
+        enforce_main_branch_memory(target_dir / ".agents" / "memory")
+        return True, stdout.strip() or f"ag-kit .agents {verb} successfully"
+
+    gh_count = download_github_agents_tree(
+        target_dir / ".agents",
+        strategy=strategy,
+        timeout=min(timeout, 20),
+    )
+    if gh_count > 0:
+        return True, f"ag-kit .agents {verb} from github.com/vudovn/ag-kit ({gh_count} files)"
+
+    copied = copy_bundled_agents(target_dir)
+    if copied > 0:
+        reason = (stderr or stdout or "network timeout").strip()[:80]
+        return True, f"ag-kit .agents {verb} from offline template ({copied} files, upstream fallback: {reason})"
+
+    if action == "update" and (target_dir / ".agents").is_dir():
+        enforce_main_branch_memory(target_dir / ".agents" / "memory")
+        return True, "ag-kit .agents preserved locally"
+
+    return False, stderr or stdout or f"ag-kit {action} failed with non-zero exit code"
+
+
 def run_ag_kit(
     target_dir: Path,
     force: bool = True,
@@ -487,23 +614,10 @@ def run_ag_kit(
     timeout: int = 35,
     codex: bool = False,
 ) -> Tuple[bool, str]:
-    """Execute `ag-kit init` with quiet flags, falling back gracefully to bundled template if offline/stuck."""
+    """Execute `ag-kit init` with @latest/GitHub fallback, preserving offline resilience."""
     if codex:
         return _run_ag_kit_codex("init", target_dir, strategy=strategy, timeout=timeout)
-
-    cmd = _build_ag_kit_command("init", target_dir, strategy=strategy)
-    ret_code, stdout, stderr = run_command(cmd, cwd=target_dir, timeout=timeout)
-    if ret_code == 0:
-        enforce_main_branch_memory(target_dir / ".agents" / "memory")
-        return True, stdout.strip() or "ag-kit .agents initialized successfully"
-
-    # Upstream failed or timed out; fall back to pre-bundled .agents template
-    copied = copy_bundled_agents(target_dir)
-    if copied > 0:
-        reason = (stderr or stdout or "network timeout").strip()[:80]
-        return True, f"ag-kit .agents initialized from offline template ({copied} files, upstream fallback: {reason})"
-
-    return False, stderr or stdout or "ag-kit init failed with non-zero exit code"
+    return _execute_ag_kit_antigravity("init", target_dir, strategy=strategy, timeout=timeout)
 
 
 def run_ag_kit_update(
@@ -513,25 +627,30 @@ def run_ag_kit_update(
     timeout: int = 35,
     codex: bool = False,
 ) -> Tuple[bool, str]:
-    """Execute `ag-kit update` with quiet flags, preserving local changes and falling back if offline."""
+    """Execute `ag-kit update` with @latest/GitHub fallback, preserving local changes."""
     if codex:
         return _run_ag_kit_codex("update", target_dir, strategy=strategy, timeout=timeout)
+    return _execute_ag_kit_antigravity("update", target_dir, strategy=strategy, timeout=timeout)
 
-    cmd = _build_ag_kit_command("update", target_dir, strategy=strategy)
-    ret_code, stdout, stderr = run_command(cmd, cwd=target_dir, timeout=timeout)
-    if ret_code == 0:
-        enforce_main_branch_memory(target_dir / ".agents" / "memory")
-        return True, stdout.strip() or "ag-kit .agents updated successfully"
 
-    # Fallback to copy any missing bundled agents if upstream failed or offline
-    copied = copy_bundled_agents(target_dir)
-    if copied > 0:
-        reason = (stderr or stdout or "network timeout").strip()[:80]
-        return True, f"ag-kit .agents updated from bundled template ({copied} files, upstream fallback: {reason})"
+def install_ag_kit_without_node(
+    target_dir: Path,
+    strategy: str = "merge",
+    codex: bool = False,
+) -> Tuple[int, str]:
+    """Install ag-kit from GitHub main archive or bundled template when Node/npx is unavailable."""
+    if codex:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            staged_agents = Path(tmp_dir) / ".agents"
+            gh_count = download_github_agents_tree(staged_agents, strategy="replace")
+            if gh_count > 0 and staged_agents.is_dir():
+                copied = project_agents_to_codex(staged_agents, target_dir, strategy=strategy)
+                update_codex_agents_md(target_dir / "AGENTS.md", target_dir / ".codex")
+                return copied, "github.com/vudovn/ag-kit"
+        return copy_bundled_codex(target_dir, strategy=strategy), "offline template"
 
-    if (target_dir / ".agents").is_dir():
-        enforce_main_branch_memory(target_dir / ".agents" / "memory")
-        return True, "ag-kit .agents preserved locally"
-
-    return False, stderr or stdout or "ag-kit update failed with non-zero exit code"
+    gh_count = download_github_agents_tree(target_dir / ".agents", strategy=strategy)
+    if gh_count > 0:
+        return gh_count, "github.com/vudovn/ag-kit"
+    return copy_bundled_agents(target_dir), "offline template"
 

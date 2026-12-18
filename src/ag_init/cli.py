@@ -33,6 +33,7 @@ from ag_init.runner import (
     copy_bundled_agents,
     copy_bundled_codex,
     copy_bundled_skills,
+    install_ag_kit_without_node,
     run_ag_kit,
     run_ag_kit_update,
     run_antislop,
@@ -282,12 +283,9 @@ def main(
                 else:
                     console.print(f"  [yellow][!] ag-kit non-zero exit: {msg.strip()}[/yellow]")
             else:
-                if codex:
-                    copied = copy_bundled_codex(target_dir)
-                else:
-                    copied = copy_bundled_agents(target_dir)
+                copied, source_label = install_ag_kit_without_node(target_dir, codex=codex)
                 if copied > 0:
-                    console.print(f"  [green][+][/green] ag-kit: {runtime_subdir} initialized from offline template ({copied} files)")
+                    console.print(f"  [green][+][/green] ag-kit: {runtime_subdir} initialized from {source_label} ({copied} files)")
                 else:
                     console.print("  [yellow][>] Skipping ag-kit init due to missing Node/npx environment[/yellow]")
         else:

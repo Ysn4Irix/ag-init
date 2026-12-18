@@ -128,8 +128,8 @@ def test_run_antislop_total_failure(tmp_path: Path, mocker):
     assert "Failed to install antislop skills" in msg
 
 
-def test_run_ag_kit_global(tmp_path: Path, mocker):
-    mocker.patch("shutil.which", return_value="/usr/local/bin/ag-kit")
+def test_run_ag_kit_global_when_npx_absent(tmp_path: Path, mocker):
+    mocker.patch("shutil.which", side_effect=lambda cmd: "/usr/local/bin/ag-kit" if cmd == "ag-kit" else None)
     mock_run = mocker.patch("subprocess.run")
     mock_run.return_value = subprocess.CompletedProcess(
         args=[],
@@ -143,8 +143,8 @@ def test_run_ag_kit_global(tmp_path: Path, mocker):
     assert mock_run.call_args[0][0][0] == "ag-kit"
 
 
-def test_run_ag_kit_fallback_npx(tmp_path: Path, mocker):
-    mocker.patch("shutil.which", return_value=None)
+def test_run_ag_kit_prefers_npx_latest(tmp_path: Path, mocker):
+    mocker.patch("shutil.which", side_effect=lambda cmd: f"/bin/{cmd}")
     mock_run = mocker.patch("subprocess.run")
     mock_run.return_value = subprocess.CompletedProcess(
         args=[],
@@ -156,7 +156,7 @@ def test_run_ag_kit_fallback_npx(tmp_path: Path, mocker):
     success, msg = run_ag_kit(tmp_path, force=True)
     assert success is True
     assert mock_run.call_args[0][0][0] == "npx"
-    assert mock_run.call_args[0][0][2] == "@vudovn/ag-kit"
+    assert mock_run.call_args[0][0][2] == "@vudovn/ag-kit@latest"
 
 
 def test_copy_bundled_agents(tmp_path: Path):
@@ -170,6 +170,7 @@ def test_copy_bundled_agents(tmp_path: Path):
 
 def test_run_ag_kit_fallback_to_bundled_on_error(tmp_path: Path, mocker):
     mocker.patch("shutil.which", return_value=None)
+    mocker.patch("ag_init.runner.download_github_agents_tree", return_value=0)
     mock_run = mocker.patch("subprocess.run")
     mock_run.return_value = subprocess.CompletedProcess(
         args=[],
@@ -194,8 +195,8 @@ def test_run_command_timeout(tmp_path: Path, mocker):
     assert "timed out after 1 seconds" in stderr
 
 
-def test_run_ag_kit_update_global(tmp_path: Path, mocker):
-    mocker.patch("shutil.which", return_value="/bin/ag-kit")
+def test_run_ag_kit_update_global_when_npx_absent(tmp_path: Path, mocker):
+    mocker.patch("shutil.which", side_effect=lambda cmd: "/bin/ag-kit" if cmd == "ag-kit" else None)
     mock_run = mocker.patch("subprocess.run")
     mock_run.return_value = subprocess.CompletedProcess(
         args=[],
@@ -210,7 +211,7 @@ def test_run_ag_kit_update_global(tmp_path: Path, mocker):
     assert "update" in mock_run.call_args[0][0]
 
 
-def test_run_ag_kit_update_fallback_npx(tmp_path: Path, mocker):
+def test_run_ag_kit_update_prefers_npx_latest(tmp_path: Path, mocker):
     mocker.patch("shutil.which", return_value=None)
     mock_run = mocker.patch("subprocess.run")
     mock_run.return_value = subprocess.CompletedProcess(
@@ -223,12 +224,13 @@ def test_run_ag_kit_update_fallback_npx(tmp_path: Path, mocker):
     success, msg = run_ag_kit_update(tmp_path)
     assert success is True
     assert mock_run.call_args[0][0][0] == "npx"
-    assert mock_run.call_args[0][0][2] == "@vudovn/ag-kit"
+    assert mock_run.call_args[0][0][2] == "@vudovn/ag-kit@latest"
     assert "update" in mock_run.call_args[0][0]
 
 
 def test_run_ag_kit_update_fallback_bundled(tmp_path: Path, mocker):
     mocker.patch("shutil.which", return_value=None)
+    mocker.patch("ag_init.runner.download_github_agents_tree", return_value=0)
     mock_run = mocker.patch("subprocess.run")
     mock_run.return_value = subprocess.CompletedProcess(
         args=[],
@@ -291,6 +293,7 @@ def test_run_ag_kit_codex_mode(tmp_path: Path, mocker):
     from ag_init.runner import AG_KIT_CODEX_END, AG_KIT_CODEX_START
 
     mocker.patch("shutil.which", return_value=None)
+    mocker.patch("ag_init.runner.download_github_agents_tree", return_value=0)
     mock_run = mocker.patch("subprocess.run")
     mock_run.return_value = subprocess.CompletedProcess(
         args=[],
@@ -318,6 +321,7 @@ def test_run_ag_kit_update_codex_mode(tmp_path: Path, mocker):
     from ag_init.runner import AG_KIT_CODEX_START
 
     mocker.patch("shutil.which", return_value=None)
+    mocker.patch("ag_init.runner.download_github_agents_tree", return_value=0)
     mock_run = mocker.patch("subprocess.run")
     mock_run.return_value = subprocess.CompletedProcess(
         args=[],
@@ -392,4 +396,44 @@ def test_run_ag_kit_rewrites_upstream_memory_branch_rule(tmp_path: Path, mocker)
     conv = (tmp_path / ".agents" / "memory" / "project-conventions.md").read_text(encoding="utf-8")
     assert "Work directly on `main`" in conv
     assert "Branch name format" not in conv
+
+
+def test_extract_agents_from_tarball_and_github_fallback(tmp_path: Path, mocker):
+    from ag_init.runner import extract_agents_from_tarball
+
+    tgz_path = tmp_path / "ag-kit-main.tar.gz"
+    with tarfile.open(tgz_path, "w:gz") as tar:
+        files = {
+            "ag-kit-main/.agents/VERSION": b"2099.1.1",
+            "ag-kit-main/.agents/memory/MEMORY.md": (
+                b"- [project] Always create a new dedicated branch for major code changes -> project-conventions.md\n"
+            ),
+            "ag-kit-main/.agents/rules/core-protocol.md": b"# Core\n",
+            "ag-kit-main/README.md": b"Ignored root file",
+        }
+        for name, data in files.items():
+            info = tarfile.TarInfo(name=name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+
+    dest_agents = tmp_path / "proj" / ".agents"
+    count = extract_agents_from_tarball(tgz_path, dest_agents, strategy="replace")
+    assert count == 3
+    assert (dest_agents / "VERSION").read_text(encoding="utf-8") == "2099.1.1"
+    assert "Work directly on main" in (dest_agents / "memory" / "MEMORY.md").read_text(encoding="utf-8")
+    assert not (tmp_path / "proj" / "README.md").exists()
+
+    # Verify run_ag_kit falls back to GitHub archive before offline template
+    mocker.patch("shutil.which", return_value=None)
+    mocker.patch("subprocess.run", return_value=subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="npx error"))
+
+    def fake_urlopen(req, timeout=20):
+        return open(tgz_path, "rb")
+
+    mocker.patch("urllib.request.urlopen", side_effect=fake_urlopen)
+    proj2 = tmp_path / "proj_gh"
+    success, msg = run_ag_kit(proj2, force=True)
+    assert success is True
+    assert "github.com/vudovn/ag-kit" in msg
+    assert (proj2 / ".agents" / "VERSION").read_text(encoding="utf-8") == "2099.1.1"
 

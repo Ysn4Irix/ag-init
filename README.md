@@ -154,4 +154,5 @@ This project adheres to strict version control and automated release standards:
   - `fix:`, `docs:`, `refactor:`, `test:` bump **PATCH**
   - `BREAKING CHANGE:` bumps **MAJOR**
 - **Automated Releases**: Pushing a tag `v*.*.*` automatically triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), building wheels/sdist and publishing a tagged GitHub Release with changelog and build artifacts.
+- **Upstream `ag-kit` Sync**: [`sync-ag-kit.yml`](.github/workflows/sync-ag-kit.yml) runs daily (or manually) via [`scripts/sync_ag_kit.py`](scripts/sync_ag_kit.py) to keep bundled `templates/agents_template/` synced with `github.com/vudovn/ag-kit` (`main`), while `ag-init` resolves `@vudovn/ag-kit@latest` (with direct GitHub `main` archive fallback) at runtime.
 - **Remote Policy**: Changes are committed locally. Pushes or publishing to remotes require explicit authorization.
