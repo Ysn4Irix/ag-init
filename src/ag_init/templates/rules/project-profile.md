@@ -3,17 +3,17 @@ id: project-profile
 name: Project Profile
 category: devops
 default: true
-description: Project Profile for the project
+description: Project Profile for the project (managed from .ag-init/config.yaml)
 ---
 ## Project Profile
 
-<!-- Fill in during project setup. Keep it accurate when commands or the stack change. Detect values from the repository; never guess. -->
+<!-- User-owned values live in .ag-init/config.yaml under `project_profile:`. Filled-in values are preserved across init, update, and `rules sync`. -->
 
-- **Purpose:** TBD
-- **Stack / runtime:** TBD
-- **Package manager:** TBD (use only this one; never mix lockfiles)
-- **Commands:** install `TBD` · dev `TBD` · test `TBD` · lint `TBD` · typecheck `TBD` · format `TBD` · build `TBD`
-- **Environment:** variables are documented in `.env.example`; real values live in an untracked `.env`
-- **Key directories:** TBD
-- **Deployment target:** TBD
-- **Dev OS / shell:** Windows · PowerShell (follow AG Kit `powershell-windows` conventions; avoid bash-only syntax in scripts and docs unless CI runs it)
+- **Purpose:** {profile_purpose}
+- **Stack / runtime:** {profile_stack}
+- **Package manager:** {profile_package_manager}
+- **Commands:** {profile_commands}
+- **Environment:** {profile_environment}
+- **Key directories:** {profile_key_directories}
+- **Deployment target:** {profile_deployment_target}
+- **Dev OS / shell:** {profile_dev_os_shell}

@@ -11,7 +11,10 @@ import tempfile
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
+
+from ag_init.fs_ops import PathSafetyError, normalize_rel_path, sha256_bytes
+from ag_init.registry import RegistryError, is_downgrade, verify_integrity
 
 ANTISLOP_POINTER_START = "<!-- antislop:start -->"
 ANTISLOP_POINTER_END = "<!-- antislop:end -->"
@@ -653,4 +656,431 @@ def install_ag_kit_without_node(
     if gh_count > 0:
         return gh_count, "github.com/vudovn/ag-kit"
     return copy_bundled_agents(target_dir), "offline template"
+
+
+# ---------------------------------------------------------------------------
+# P0/P1 Safe staging helpers (never mutate target_dir directly)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class StagedPackage:
+    """Result of staging a package away from the target project directory."""
+
+    package_id: str
+    ok: bool
+    source: str  # "npm" | "github" | "bundled" | "local" | "skipped" | "error"
+    version: str = "unknown"
+    integrity: Optional[str] = None
+    files: Dict[str, bytes] = field(default_factory=dict)  # rel_path under target root -> bytes
+    skills: List[str] = field(default_factory=list)
+    warnings: List[str] = field(default_factory=list)
+    error: Optional[str] = None
+
+
+def _validate_tar_member(member: tarfile.TarInfo) -> None:
+    """Reject symlinks, hardlinks, devices, FIFOs, absolute paths, and traversal entries."""
+    if member.issym() or member.islnk():
+        raise PathSafetyError(f"Unsafe archive link entry rejected: {member.name}")
+    if member.isdev() or member.ischr() or member.isblk() or member.isfifo():
+        raise PathSafetyError(f"Unsafe archive special file rejected: {member.name}")
+    raw = member.name.replace("\\", "/")
+    if raw.startswith("/") or (len(raw) >= 2 and raw[1] == ":"):
+        raise PathSafetyError(f"Unsafe absolute archive path rejected: {member.name}")
+    if ".." in raw.split("/"):
+        raise PathSafetyError(f"Unsafe archive path traversal rejected: {member.name}")
+
+
+def read_safe_tar_members(
+    tgz_path: Path,
+    *,
+    expected_integrity: Optional[str] = None,
+    label: str = "archive",
+) -> List[Tuple[str, bytes]]:
+    """Validate integrity and extract safe regular files from a .tar.gz archive."""
+    raw_archive = tgz_path.read_bytes()
+    verify_integrity(raw_archive, expected_integrity, label=label)
+    extracted: List[Tuple[str, bytes]] = []
+    with tarfile.open(tgz_path, "r:gz") as tar:
+        for member in tar.getmembers():
+            _validate_tar_member(member)
+            if not member.isfile():
+                continue
+            handle = tar.extractfile(member)
+            if handle is None:
+                continue
+            extracted.append((member.name.replace("\\", "/"), handle.read()))
+    return extracted
+
+
+def _read_dir_files(root: Path, dest_prefix: str) -> Dict[str, bytes]:
+    collected: Dict[str, bytes] = {}
+    if not root.is_dir():
+        return collected
+    for dirpath, _dirnames, filenames in os.walk(root):
+        for fname in sorted(filenames):
+            src = Path(dirpath) / fname
+            rel = src.relative_to(root).as_posix()
+            norm = normalize_rel_path(f"{dest_prefix}/{rel}" if dest_prefix else rel)
+            collected[norm] = src.read_bytes()
+    return collected
+
+
+def _detect_version_from_files(files: Dict[str, bytes], fallback: str = "unknown") -> str:
+    for candidate in (
+        ".agents/VERSION",
+        ".agents/skills/antislop/VERSION",
+        ".agents/.ag-kit/manifest.json",
+    ):
+        raw = files.get(candidate)
+        if not raw:
+            continue
+        text = raw.decode("utf-8", errors="replace").strip()
+        if candidate.endswith(".json"):
+            try:
+                import json as _json
+
+                data = _json.loads(text)
+                if isinstance(data, dict) and data.get("version"):
+                    return str(data["version"])
+            except Exception:
+                pass
+        elif text:
+            return text.splitlines()[0].strip()
+    return fallback
+
+
+def adapt_memory_bytes_for_runtimes(
+    rel_path: str,
+    raw_bytes: bytes,
+    *,
+    runtimes: Sequence[str],
+    git_policy: str = "preserve",
+) -> bytes:
+    """Apply local runtime & git-policy adaptations cleanly outside the upstream snapshot."""
+    name = Path(rel_path).name
+    if name not in ("MEMORY.md", "project-conventions.md"):
+        return raw_bytes
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw_bytes
+
+    # Normalize CRLF line endings temporarily for reliable multiline regex matching, preserving original EOL style.
+    had_crlf = "\r\n" in text
+    updated = text.replace("\r\n", "\n")
+    # Remove contradictory single-platform claim when Codex or multi-runtime is configured.
+    if "codex" in runtimes or len(set(runtimes)) > 1:
+        rt_label = ", ".join(
+            {"antigravity": "Google Antigravity", "gemini": "Gemini CLI", "codex": "OpenAI Codex"}.get(r, r)
+            for r in runtimes
+        )
+        if name == "MEMORY.md":
+            updated = re.sub(
+                r"^[ \t]*-[ \t]*\[project\][ \t]+AG Kit only supports Gemini CLI and Google Antigravity[^\n]*$",
+                f"- [project] Workspace configured via ag-init for: {rt_label} → project-conventions.md",
+                updated,
+                flags=re.MULTILINE,
+            )
+        elif name == "project-conventions.md":
+            updated = re.sub(
+                r"^[ \t]*-[ \t]*AG Kit \*\*only supports Gemini CLI and Google Antigravity\*\*\.?[ \t]*$",
+                f"- This workspace is configured via `ag-init` for: {rt_label} (shared `.agents/skills/`).",
+                updated,
+                flags=re.MULTILINE,
+            )
+            updated = re.sub(
+                r"^[ \t]*-[ \t]*Copy on the website, docs, FAQ, README, and marketing should describe AG Kit as a toolkit for Gemini CLI / Antigravity-style agent setups\.?[ \t]*$",
+                "- Reference the runtimes actually configured in `.ag-init/config.yaml`.",
+                updated,
+                flags=re.MULTILINE,
+            )
+
+    # Respect user git_policy: only rewrite when explicitly main-only
+    if git_policy == "main-only":
+        if name == "MEMORY.md":
+            updated = re.sub(
+                r"^[ \t]*-[ \t]*\[project\][ \t]+Always create a new dedicated branch[^\n]*$",
+                "- [project] Work directly on main without creating new dedicated branches → project-conventions.md",
+                updated,
+                flags=re.MULTILINE,
+            )
+        elif name == "project-conventions.md":
+            updated = re.sub(
+                r"^[ \t]*-[ \t]*Always create a new dedicated branch for major code changes\.?[ \t]*$",
+                "- Work directly on `main` without creating new dedicated branches unless explicitly requested.",
+                updated,
+                flags=re.MULTILINE,
+            )
+            updated = re.sub(
+                r"^[ \t]*-[ \t]*Branch name format should follow:[ \t]*`feature/\[task-slug\]` or `fix/\[bug-slug\]`\.?[ \t]*(?:\n)?",
+                "",
+                updated,
+                flags=re.MULTILINE,
+            )
+
+    if had_crlf:
+        updated = updated.replace("\n", "\r\n")
+    return updated.encode("utf-8") if updated != text else raw_bytes
+
+
+def stage_antislop(
+    *,
+    dest_skills_rel: str = ".agents/skills",
+    skip_upstream: bool = False,
+    timeout: int = 20,
+    expected_integrity: Optional[str] = None,
+    installed_version: Optional[str] = None,
+    pinned_version: Optional[str] = None,
+) -> StagedPackage:
+    """Stage antislop-ai skills strictly outside the target directory."""
+    pkg_spec = f"antislop-ai@{pinned_version}" if pinned_version and pinned_version != "latest" else "antislop-ai"
+    warnings: List[str] = []
+
+    if not skip_upstream and shutil.which("npm") is not None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            ret, _stdout, stderr = run_command(
+                ["npm", "pack", pkg_spec, "--pack-destination", str(tmp_path)],
+                timeout=timeout,
+            )
+            tgz_files = list(tmp_path.glob("antislop-ai-*.tgz")) if ret == 0 else []
+            if tgz_files:
+                try:
+                    tgz = tgz_files[0]
+                    raw_bytes = tgz.read_bytes()
+                    digest = f"sha256:{sha256_bytes(raw_bytes)}"
+                    members = read_safe_tar_members(tgz, expected_integrity=expected_integrity, label=pkg_spec)
+                    files: Dict[str, bytes] = {}
+                    skills_set: set[str] = set()
+                    for member_name, data in members:
+                        if member_name.startswith("package/skills/"):
+                            rel = member_name[len("package/skills/"):]
+                            norm = normalize_rel_path(f"{dest_skills_rel}/{rel}")
+                            files[norm] = data
+                            skills_set.add(rel.split("/")[0])
+                    version = _detect_version_from_files(files, fallback="npm")
+                    if version == "npm":
+                        m = re.search(r"antislop-ai-([^/]+)\.tgz$", tgz.name)
+                        if m:
+                            version = m.group(1)
+                    if files:
+                        return StagedPackage(
+                            package_id="antislop-ai",
+                            ok=True,
+                            source="npm",
+                            version=version,
+                            integrity=digest,
+                            files=files,
+                            skills=sorted(skills_set),
+                            warnings=warnings,
+                        )
+                except (PathSafetyError, RegistryError, tarfile.TarError, OSError) as exc:
+                    return StagedPackage(
+                        package_id="antislop-ai",
+                        ok=False,
+                        source="error",
+                        error=f"Unsafe or invalid antislop-ai archive: {exc}",
+                    )
+            else:
+                warnings.append(f"npm pack failed for {pkg_spec}; falling back to bundled templates.")
+    elif not skip_upstream:
+        warnings.append("npm not available; falling back to bundled antislop templates.")
+
+    bundled_dir = get_bundled_skills_dir()
+    if not bundled_dir.is_dir():
+        return StagedPackage(
+            package_id="antislop-ai",
+            ok=False,
+            source="error",
+            error="Bundled antislop templates are missing.",
+            warnings=warnings,
+        )
+
+    files = _read_dir_files(bundled_dir, dest_skills_rel)
+    skills = sorted(d.name for d in bundled_dir.iterdir() if d.is_dir())
+    bundle_ver = _detect_version_from_files(files, fallback="bundled")
+    if installed_version and is_downgrade(installed_version, bundle_ver):
+        warnings.append(
+            f"Refusing to downgrade antislop-ai from {installed_version} to older bundle {bundle_ver}; preserving installed files."
+        )
+        return StagedPackage(
+            package_id="antislop-ai",
+            ok=True,
+            source="preserved",
+            version=installed_version,
+            files={},
+            skills=skills,
+            warnings=warnings,
+        )
+    return StagedPackage(
+        package_id="antislop-ai",
+        ok=True,
+        source="bundled",
+        version=bundle_ver,
+        files=files,
+        skills=skills,
+        warnings=warnings,
+    )
+
+
+def stage_ag_kit(
+    *,
+    runtimes: Sequence[str] = ("antigravity",),
+    git_policy: str = "preserve",
+    skip_upstream: bool = False,
+    timeout: int = 35,
+    expected_integrity: Optional[str] = None,
+    installed_version: Optional[str] = None,
+    pinned_version: Optional[str] = None,
+    archive_url: str = AG_KIT_GITHUB_TARBALL_URL,
+) -> StagedPackage:
+    """Stage ag-kit (.agents/) strictly outside the target directory.
+
+    Tries: 1) npm/npx `@vudovn/ag-kit`, 2) GitHub archive, 3) bundled templates.
+    Enforces safe archive entries, integrity metadata, and no silent downgrade.
+    """
+    warnings: List[str] = []
+    pkg_tag = pinned_version if pinned_version and pinned_version != "latest" else "latest"
+
+    def _finalize(raw_files: Dict[str, bytes], source: str, digest: Optional[str] = None) -> StagedPackage:
+        ver = _detect_version_from_files(raw_files, fallback=source)
+        if installed_version and source == "bundled" and is_downgrade(installed_version, ver):
+            warnings.append(
+                f"Refusing to downgrade ag-kit from {installed_version} to older bundle {ver}; preserving installed files."
+            )
+            return StagedPackage(
+                package_id="ag-kit",
+                ok=True,
+                source="preserved",
+                version=installed_version,
+                files={},
+                warnings=warnings,
+            )
+        adapted: Dict[str, bytes] = {}
+        skills: set[str] = set()
+        for rel, data in raw_files.items():
+            adapted[rel] = adapt_memory_bytes_for_runtimes(
+                rel, data, runtimes=runtimes, git_policy=git_policy
+            )
+            parts = rel.split("/")
+            if len(parts) >= 3 and parts[0] == ".agents" and parts[1] == "skills":
+                skills.add(parts[2])
+        return StagedPackage(
+            package_id="ag-kit",
+            ok=True,
+            source=source,
+            version=ver,
+            integrity=digest,
+            files=adapted,
+            skills=sorted(skills),
+            warnings=warnings,
+        )
+
+    if not skip_upstream:
+        # 1. Try npx / global ag-kit into an isolated temp directory
+        if shutil.which("npx") is not None or shutil.which("ag-kit") is not None:
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                staging_dir = Path(tmp_dir)
+                if shutil.which("npx") is not None:
+                    cmd = [
+                        "npx", "--yes", f"@vudovn/ag-kit@{pkg_tag}",
+                        "init", "--force", "--quiet", "--no-backup",
+                        "-p", str(staging_dir.resolve()), "--strategy", "replace",
+                    ]
+                else:
+                    cmd = [
+                        "ag-kit", "init", "--force", "--quiet", "--no-backup",
+                        "-p", str(staging_dir.resolve()), "--strategy", "replace",
+                    ]
+                ret, _out, _err = run_command(cmd, cwd=staging_dir, timeout=timeout)
+                if ret == 0 and (staging_dir / ".agents").is_dir():
+                    files = _read_dir_files(staging_dir / ".agents", ".agents")
+                    if files:
+                        return _finalize(files, source="npm")
+                warnings.append("Upstream ag-kit CLI staging failed; trying GitHub archive.")
+
+        # 2. Try GitHub tarball archive
+        try:
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                tgz_path = Path(tmp_dir) / "ag-kit.tar.gz"
+                url = archive_url
+                if pinned_version and pinned_version != "latest" and "refs/heads/main" in url:
+                    url = f"https://github.com/vudovn/ag-kit/archive/refs/tags/{pinned_version}.tar.gz"
+                req = urllib.request.Request(url, headers={"User-Agent": "ag-init"})
+                with urllib.request.urlopen(req, timeout=min(timeout, 20)) as resp, open(tgz_path, "wb") as out:
+                    shutil.copyfileobj(resp, out)
+                digest = f"sha256:{sha256_bytes(tgz_path.read_bytes())}"
+                members = read_safe_tar_members(tgz_path, expected_integrity=expected_integrity, label="ag-kit")
+                files: Dict[str, bytes] = {}
+                for member_name, data in members:
+                    marker = "/.agents/"
+                    idx = member_name.find(marker)
+                    if idx == -1:
+                        continue
+                    rel = member_name[idx + len(marker):]
+                    if not rel:
+                        continue
+                    norm = normalize_rel_path(f".agents/{rel}")
+                    files[norm] = data
+                if files:
+                    return _finalize(files, source="github", digest=digest)
+        except (PathSafetyError, RegistryError, tarfile.TarError) as exc:
+            return StagedPackage(
+                package_id="ag-kit",
+                ok=False,
+                source="error",
+                error=f"Unsafe or invalid ag-kit archive: {exc}",
+                warnings=warnings,
+            )
+        except Exception:
+            warnings.append("GitHub archive unavailable; falling back to bundled ag-kit templates.")
+
+    bundled_dir = get_bundled_agents_dir()
+    if not bundled_dir.is_dir():
+        return StagedPackage(
+            package_id="ag-kit",
+            ok=False,
+            source="error",
+            error="Bundled ag-kit templates are missing.",
+            warnings=warnings,
+        )
+    files = _read_dir_files(bundled_dir, ".agents")
+    return _finalize(files, source="bundled")
+
+
+def stage_builtin_or_local_skill(spec_id: str, source: str, destination: str, project_dir: Path) -> StagedPackage:
+    """Stage a builtin integration skill or a project-local skill package declared in registry."""
+    if source.startswith("builtin:"):
+        rel = normalize_rel_path(source.split(":", 1)[1])
+        src_dir = Path(__file__).resolve().parent / "templates" / Path(*rel.split("/"))
+    else:
+        src_dir = Path(source)
+        if not src_dir.is_absolute():
+            src_dir = (project_dir / src_dir).resolve()
+    if not src_dir.is_dir():
+        return StagedPackage(
+            package_id=spec_id,
+            ok=False,
+            source="error",
+            error=f"Skill package source directory not found: {source}",
+        )
+    norm_dest = normalize_rel_path(destination)
+    files = _read_dir_files(src_dir, norm_dest)
+    if not files:
+        return StagedPackage(
+            package_id=spec_id,
+            ok=False,
+            source="error",
+            error=f"Skill package source directory is empty: {source}",
+        )
+    return StagedPackage(
+        package_id=spec_id,
+        ok=True,
+        source="bundled" if source.startswith("builtin:") else "local",
+        version="1.0.0",
+        files=files,
+        skills=[Path(norm_dest).name],
+    )
+
 

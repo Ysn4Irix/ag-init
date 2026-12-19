@@ -1,34 +1,48 @@
-"""Unit tests for RuleRegistry and rules_merger."""
+"""Unit tests for RuleRegistry, marker validation, dynamic rendering, and rules_merger."""
 
 from pathlib import Path
-from ag_init.rules_merger import Rule, RuleRegistry, merge_rules_into_agents_md
+import pytest
+
+from ag_init.config import ProjectConfig, ProjectProfileConfig
+from ag_init.fs_ops import MarkerValidationError
+from ag_init.rules_merger import (
+    Rule,
+    RuleRegistry,
+    merge_rules_into_agents_md,
+    render_rule_body,
+    validate_markers,
+)
 
 
 def test_rule_registry_builtins():
     registry = RuleRegistry()
     rules = registry.list_rules()
     ids = {r.id for r in rules}
-    assert "language" in ids
-    assert "engineering-standards" in ids
-    assert "github-cicd" in ids
-    assert "project-profile" in ids
-    assert "toolkit-integration" in ids
-    assert "ui-text-management" in ids
+    assert {
+        "language",
+        "engineering-standards",
+        "github-cicd",
+        "project-profile",
+        "toolkit-integration",
+        "ui-text-management",
+    }.issubset(ids)
 
     lang_rule = registry.get_rule("language")
     assert lang_rule is not None
     assert lang_rule.category == "general"
-    assert "Reply in English" in lang_rule.content
+    assert "{language_in}" in lang_rule.content
+    assert "{language_out}" in lang_rule.content
+    assert "Reply in English" in render_rule_body(lang_rule)
 
     eng_rule = registry.get_rule("engineering-standards")
     assert eng_rule is not None
     assert eng_rule.category == "engineering"
-    assert "Core Principles" in eng_rule.content
+    assert "Engineering Standards" in eng_rule.content
 
     profile_rule = registry.get_rule("project-profile")
     assert profile_rule is not None
     assert profile_rule.default is True
-    assert "Project Profile" in profile_rule.content
+    assert "Windows · PowerShell" not in profile_rule.content
 
     toolkit_rule = registry.get_rule("toolkit-integration")
     assert toolkit_rule is not None
@@ -39,7 +53,6 @@ def test_rule_registry_builtins():
     assert ui_text_rule is not None
     assert ui_text_rule.category == "localization"
     assert ui_text_rule.default is True
-    assert "UI Text Management" in ui_text_rule.content
 
 
 def test_custom_rule_loading(tmp_path: Path):
@@ -67,44 +80,109 @@ Ensure all endpoints authenticate tokens.
     assert "Ensure all endpoints" in rule.content
 
 
-def test_merge_rules_into_blank_file(tmp_path: Path):
+def test_merge_rules_renders_language_and_badges_and_exclusions(tmp_path: Path):
     agents_md = tmp_path / "AGENTS.md"
     registry = RuleRegistry()
     rules = [
         registry.get_rule("language"),
         registry.get_rule("engineering-standards"),
+        registry.get_rule("toolkit-integration"),
+        registry.get_rule("github-cicd"),
     ]
+    cfg = ProjectConfig(
+        language_in="french",
+        language_out="japanese",
+        badges=True,
+        git_policy="branching",
+    )
 
     res = merge_rules_into_agents_md(
         agents_md,
         rules,
-        context={"language_in": "french", "language_out": "french"},
+        config=cfg,
+        ag_kit_enabled=False,
+        antislop_enabled=False,
     )
 
-    assert len(res.rules_added) == 2
+    assert len(res.rules_added) == 4
     content = agents_md.read_text(encoding="utf-8")
-    assert "<!-- ag-init:rule:language:start -->" in content
-    assert "Reply in English" in content
-    assert "<!-- ag-init:rule:engineering-standards:start -->" in content
-    assert "{task-slug}" in content
+    assert "The user writes in French. Reply in Japanese" in content
+    assert "Reply in English" not in content
+    assert "Decorative badges, pills, and chips are allowed" in content
+    assert "Use feature/fix branches" in content
+    assert "No external toolkit packages are enabled" in content
+    assert "antislop skills for UI" not in content
 
 
-def test_merge_rules_idempotent(tmp_path: Path):
+def test_merge_rules_preserves_user_project_profile(tmp_path: Path):
+    agents_md = tmp_path / "AGENTS.md"
+    registry = RuleRegistry()
+    cfg = ProjectConfig(
+        project_profile=ProjectProfileConfig(
+            purpose="Billing API",
+            stack="Python / FastAPI",
+            package_manager="uv",
+            commands="test `uv run pytest`",
+            dev_os_shell="Linux / bash",
+        )
+    )
+    merge_rules_into_agents_md(agents_md, [registry.get_rule("project-profile")], config=cfg)
+    content = agents_md.read_text(encoding="utf-8")
+    assert "Billing API" in content
+    assert "Python / FastAPI" in content
+    assert "Linux / bash" in content
+    assert "Windows · PowerShell" not in content
+
+
+def test_merge_rules_idempotent_zero_redundant_backups(tmp_path: Path):
     agents_md = tmp_path / "AGENTS.md"
     registry = RuleRegistry()
     rules = registry.list_rules()
 
-    # First merge
     res1 = merge_rules_into_agents_md(agents_md, rules, context={"language_in": "english", "language_out": "english"})
     content1 = agents_md.read_text(encoding="utf-8")
     assert len(res1.rules_added) == len(rules)
+    assert res1.changed is True
 
-    # Second merge
     res2 = merge_rules_into_agents_md(agents_md, rules, context={"language_in": "english", "language_out": "english"})
     content2 = agents_md.read_text(encoding="utf-8")
-    assert len(res2.rules_updated) == len(rules)
+    assert res2.changed is False
+    assert res2.backup_id is None
+    assert len(res2.rules_unchanged) == len(rules)
+    assert len(res2.rules_updated) == 0
     assert len(res2.rules_added) == 0
     assert content1 == content2
+
+
+def test_marker_validation_rejects_bad_markers_and_ignores_fences():
+    # Markers inside fenced code blocks must be ignored
+    fenced = """# Doc
+```markdown
+<!-- ag-init:rule:demo:start -->
+example only
+```
+<!-- ag-init:rule:real:start -->
+real content
+<!-- ag-init:rule:real:end -->
+"""
+    assert validate_markers(fenced) == ["ag-init:rule:real"]
+
+    with pytest.raises(MarkerValidationError, match="Duplicate"):
+        validate_markers(
+            "<!-- ag-init:rule:a:start -->\nx\n<!-- ag-init:rule:a:end -->\n"
+            "<!-- ag-init:rule:a:start -->\ny\n<!-- ag-init:rule:a:end -->\n"
+        )
+
+    with pytest.raises(MarkerValidationError, match="Unclosed"):
+        validate_markers("<!-- ag-init:rule:a:start -->\nno end here\n")
+
+    with pytest.raises(MarkerValidationError, match="Orphan"):
+        validate_markers("<!-- ag-init:rule:a:end -->\n")
+
+    with pytest.raises(MarkerValidationError, match="Overlapping"):
+        validate_markers(
+            "<!-- ag-init:rule:a:start -->\n<!-- ag-init:rule:b:start -->\n<!-- ag-init:rule:a:end -->\n"
+        )
 
 
 def test_legacy_untagged_migration(tmp_path: Path):
@@ -135,15 +213,11 @@ Never touch this custom developer section!
     assert "engineering-standards" in res.rules_updated
 
     content = agents_md.read_text(encoding="utf-8")
-    # Verify antislop untouched
     assert "<!-- antislop:start -->" in content
-    # Verify tags added
     assert "<!-- ag-init:rule:language:start -->" in content
     assert "<!-- ag-init:rule:engineering-standards:start -->" in content
-    # Verify custom section preserved
     assert "## Custom Section" in content
     assert "Never touch this custom developer section!" in content
-    # Verify backup was created
     assert res.backup_path is not None
     assert res.backup_path.exists()
 
@@ -194,23 +268,18 @@ Global text that must NOT be loaded.
     assert "leaked-global" not in registry.rules
 
 
-def test_merge_rules_codex_rewrites_paths(tmp_path: Path):
+def test_merge_rules_codex_legacy_rewrite_option(tmp_path: Path):
     agents_md = tmp_path / "AGENTS.md"
     registry = RuleRegistry()
     rules = [
         registry.get_rule("engineering-standards"),
-        registry.get_rule("github-cicd"),
         registry.get_rule("toolkit-integration"),
     ]
 
     res = merge_rules_into_agents_md(agents_md, rules, codex=True)
-    assert len(res.rules_added) == 3
+    assert len(res.rules_added) == 2
 
     content = agents_md.read_text(encoding="utf-8")
     assert ".codex/memory/MEMORY.md" in content
-    assert ".codex/scripts/checklist.py" in content
-    assert ".codex/hooks/sync-mcp.mjs" in content
-    assert ".codex/agents" in content
-    assert "{task-slug}" in content
+    assert ".codex/skills/antislop*/SKILL.md" in content
     assert ".agents/" not in content
-

@@ -1,19 +1,45 @@
 """Unit and integration tests for CLI."""
 
+import re
 from pathlib import Path
 from typer.testing import CliRunner
+
 from ag_init.cli import app
+from ag_init.runner import StagedPackage
 
 runner = CliRunner()
+
+
+def _fake_staged_antislop(**kwargs) -> StagedPackage:
+    return StagedPackage(
+        package_id="antislop-ai",
+        ok=True,
+        source="bundled",
+        version="1.0.0",
+        files={".agents/skills/antislop/SKILL.md": b"---\nname: antislop\ndescription: filter\n---\n# antislop\n"},
+        skills=["antislop"],
+    )
+
+
+def _fake_staged_ag_kit(**kwargs) -> StagedPackage:
+    return StagedPackage(
+        package_id="ag-kit",
+        ok=True,
+        source="bundled",
+        version="2.0.0",
+        files={
+            ".agents/agent/orchestrator.md": b"---\nname: orchestrator\ndescription: Lead orchestrator\n---\n# Orchestrator\n",
+            ".agents/workflows/plan.md": b"---\nname: plan\ndescription: Write a plan\n---\n1. Inspect code\n2. Write plan\n",
+            ".agents/memory/MEMORY.md": b"- [project] Workspace initialized\n",
+        },
+        skills=[],
+    )
 
 
 def test_cli_version():
     result = runner.invoke(app, ["--version"])
     assert result.exit_code == 0
     assert "ag-init version" in result.stdout
-
-
-import re
 
 
 def test_cli_help():
@@ -23,6 +49,13 @@ def test_cli_help():
     assert "Automated workspace initializer" in clean_stdout
     assert "language-in" in clean_stdout
     assert "badges" in clean_stdout
+    assert "status" in clean_stdout
+    assert "doctor" in clean_stdout
+    assert "backups" in clean_stdout
+    assert "packages" in clean_stdout
+    assert "migrate" in clean_stdout
+    assert "measure" in clean_stdout
+    assert "handoff" in clean_stdout
 
 
 def test_cli_rules_list():
@@ -35,28 +68,20 @@ def test_cli_rules_list():
     assert "ui-text-management" in result.stdout
 
 
-def test_cli_dry_run(tmp_path: Path):
+def test_cli_dry_run_side_effect_free(tmp_path: Path):
     target = tmp_path / "scratch_project"
     result = runner.invoke(app, ["--path", str(target), "--dry-run"])
     assert result.exit_code == 0
     clean_stdout = re.sub(r"\s+", " ", result.stdout)
     assert "DRY RUN" in clean_stdout
+    assert "Unknown (not fetched)" in clean_stdout
     assert not target.exists()
 
 
 def test_cli_init_full(tmp_path: Path, mocker):
-    mocker.patch("ag_init.cli.run_antislop", return_value=(True, "OK"))
-    mocker.patch("ag_init.cli.run_ag_kit", return_value=(True, "OK"))
-    mocker.patch(
-        "ag_init.cli.check_prerequisites",
-        return_value=mocker.Mock(
-            node_available=True,
-            npx_available=True,
-            git_available=True,
-            ag_kit_global=True,
-            warnings=[],
-        ),
-    )
+    mocker.patch("ag_init.workspace.stage_antislop", side_effect=_fake_staged_antislop)
+    mocker.patch("ag_init.workspace.stage_ag_kit", side_effect=_fake_staged_ag_kit)
+    mocker.patch("ag_init.cli.initialize_git_if_requested", return_value=True)
 
     target = tmp_path / "full_project"
     result = runner.invoke(
@@ -73,52 +98,48 @@ def test_cli_init_full(tmp_path: Path, mocker):
     )
 
     assert result.exit_code == 0
-    assert "Project workspace initialization complete!" in result.stdout
+    assert "Workspace operation complete!" in result.stdout
 
-    # Verify AGENTS.md was created
     agents_md = target / "AGENTS.md"
     assert agents_md.exists()
     content = agents_md.read_text(encoding="utf-8")
-    assert "<!-- ag-init:rule:language:start -->" in content
-    assert "<!-- ag-init:rule:engineering-standards:start -->" in content
-    assert "<!-- ag-init:rule:github-cicd:start -->" in content
-    assert "<!-- ag-init:rule:project-profile:start -->" in content
-    assert "<!-- ag-init:rule:toolkit-integration:start -->" in content
-    assert "<!-- ag-init:rule:ui-text-management:start -->" in content
+    for rid in (
+        "language",
+        "engineering-standards",
+        "github-cicd",
+        "project-profile",
+        "toolkit-integration",
+        "ui-text-management",
+    ):
+        assert f"<!-- ag-init:rule:{rid}:start -->" in content
 
-    # Verify .gitignore
     gitignore = target / ".gitignore"
     assert gitignore.exists()
     git_content = gitignore.read_text(encoding="utf-8")
     assert ".ag-init-backups/" in git_content
     assert ".agents/" not in git_content
-
-    # Verify docs
-    docs_dir = target / "docs"
-    assert docs_dir.is_dir()
+    assert (target / "docs").is_dir()
+    assert (target / ".ag-init" / "config.yaml").is_file()
+    assert (target / ".ag-init" / "state.json").is_file()
 
 
 def test_cli_rules_add_and_sync(tmp_path: Path):
     target = tmp_path / "sync_project"
     target.mkdir()
 
-    # Add single rule
     res_add = runner.invoke(app, ["rules", "add", "language", "--path", str(target)])
     assert res_add.exit_code == 0
     assert "Added rule 'language'" in res_add.stdout
 
     agents_md = target / "AGENTS.md"
-    assert agents_md.exists()
     assert "<!-- ag-init:rule:language:start -->" in agents_md.read_text(encoding="utf-8")
 
-    # Sync rules
     res_sync = runner.invoke(app, ["rules", "sync", "--path", str(target)])
     assert res_sync.exit_code == 0
     assert "Synced 1 rule(s)" in res_sync.stdout
 
 
 def test_rich_unicode_compatibility():
-    """Verify rich doesn't crash with ModuleNotFoundError for Unicode 17.0.0 on Python 3.14+."""
     import os
     import rich._unicode_data
     from rich.console import Console
@@ -126,12 +147,8 @@ def test_rich_unicode_compatibility():
 
     patch_rich_unicode()
     assert "UNICODE_VERSION" in os.environ
-
-    # Directly test loading an unsupported Unicode version triggers safe fallback
     loaded = rich._unicode_data.load("17.0.0")
     assert loaded is not None
-
-    # Verify Console printing with unicode and symbols works without exception
     c = Console()
     c.print("Unicode symbols: ✓ • — ╔═╗ 🚀 [bold green]OK[/bold green]")
 
@@ -167,32 +184,30 @@ def test_cli_update_workspace_dry_run(tmp_path: Path):
     result = runner.invoke(app, ["update", "-p", str(tmp_path), "--dry-run"])
     assert result.exit_code == 0
     clean_stdout = re.sub(r"\s+", " ", result.stdout)
-    assert "Antigravity Workspace Updater" in clean_stdout
+    assert "Workspace Updater" in clean_stdout
     assert "DRY RUN" in clean_stdout
-    assert "Workspace Update Summary" in clean_stdout
+    assert "Workspace Update Plan" in clean_stdout
+    assert "no target files were modified" in clean_stdout
 
 
 def test_cli_update_workspace_mocked(tmp_path: Path, mocker):
-    mocker.patch("ag_init.cli.run_antislop", return_value=(True, "Updated 6 skills"))
-    mocker.patch("ag_init.cli.run_ag_kit_update", return_value=(True, "Updated .agents tree"))
+    mocker.patch("ag_init.workspace.stage_antislop", side_effect=_fake_staged_antislop)
+    mocker.patch("ag_init.workspace.stage_ag_kit", side_effect=_fake_staged_ag_kit)
 
-    # Create dummy existing AGENTS.md
     agents_md = tmp_path / "AGENTS.md"
-    agents_md.write_text("<!-- ag-init:rule:language:start -->\nOLD\n<!-- ag-init:rule:language:end -->\n", encoding="utf-8")
+    agents_md.write_text(
+        "<!-- ag-init:rule:language:start -->\nOLD\n<!-- ag-init:rule:language:end -->\n",
+        encoding="utf-8",
+    )
 
     result = runner.invoke(app, ["update", "-p", str(tmp_path)])
     assert result.exit_code == 0
-    assert "Workspace Update Summary" in result.stdout
-    assert "Project workspace update complete!" in result.stdout
-
-    # Verify AGENTS.md was synced and default rules were added
+    assert "Workspace Update Plan" in result.stdout
     content = agents_md.read_text(encoding="utf-8")
+    # Update only syncs already-installed rules (never silently restores excluded defaults!)
     assert "<!-- ag-init:rule:language:start -->" in content
-    assert "<!-- ag-init:rule:engineering-standards:start -->" in content
-    assert "<!-- ag-init:rule:github-cicd:start -->" in content
-    assert "<!-- ag-init:rule:project-profile:start -->" in content
-    assert "<!-- ag-init:rule:toolkit-integration:start -->" in content
-    assert "<!-- ag-init:rule:ui-text-management:start -->" in content
+    assert "The user writes in English. Reply in English" in content
+    assert "<!-- ag-init:rule:github-cicd:start -->" not in content
 
 
 def test_cli_update_self_dry_run():
@@ -223,147 +238,57 @@ def test_normalize_package_name_and_parsing():
     assert normalize_package_name("agkit") == "ag-kit"
     assert normalize_package_name("ag_kit") == "ag-kit"
 
-    # Test parse_excluded_packages
-    res1 = parse_excluded_packages(exclude_packages=["antislop-ai", "ag-kit"])
-    assert res1 == {"antislop-ai", "ag-kit"}
-
-    res2 = parse_excluded_packages(exclude_packages=["antislop,agkit"])
-    assert res2 == {"antislop-ai", "ag-kit"}
-
-    res3 = parse_excluded_packages(no_antislop=True)
-    assert res3 == {"antislop-ai"}
-
-    res4 = parse_excluded_packages(no_ag_kit=True)
-    assert res4 == {"ag-kit"}
+    assert parse_excluded_packages(exclude_packages=["antislop-ai", "ag-kit"]) == {"antislop-ai", "ag-kit"}
+    assert parse_excluded_packages(exclude_packages=["antislop,agkit"]) == {"antislop-ai", "ag-kit"}
+    assert parse_excluded_packages(no_antislop=True) == {"antislop-ai"}
+    assert parse_excluded_packages(no_ag_kit=True) == {"ag-kit"}
 
 
-def test_cli_init_exclude_antislop(tmp_path: Path, mocker):
-    mock_antislop = mocker.patch("ag_init.cli.run_antislop", return_value=(True, "OK"))
-    mock_ag_kit = mocker.patch("ag_init.cli.run_ag_kit", return_value=(True, "OK"))
-    mocker.patch(
-        "ag_init.cli.check_prerequisites",
-        return_value=mocker.Mock(
-            node_available=True,
-            npx_available=True,
-            git_available=True,
-            ag_kit_global=True,
-            warnings=[],
-        ),
-    )
+def test_cli_init_exclude_packages(tmp_path: Path, mocker):
+    mock_antislop = mocker.patch("ag_init.workspace.stage_antislop", side_effect=_fake_staged_antislop)
+    mock_ag_kit = mocker.patch("ag_init.workspace.stage_ag_kit", side_effect=_fake_staged_ag_kit)
 
-    target = tmp_path / "exclude_antislop_proj"
-    result = runner.invoke(app, ["--path", str(target), "--exclude", "antislop-ai"])
-    assert result.exit_code == 0
+    target = tmp_path / "exclude_antislop"
+    res1 = runner.invoke(app, ["--path", str(target), "--exclude", "antislop-ai"])
+    assert res1.exit_code == 0
     assert not mock_antislop.called
     assert mock_ag_kit.called
-    assert "Skipping antislop-ai installation (excluded via flag)" in result.stdout
+    assert "antislop-ai" in res1.stdout
 
-
-def test_cli_init_exclude_ag_kit(tmp_path: Path, mocker):
-    mock_antislop = mocker.patch("ag_init.cli.run_antislop", return_value=(True, "OK"))
-    mock_ag_kit = mocker.patch("ag_init.cli.run_ag_kit", return_value=(True, "OK"))
-    mocker.patch(
-        "ag_init.cli.check_prerequisites",
-        return_value=mocker.Mock(
-            node_available=True,
-            npx_available=True,
-            git_available=True,
-            ag_kit_global=True,
-            warnings=[],
-        ),
-    )
-
-    target = tmp_path / "exclude_ag_kit_proj"
-    result = runner.invoke(app, ["--path", str(target), "--exclude-package", "ag-kit"])
-    assert result.exit_code == 0
+    mock_antislop.reset_mock()
+    mock_ag_kit.reset_mock()
+    target2 = tmp_path / "exclude_ag_kit"
+    res2 = runner.invoke(app, ["--path", str(target2), "--exclude-package", "ag-kit"])
+    assert res2.exit_code == 0
     assert mock_antislop.called
     assert not mock_ag_kit.called
-    assert "Skipping ag-kit initialization (excluded via flag)" in result.stdout
 
-
-def test_cli_init_flags_no_antislop_no_ag_kit(tmp_path: Path, mocker):
-    mock_antislop = mocker.patch("ag_init.cli.run_antislop", return_value=(True, "OK"))
-    mock_ag_kit = mocker.patch("ag_init.cli.run_ag_kit", return_value=(True, "OK"))
-    mocker.patch(
-        "ag_init.cli.check_prerequisites",
-        return_value=mocker.Mock(
-            node_available=True,
-            npx_available=True,
-            git_available=True,
-            ag_kit_global=True,
-            warnings=[],
-        ),
-    )
-
-    target = tmp_path / "exclude_both_flags_proj"
-    result = runner.invoke(app, ["--path", str(target), "--no-antislop", "--no-ag-kit"])
-    assert result.exit_code == 0
+    mock_antislop.reset_mock()
+    mock_ag_kit.reset_mock()
+    target3 = tmp_path / "exclude_both"
+    res3 = runner.invoke(app, ["--path", str(target3), "--no-antislop", "--no-ag-kit"])
+    assert res3.exit_code == 0
     assert not mock_antislop.called
     assert not mock_ag_kit.called
-    assert "Skipping antislop-ai installation" in result.stdout
-    assert "Skipping ag-kit initialization" in result.stdout
 
 
-def test_cli_init_exclude_dry_run(tmp_path: Path):
-    target = tmp_path / "dry_run_exclude_proj"
-    result = runner.invoke(app, ["--path", str(target), "--dry-run", "--exclude", "antislop-ai,ag-kit"])
-    assert result.exit_code == 0
-    assert "Skipped: antislop-ai skills (excluded)" in result.stdout
-    assert "Skipped: ag-kit initialization (excluded)" in result.stdout
-
-
-def test_cli_update_exclude_packages(tmp_path: Path, mocker):
-    mock_antislop = mocker.patch("ag_init.cli.run_antislop", return_value=(True, "Updated 6 skills"))
-    mock_ag_kit = mocker.patch("ag_init.cli.run_ag_kit_update", return_value=(True, "Updated .agents tree"))
-
-    result = runner.invoke(app, ["update", "-p", str(tmp_path), "--exclude", "antislop-ai"])
-    assert result.exit_code == 0
-    assert not mock_antislop.called
-    assert mock_ag_kit.called
-    assert "antislop-ai: Excluded from update" in result.stdout
-    assert "Package excluded via CLI flag" in result.stdout
-
-
-def test_cli_update_exclude_both(tmp_path: Path, mocker):
-    mock_antislop = mocker.patch("ag_init.cli.run_antislop", return_value=(True, "Updated 6 skills"))
-    mock_ag_kit = mocker.patch("ag_init.cli.run_ag_kit_update", return_value=(True, "Updated .agents tree"))
-
-    result = runner.invoke(app, ["update", "-p", str(tmp_path), "--no-antislop", "--no-ag-kit"])
-    assert result.exit_code == 0
-    assert not mock_antislop.called
-    assert not mock_ag_kit.called
-    assert "antislop-ai: Excluded from update" in result.stdout
-    assert "ag-kit: Excluded from update" in result.stdout
-
-
-def test_cli_init_codex(tmp_path: Path, mocker):
-    mock_antislop = mocker.patch("ag_init.cli.run_antislop", return_value=(True, "OK"))
-    mock_ag_kit = mocker.patch("ag_init.cli.run_ag_kit", return_value=(True, "OK"))
-    mocker.patch(
-        "ag_init.cli.check_prerequisites",
-        return_value=mocker.Mock(
-            node_available=True,
-            npx_available=True,
-            git_available=True,
-            ag_kit_global=True,
-            warnings=[],
-        ),
-    )
+def test_cli_init_codex_shared_skills(tmp_path: Path, mocker):
+    mocker.patch("ag_init.workspace.stage_antislop", side_effect=_fake_staged_antislop)
+    mocker.patch("ag_init.workspace.stage_ag_kit", side_effect=_fake_staged_ag_kit)
 
     target = tmp_path / "codex_project"
     result = runner.invoke(app, ["--path", str(target), "--codex"])
     assert result.exit_code == 0
-    assert mock_antislop.called
-    assert mock_antislop.call_args.kwargs["skills_dir"] == target.resolve() / ".codex" / "skills"
-    assert mock_ag_kit.called
-    assert mock_ag_kit.call_args.kwargs["codex"] is True
-    clean_stdout = re.sub(r"\s+", " ", result.stdout)
-    assert "Codex CLI (.codex/)" in clean_stdout
-    assert ".codex/ managed via ag-kit & antislop" in clean_stdout
-
-    agents_content = (target / "AGENTS.md").read_text(encoding="utf-8")
-    assert ".codex/memory/MEMORY.md" in agents_content
-    assert ".agents/" not in agents_content
+    # Shared .agents/skills/, NEVER duplicate into .codex/skills/
+    assert (target / ".agents" / "skills" / "antislop" / "SKILL.md").is_file()
+    assert not (target / ".codex" / "skills").exists()
+    # Native subagent TOML and explicit workflow skill
+    assert (target / ".codex" / "agents" / "orchestrator.toml").is_file()
+    assert (target / ".agents" / "skills" / "ag-plan" / "SKILL.md").is_file()
+    assert (target / ".agents" / "skills" / "ag-plan" / "agents" / "openai.yaml").is_file()
+    agents_md = (target / "AGENTS.md").read_text(encoding="utf-8")
+    assert "<!-- ag-init:runtime:codex:start -->" in agents_md
+    assert ".agents/skills/" in agents_md
 
 
 def test_cli_init_codex_dry_run(tmp_path: Path):
@@ -371,46 +296,21 @@ def test_cli_init_codex_dry_run(tmp_path: Path):
     result = runner.invoke(app, ["--path", str(target), "--codex", "--dry-run"])
     assert result.exit_code == 0
     clean_stdout = re.sub(r"\s+", " ", result.stdout)
-    assert "Codex CLI (.codex/)" in clean_stdout
-    assert ".codex/skills/" in clean_stdout
-    assert "projected to .codex/" in clean_stdout
+    assert "codex" in clean_stdout
+    assert "DRY RUN" in clean_stdout
     assert not target.exists()
 
 
-def test_cli_init_codex_with_exclude(tmp_path: Path, mocker):
-    mock_antislop = mocker.patch("ag_init.cli.run_antislop", return_value=(True, "OK"))
-    mock_ag_kit = mocker.patch("ag_init.cli.run_ag_kit", return_value=(True, "OK"))
-    mocker.patch(
-        "ag_init.cli.check_prerequisites",
-        return_value=mocker.Mock(
-            node_available=True,
-            npx_available=True,
-            git_available=True,
-            ag_kit_global=True,
-            warnings=[],
-        ),
-    )
+def test_cli_update_codex_preserves_runtime_without_flag(tmp_path: Path, mocker):
+    mocker.patch("ag_init.workspace.stage_antislop", side_effect=_fake_staged_antislop)
+    mocker.patch("ag_init.workspace.stage_ag_kit", side_effect=_fake_staged_ag_kit)
 
-    target = tmp_path / "codex_exclude_ag_kit"
-    result = runner.invoke(app, ["--path", str(target), "--codex", "--exclude", "ag-kit"])
-    assert result.exit_code == 0
-    assert mock_antislop.called
-    assert mock_antislop.call_args.kwargs["skills_dir"] == target.resolve() / ".codex" / "skills"
-    assert not mock_ag_kit.called
+    target = tmp_path / "codex_persist"
+    res1 = runner.invoke(app, ["--path", str(target), "--codex"])
+    assert res1.exit_code == 0
 
-
-def test_cli_update_codex(tmp_path: Path, mocker):
-    mock_antislop = mocker.patch("ag_init.cli.run_antislop", return_value=(True, "Updated 6 skills"))
-    mock_ag_kit = mocker.patch("ag_init.cli.run_ag_kit_update", return_value=(True, "Updated .codex tree"))
-
-    result = runner.invoke(app, ["update", "-p", str(tmp_path), "--codex"])
-    assert result.exit_code == 0
-    assert mock_antislop.called
-    assert mock_antislop.call_args.kwargs["skills_dir"] == tmp_path.resolve() / ".codex" / "skills"
-    assert mock_ag_kit.called
-    assert mock_ag_kit.call_args.kwargs["codex"] is True
-    clean_stdout = re.sub(r"\s+", " ", result.stdout)
-    assert "Skills in .codex/skills/" in clean_stdout
-    assert "Managed .codex tree" in clean_stdout
-
-
+    # Later update WITHOUT --codex MUST preserve codex runtime!
+    res2 = runner.invoke(app, ["update", "-p", str(target)])
+    assert res2.exit_code == 0
+    assert "<!-- ag-init:runtime:codex:start -->" in (target / "AGENTS.md").read_text(encoding="utf-8")
+    assert (target / ".codex" / "agents" / "orchestrator.toml").is_file()

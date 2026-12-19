@@ -1,158 +1,69 @@
 # ag-init
 
-Automated workspace initializer for Google Antigravity and Gemini CLI agents.
+Single CLI to install, update, validate, migrate, and restore project-local AI tooling for **Google Antigravity**, **Gemini CLI**, and **OpenAI Codex**. Keeps upstream **AG Kit** and **Antislop** independently updatable with a single shared `.agents/skills/` tree.
 
-## Overview
-
-`ag-init` orchestrates the setup of modern Antigravity agent environments:
-1. **Antislop Protection**: Installs and configures anti-slop rules via `npx antislop-ai`.
-2. **AG Kit Core**: Merges and installs `.agents/` agents, skills, and memory systems via `ag-kit init`.
-3. **Smart Rule Assembly**: Deterministically injects and updates opinionated team rules into `AGENTS.md` using scoped tags.
-4. **Workspace Hygiene**: Configures `.gitignore` (ignoring `.ag-init-backups/` and `.ag-kit-backups/`) and ensures `docs/` structure.
-
-## Quick Start (Zero-Install)
-
-Run instantly without installing via `uvx` or `pipx`:
+## Quick Start
 
 ```bash
-uvx ag-init
+# Initialize Antigravity workspace (default)
+uvx ag-init --path ./my-project
+
+# Initialize for OpenAI Codex (shared .agents/skills/, 20 .codex/agents/*.toml, 13 explicit $ag-* skills)
+uvx ag-init --path ./my-project --codex
+
+# Initialize for multiple runtimes without duplicating skills
+uvx ag-init --path ./my-project --runtime antigravity,gemini,codex
+
+# Offline deterministic preview / init using bundled templates
+uvx ag-init --path ./my-project --skip-upstream --dry-run
 ```
 
-Or run directly from a Git repository:
+## Key Commands
 
-```bash
-uvx --from git+https://github.com/Ysn4Irix/ag-init.git ag-init
-```
+| Command | Purpose |
+|---|---|
+| `ag-init` / `ag-init init` | Initialize workspace using shared plan-and-apply with unique backup snapshots |
+| `ag-init update` | 3-way hash merge (`base_hash`, current, incoming); preserves local edits & deletions |
+| `ag-init status [--json]` | Read-only summary of runtimes, profile, packages, local drift, and backups |
+| `ag-init doctor [--json]` | Read-only checks for YAML/JSON/TOML validity, markers, duplicates, broken refs, missing adapters |
+| `ag-init backups list \| preview <id> \| restore <id>` | Manage preserved `.ag-init-backups/` snapshots (current state backed up before restore) |
+| `ag-init packages list \| install \| update \| remove` | Manage declarative built-in and `.ag-init/packages.yaml` packages with dependency closure |
+| `ag-init migrate [--dry-run] [--json]` | Consolidate legacy `.codex/skills/`, mixed-fork duplicates, and legacy `ag-kit:codex` blocks |
+| `ag-init rules list \| add \| sync` | Manage `AGENTS.md` rules using persisted runtime, language, badges, and profile config |
+| `ag-init measure [--json]` | Report always-loaded bytes, skill counts, duplicates, and labeled token estimates |
+| `ag-init handoff` | Generate a concise session handoff document |
+| `ag-init install` / `ag-init uninstall` / `ag-init update --self` | Manage global `ag-init` installation |
 
-Or target a specific directory:
+## Common Options
 
-```bash
-uvx ag-init --path ./my-new-project
-```
+- `--runtime antigravity,gemini,codex` (or `--codex` shorthand)
+- `--profile full|lite` and `--workflow <name>`
+- `--language-in <lang>` / `--language-out <lang>`
+- `--badges` / `--no-badges` (default: prohibit decorative badges)
+- `--git-policy preserve|main-only|branching`
+- `--exclude ag-kit|antislop-ai` (or `--no-ag-kit` / `--no-antislop`)
+- `--include-rule <id>` / `--exclude-rule <id>` / `--rules-dir <dir>`
+- `--codex-hooks` / `--codex-mcp` (opt-in; preserves existing entries; no secrets or global writes)
+- `--skip-upstream` (use bundled templates offline)
+- `--dry-run` (side-effect free preview; unknown remote upstream state labeled explicitly)
 
-## Zero-Dependency One-Line Install (Fresh Machine)
+## Exit Codes
 
-If **Python, uv, and pipx are NOT installed** on the system, run this single command to bootstrap everything automatically (no admin/root privileges required):
+- `0`: Success / healthy
+- `1`: Runtime, I/O, integrity, or installation failure
+- `2`: Unresolved 3-way conflict, duplicate skill, or custom legacy marker
+- `3`: Validation error (invalid config/TOML/YAML/JSON/markers, unsafe path/symlink, dependency cycle, `doctor` errors)
 
-**Windows (PowerShell):**
-```powershell
-powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/Ysn4Irix/ag-init/main/install.ps1 | iex"
-```
+## Documentation
 
-**macOS / Linux:**
-```bash
-curl -fsSL https://raw.githubusercontent.com/Ysn4Irix/ag-init/main/install.sh | sh
-```
+- [Architecture & Usage Guide](docs/architecture-and-usage.md)
+- [Migration & Recovery Guide](docs/migration-and-recovery.md)
+- [Troubleshooting & Exit Codes](docs/troubleshooting.md)
+- [Configuration Example](docs/config-example.yaml)
+- [Progress Tracker](docs/plans/ag-init-architecture.md)
 
-*(This automatically installs standalone `uv`, which pulls an isolated, sandboxed Python environment on demand without touching system packages).*
+## CI/CD & Releases
 
-## Global Installation (When uv, pipx, or Python is Available)
-
-Install `ag-init` permanently as a global CLI tool:
-
-```bash
-# 1. Directly from a Git repository:
-uv tool install git+https://github.com/Ysn4Irix/ag-init.git
-# or with pipx:
-pipx install git+https://github.com/Ysn4Irix/ag-init.git
-
-# 2. Or using the built-in installer:
-ag-init install
-ag-init install --git https://github.com/Ysn4Irix/ag-init.git
-
-# Install in editable mode from local checkout
-ag-init install --editable
-
-# Uninstall
-ag-init uninstall
-```
-
-## Options
-
-```bash
-uvx ag-init [PATH] [OPTIONS]
-
-Options:
-  -p, --path PATH               Target directory [default: .]
-  --language-in TEXT            Input language directive [default: english]
-  --language-out TEXT           Output language directive [default: english]
-  --badges / --no-badges        Allow or prohibit decorative badges [default: no-badges]
-  --rules-dir PATH              Custom rules directory to include
-  --exclude, --exclude-package  Exclude package: 'antislop-ai', 'ag-kit' (repeatable or comma-separated)
-  --no-antislop                 Exclude antislop-ai skills from installation
-  --no-ag-kit                   Exclude ag-kit managed .agents tree from installation
-  --codex                       Configure workspace for Codex CLI (.codex/ and AGENTS.md)
-  --skip-upstream               Skip running upstream npm/npx tools
-  --force / -f                  Non-interactive execution, skip prompts [default: false]
-  --dry-run                     Preview operations without writing files [default: false]
-```
-
-### Codex CLI Mode (`--codex`)
-
-Configure a project specifically for **OpenAI Codex CLI** (using `.codex/` + `AGENTS.md` instead of `.agents/`):
-
-```bash
-# Initialize project for Codex CLI (.codex/skills/, .codex/agents/, .codex/rules/, AGENTS.md)
-uvx ag-init --codex
-
-# Update existing Codex CLI workspace
-ag-init update --codex
-```
-
-### Excluding Specific Packages
-
-If you only want Antigravity rules or only specific components, you can exclude individual packages during initialization or update:
-
-```bash
-# Initialize workspace without antislop-ai skills:
-uvx ag-init --exclude antislop-ai
-# or with shortcut flag:
-uvx ag-init --no-antislop
-
-# Initialize workspace without ag-kit (.agents directory):
-uvx ag-init --exclude ag-kit
-# or with shortcut flag:
-uvx ag-init --no-ag-kit
-
-# Exclude both (initialize only AGENTS.md rules, docs, and git hygiene):
-uvx ag-init --exclude antislop-ai,ag-kit
-```
-
-## Updating Workspaces & CLI
-
-```bash
-# Safely update existing workspace (.agents tree, antislop skills, and AGENTS.md rules)
-ag-init update
-
-# Preview workspace update without writing changes
-ag-init update --dry-run
-
-# Upgrade the global ag-init tool itself
-ag-init update --self
-```
-
-## Managing Rules
-
-```bash
-# List available and active rules
-uvx ag-init rules list
-
-# Add a specific rule to existing project
-uvx ag-init rules add <rule-id>
-
-# Re-sync installed rules with latest templates
-uvx ag-init rules sync
-```
-
-## CI/CD & Release Workflow
-
-This project adheres to strict version control and automated release standards:
-
-- **CI Matrix**: Automated testing on every PR and push across Python 3.10–3.14 on Linux and Windows via GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
-- **Versioning**: Semantic Versioning (`MAJOR.MINOR.PATCH`) with [Conventional Commits](https://www.conventionalcommits.org/).
-  - `feat:` bumps **MINOR**
-  - `fix:`, `docs:`, `refactor:`, `test:` bump **PATCH**
-  - `BREAKING CHANGE:` bumps **MAJOR**
-- **Automated Releases**: Pushing a tag `v*.*.*` automatically triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), building wheels/sdist and publishing a tagged GitHub Release with changelog and build artifacts.
-- **Upstream `ag-kit` Sync**: [`sync-ag-kit.yml`](.github/workflows/sync-ag-kit.yml) runs daily (or manually) via [`scripts/sync_ag_kit.py`](scripts/sync_ag_kit.py) to keep bundled `templates/agents_template/` synced with `github.com/vudovn/ag-kit` (`main`), while `ag-init` resolves `@vudovn/ag-kit@latest` (with direct GitHub `main` archive fallback) at runtime.
-- **Remote Policy**: Changes are committed locally. Pushes or publishing to remotes require explicit authorization.
+- Matrix CI runs across Python 3.10–3.14 on Linux and Windows ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
+- Optional integrations (`playwright-cli`, `context7-mcp`, `gh-ci-repair`, `pr-comments`, `ticket-decomposition`) are opt-in via the declarative registry and never auto-installed on your machine.
+- Local commits are made on `main`; pushes, tags, releases, and publishing always require explicit user authorization.

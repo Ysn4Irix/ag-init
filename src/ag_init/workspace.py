@@ -1,0 +1,667 @@
+"""Shared plan-and-apply workspace orchestrator used by init, update, and packages commands."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from ag_init.adapters import get_adapter
+from ag_init.config import (
+    CONFIG_REL_PATH,
+    STATE_REL_PATH,
+    InstalledPackageState,
+    ProjectConfig,
+    ProjectState,
+    load_project_state,
+)
+from ag_init.fs_ops import (
+    ApplyReport,
+    ChangePlan,
+    EXIT_CONFLICT,
+    EXIT_ERROR,
+    EXIT_OK,
+    EXIT_VALIDATION,
+    MarkerValidationError,
+    PathSafetyError,
+    PlanEntry,
+    apply_plan,
+    classify_three_way,
+    resolve_safe_path,
+    sha256_bytes,
+)
+from ag_init.hygiene import compute_gitignore_update
+from ag_init.registry import PackageRegistry, PackageSpec, RegistryError, normalize_package_id
+from ag_init.rules_merger import RuleRegistry, build_merged_markdown
+from ag_init.runner import (
+    StagedPackage,
+    check_prerequisites,
+    stage_ag_kit,
+    stage_antislop,
+    stage_builtin_or_local_skill,
+)
+
+ENGINEERING_REFERENCE_REL = "docs/engineering-reference.md"
+
+
+@dataclass
+class WorkspaceOperationResult:
+    config: ProjectConfig
+    state: ProjectState
+    report: ApplyReport
+    staged_packages: List[StagedPackage] = field(default_factory=list)
+    new_workflows: List[str] = field(default_factory=list)
+    rules_added: List[str] = field(default_factory=list)
+    rules_updated: List[str] = field(default_factory=list)
+    rules_unchanged: List[str] = field(default_factory=list)
+    warnings: List[str] = field(default_factory=list)
+    failed_packages: List[Tuple[str, str]] = field(default_factory=list)
+    gitignore_added: List[str] = field(default_factory=list)
+    generated_agents_count: int = 0
+    generated_workflow_skills_count: int = 0
+
+    @property
+    def exit_code(self) -> int:
+        if self.failed_packages or self.report.error:
+            return EXIT_ERROR
+        if self.report.has_conflicts:
+            return EXIT_CONFLICT
+        return EXIT_OK
+
+
+def _get_reference_doc_bytes() -> bytes:
+    ref_path = Path(__file__).resolve().parent / "templates" / "references" / "engineering-reference.md"
+    if ref_path.is_file():
+        return ref_path.read_bytes()
+    return b""
+
+
+def _add_file_entry(
+    plan: ChangePlan,
+    state: ProjectState,
+    root: Path,
+    rel_path: str,
+    incoming_bytes: bytes,
+    *,
+    owner: str,
+    source_package: Optional[str],
+    strategy: str,
+) -> PlanEntry:
+    target = resolve_safe_path(root, rel_path)
+    current_bytes = target.read_bytes() if target.is_file() else None
+    meta = state.managed_files.get(rel_path)
+    base_hash = meta.sha256 if meta else None
+    is_managed = bool(meta and meta.managed) if meta else (owner in ("ag-init", "codex-adapter", "ag-kit", "antislop-ai"))
+
+    action, reason = classify_three_way(
+        base_hash,
+        current_bytes,
+        incoming_bytes,
+        strategy=strategy,
+        is_managed=is_managed,
+    )
+    # Opt-in additive JSON/TOML merges (.codex/hooks.json, .codex/config.toml) already
+    # preserve every existing user entry inside the adapter; apply cleanly with backup.
+    if (
+        owner in ("codex-hooks", "codex-mcp")
+        and rel_path in (".codex/hooks.json", ".codex/config.toml")
+        and action in ("preserve_legacy", "conflict")
+    ):
+        action = "update"
+        reason = "Additive opt-in merge preserving existing user entries"
+    entry = PlanEntry(
+        rel_path=rel_path,
+        action=action,
+        reason=reason,
+        owner=owner,
+        content=incoming_bytes if action in ("add", "update", "replace") else None,
+        base_hash=base_hash,
+        is_managed=is_managed,
+        current_hash=sha256_bytes(current_bytes) if current_bytes is not None else None,
+    )
+    plan.entries.append(entry)
+
+    # Record state hash updates only for applied upstream/managed mutations (not conflicts/local edits)
+    if action in ("add", "update", "replace"):
+        state.record_file(
+            rel_path,
+            sha256_bytes(incoming_bytes),
+            owner=owner,
+            source_package=source_package,
+            managed=True,
+        )
+    elif action == "noop" and meta is None and incoming_bytes is not None:
+        state.record_file(
+            rel_path,
+            sha256_bytes(incoming_bytes),
+            owner=owner,
+            source_package=source_package,
+            managed=True,
+        )
+    return entry
+
+
+def _select_active_rules(
+    rule_registry: RuleRegistry,
+    config: ProjectConfig,
+    *,
+    only_installed_in: Optional[str] = None,
+) -> List[Any]:
+    all_rules = rule_registry.list_rules()
+    includes = set(config.included_rules)
+    excludes = set(config.excluded_rules)
+
+    # Keep legacy no-badges alias consistent with config.badges
+    if config.badges:
+        excludes.add("no-badges")
+    else:
+        includes.add("no-badges")
+
+    installed_ids: Optional[set[str]] = None
+    if only_installed_in is not None:
+        import re
+
+        installed_ids = set(re.findall(r"<!-- ag-init:rule:([a-zA-Z0-9_-]+):start -->", only_installed_in))
+
+    selected = []
+    for rule in all_rules:
+        if rule.id in excludes:
+            continue
+        if installed_ids is not None:
+            if rule.id in installed_ids or rule.id in includes:
+                selected.append(rule)
+        elif rule.id in includes or rule.default:
+            selected.append(rule)
+    return selected
+
+
+def execute_workspace_operation(
+    project_dir: Path,
+    config: ProjectConfig,
+    *,
+    reason: str = "init",
+    strategy: str = "merge",
+    skip_upstream: bool = False,
+    dry_run: bool = False,
+    rules_dir: Optional[Path] = None,
+    requested_packages: Optional[Sequence[str]] = None,
+    force_install_packages: Optional[Sequence[str]] = None,
+    upgrade_packages: bool = False,
+    only_installed_rules: bool = False,
+) -> WorkspaceOperationResult:
+    """Plan, validate, back up, and atomically apply a workspace init/update/package operation."""
+    root = project_dir.resolve()
+    config.validate()
+    if strategy not in ("merge", "replace"):
+        raise ValueError(f"Unsupported strategy '{strategy}'. Expected 'merge' or 'replace'.")
+
+    existing_state = load_project_state(root) if root.exists() else ProjectState()
+    next_state = ProjectState.from_dict(json.loads(existing_state.to_json()))
+
+    pkg_registry = PackageRegistry(project_dir=root if root.exists() else None)
+    plan = ChangePlan(root=root, reason=reason)
+    warnings: List[str] = []
+    staged_list: List[StagedPackage] = []
+    failed_packages: List[Tuple[str, str]] = []
+
+    excluded_set = {normalize_package_id(p) for p in config.excluded_packages}
+
+    if requested_packages is not None:
+        req_ids = [normalize_package_id(p) for p in requested_packages]
+    else:
+        req_ids = ["ag-kit", "antislop-ai"] + [normalize_package_id(p) for p in config.enabled_integrations]
+
+    # Separate explicit installs from excluded defaults
+    effective_requests = [p for p in req_ids if p not in excluded_set or (force_install_packages and p in force_install_packages)]
+    resolved_specs: List[PackageSpec] = pkg_registry.resolve_install_order(
+        effective_requests,
+        runtimes=config.runtimes,
+        excluded_ids=[p for p in excluded_set if not (force_install_packages and p in force_install_packages)],
+        pinned_versions=config.pinned_packages,
+    )
+
+    ag_kit_enabled = "ag-kit" not in excluded_set and any(s.id == "ag-kit" for s in resolved_specs)
+    antislop_enabled = "antislop-ai" not in excluded_set and any(s.id == "antislop-ai" for s in resolved_specs)
+
+    # Check if already installed (for dry-run unknown upstream reporting)
+    staged_agents_files: Dict[str, bytes] = {}
+    mcp_servers: Dict[str, Dict[str, Any]] = {}
+
+    prereqs = check_prerequisites()
+    for w in prereqs.warnings:
+        if "ag-kit" in w and not ag_kit_enabled:
+            continue
+        warnings.append(w)
+
+    # 1. Stage every resolved package strictly away from target
+    now_iso = datetime.now(timezone.utc).isoformat()
+    for spec in resolved_specs:
+        installed_pkg = existing_state.packages.get(spec.id)
+        pinned = None if upgrade_packages else config.pinned_packages.get(spec.id)
+
+        if spec.source_type == "external_mcp":
+            if spec.mcp_server and spec.mcp_server.get("name"):
+                mcp_servers[str(spec.mcp_server["name"])] = dict(spec.mcp_server)
+            next_state.packages[spec.id] = InstalledPackageState(
+                id=spec.id,
+                version=spec.version,
+                source="registry-config",
+                installed_at=now_iso,
+                destination=spec.destination,
+                skills=[],
+            )
+            if spec.id not in config.enabled_integrations:
+                config.enabled_integrations.append(spec.id)
+            continue
+
+        if spec.source_type == "external_npm":
+            warnings.append(
+                f"Package '{spec.id}' ({spec.source}) is an optional external CLI tool. "
+                f"Install separately with: {spec.install_command or f'npm install {spec.source}'}"
+            )
+            next_state.packages[spec.id] = InstalledPackageState(
+                id=spec.id,
+                version=spec.version,
+                source="external-notice",
+                installed_at=now_iso,
+                destination=spec.destination,
+                skills=list(spec.skills),
+            )
+            if spec.id not in config.enabled_integrations:
+                config.enabled_integrations.append(spec.id)
+            continue
+
+        if dry_run and not skip_upstream and spec.source_type in ("npm_github_bundled", "npm_bundled"):
+            plan.unknown_items.append(
+                f"{spec.id}: remote upstream version/diff not fetched during --dry-run "
+                f"(use --skip-upstream to preview bundled template delta)."
+            )
+            continue
+
+        if spec.id == "antislop-ai":
+            staged = stage_antislop(
+                dest_skills_rel=".agents/skills",
+                skip_upstream=skip_upstream,
+                expected_integrity=spec.integrity,
+                installed_version=installed_pkg.version if installed_pkg else None,
+                pinned_version=pinned,
+            )
+        elif spec.id == "ag-kit":
+            staged = stage_ag_kit(
+                runtimes=config.runtimes,
+                git_policy=config.git_policy,
+                skip_upstream=skip_upstream,
+                expected_integrity=spec.integrity,
+                installed_version=installed_pkg.version if installed_pkg else None,
+                pinned_version=pinned,
+                archive_url=spec.github_archive or "https://github.com/vudovn/ag-kit/archive/refs/heads/main.tar.gz",
+            )
+        else:
+            staged = stage_builtin_or_local_skill(spec.id, spec.source, spec.destination, root)
+            if staged.ok and spec.id not in config.enabled_integrations:
+                config.enabled_integrations.append(spec.id)
+
+        staged_list.append(staged)
+        warnings.extend(staged.warnings)
+
+        if not staged.ok:
+            failed_packages.append((spec.id, staged.error or "Unknown staging failure"))
+            continue
+
+        if staged.source != "preserved":
+            # Detect upstream removals/renames for files previously owned by this package
+            incoming_keys = set(staged.files.keys())
+            if staged.files:
+                for prev_rel, prev_meta in list(existing_state.managed_files.items()):
+                    if prev_meta.source_package == spec.id and prev_rel not in incoming_keys:
+                        # Skip workflow adapter skills owned by codex-adapter
+                        if prev_meta.owner == "codex-adapter":
+                            continue
+                        target = resolve_safe_path(root, prev_rel)
+                        cur_bytes = target.read_bytes() if target.is_file() else None
+                        action, act_reason = classify_three_way(
+                            prev_meta.sha256,
+                            cur_bytes,
+                            None,
+                            strategy=strategy,
+                            is_managed=prev_meta.managed,
+                        )
+                        plan.entries.append(
+                            PlanEntry(
+                                rel_path=prev_rel,
+                                action=action,
+                                reason=act_reason,
+                                owner=prev_meta.owner,
+                                base_hash=prev_meta.sha256,
+                                is_managed=prev_meta.managed,
+                            )
+                        )
+                        if action == "remove":
+                            next_state.remove_file(prev_rel)
+
+            for rel_path, data in sorted(staged.files.items()):
+                _add_file_entry(
+                    plan,
+                    next_state,
+                    root,
+                    rel_path,
+                    data,
+                    owner=spec.id,
+                    source_package=spec.id,
+                    strategy=strategy,
+                )
+            if spec.id == "ag-kit":
+                staged_agents_files = dict(staged.files)
+
+        next_state.packages[spec.id] = InstalledPackageState(
+            id=spec.id,
+            version=staged.version,
+            source=staged.source,
+            integrity=staged.integrity,
+            revision=spec.revision,
+            installed_at=now_iso,
+            destination=spec.destination,
+            skills=list(staged.skills or spec.skills),
+        )
+
+    # 2. Project active runtime adapters (antigravity, gemini, codex)
+    extra_blocks_by_file: Dict[str, List[Tuple[str, str, str]]] = {}
+    new_workflows: List[str] = []
+    gen_agents = 0
+    gen_wf_skills = 0
+
+    selected_wfs = config.effective_workflows()
+    for rt in config.runtimes:
+        adapter = get_adapter(rt)
+        projection = adapter.project(
+            root,
+            staged_agents_files=staged_agents_files,
+            selected_workflows=selected_wfs,
+            known_workflows=existing_state.known_workflows,
+            antislop_enabled=antislop_enabled,
+            ag_kit_enabled=ag_kit_enabled,
+            codex_hooks=config.codex_hooks,
+            codex_mcp=config.codex_mcp,
+            mcp_servers=mcp_servers,
+        )
+        warnings.extend(projection.warnings)
+        new_workflows.extend(projection.new_workflows)
+        gen_agents += len(projection.generated_agents)
+        gen_wf_skills += len(projection.generated_workflow_skills)
+
+        for rel_path, data in sorted(projection.files.items()):
+            owner = projection.owners.get(rel_path, f"{rt}-adapter")
+            _add_file_entry(
+                plan,
+                next_state,
+                root,
+                rel_path,
+                data,
+                owner=owner,
+                source_package=f"runtime:{rt}",
+                strategy=strategy,
+            )
+
+        for md_rel, block_tuple in projection.instruction_blocks.items():
+            extra_blocks_by_file.setdefault(md_rel, []).append(block_tuple)
+
+        if projection.generated_workflow_skills:
+            wf_names = [s.removeprefix("ag-") for s in projection.generated_workflow_skills]
+            next_state.known_workflows = sorted(set(next_state.known_workflows) | set(wf_names))
+        next_state.runtime_status[rt] = {
+            "configured_at": now_iso,
+            "agents_generated": len(projection.generated_agents),
+            "workflow_skills_generated": len(projection.generated_workflow_skills),
+        }
+
+    # 3. Render AGENTS.md (and GEMINI.md when active) using the single unified renderer
+    rule_registry = RuleRegistry(project_dir=root if root.exists() else None, custom_rules_dir=rules_dir)
+    agents_md_path = resolve_safe_path(root, "AGENTS.md")
+    existing_agents_md = agents_md_path.read_text(encoding="utf-8") if agents_md_path.is_file() else ""
+
+    active_rules = _select_active_rules(
+        rule_registry,
+        config,
+        only_installed_in=existing_agents_md if only_installed_rules else None,
+    )
+    rendered_agents_md, merge_res = build_merged_markdown(
+        existing_agents_md,
+        active_rules,
+        config=config,
+        ag_kit_enabled=ag_kit_enabled,
+        antislop_enabled=antislop_enabled,
+        extra_blocks=extra_blocks_by_file.get("AGENTS.md"),
+    )
+
+    if rendered_agents_md != existing_agents_md:
+        plan.entries.append(
+            PlanEntry(
+                rel_path="AGENTS.md",
+                action="update" if agents_md_path.is_file() else "add",
+                reason="Unified rule & runtime block rendering",
+                owner="ag-init-rules",
+                content=rendered_agents_md.encode("utf-8"),
+            )
+        )
+    else:
+        plan.entries.append(
+            PlanEntry(rel_path="AGENTS.md", action="noop", reason="Up to date", owner="ag-init-rules")
+        )
+
+    for md_rel, blocks in sorted(extra_blocks_by_file.items()):
+        if md_rel == "AGENTS.md":
+            continue
+        md_path = resolve_safe_path(root, md_rel)
+        existing_md = md_path.read_text(encoding="utf-8") if md_path.is_file() else ""
+        rendered_md, _ = build_merged_markdown(
+            existing_md,
+            [],
+            config=config,
+            ag_kit_enabled=ag_kit_enabled,
+            antislop_enabled=antislop_enabled,
+            extra_blocks=blocks,
+        )
+        if rendered_md != existing_md:
+            plan.entries.append(
+                PlanEntry(
+                    rel_path=md_rel,
+                    action="update" if md_path.is_file() else "add",
+                    reason=f"Runtime guidance block for {md_rel}",
+                    owner="ag-init-runtime",
+                    content=rendered_md.encode("utf-8"),
+                )
+            )
+        else:
+            plan.entries.append(
+                PlanEntry(rel_path=md_rel, action="noop", reason="Up to date", owner="ag-init-runtime")
+            )
+
+    # 4. On-demand P3 reference doc (docs/engineering-reference.md)
+    ref_bytes = _get_reference_doc_bytes()
+    if ref_bytes:
+        _add_file_entry(
+            plan,
+            next_state,
+            root,
+            ENGINEERING_REFERENCE_REL,
+            ref_bytes,
+            owner="ag-init",
+            source_package="ag-init",
+            strategy="merge",
+        )
+
+    # 5. .gitignore update
+    git_modified, added_git_entries, new_gitignore = compute_gitignore_update(root)
+    if git_modified and new_gitignore is not None:
+        gi_path = resolve_safe_path(root, ".gitignore")
+        plan.entries.append(
+            PlanEntry(
+                rel_path=".gitignore",
+                action="update" if gi_path.is_file() else "add",
+                reason=f"Protect backups ({', '.join(added_git_entries)})",
+                owner="ag-init",
+                content=new_gitignore.encode("utf-8"),
+            )
+        )
+
+    # 6. Persist .ag-init/config.yaml & .ag-init/state.json ONLY if not failing package stage
+    if not failed_packages:
+        cfg_bytes = config.to_yaml().encode("utf-8")
+        cfg_path = resolve_safe_path(root, CONFIG_REL_PATH)
+        existing_cfg_bytes = cfg_path.read_bytes() if cfg_path.is_file() else None
+        if existing_cfg_bytes != cfg_bytes:
+            plan.entries.append(
+                PlanEntry(
+                    rel_path=CONFIG_REL_PATH,
+                    action="update" if cfg_path.is_file() else "add",
+                    reason="Persist project configuration",
+                    owner="ag-init",
+                    content=cfg_bytes,
+                )
+            )
+
+        # Only bump state.json when something meaningfully changed (ignore volatile timestamps)
+        def _strip_timestamps(d: Dict[str, Any]) -> Dict[str, Any]:
+            cleaned = dict(d)
+            cleaned.pop("last_sync_at", None)
+            cleaned["packages"] = {
+                pid: {k: v for k, v in pdata.items() if k != "installed_at"}
+                for pid, pdata in (d.get("packages") or {}).items()
+            }
+            cleaned["runtime_status"] = {
+                rt: {k: v for k, v in rdata.items() if k != "configured_at"}
+                for rt, rdata in (d.get("runtime_status") or {}).items()
+            }
+            return cleaned
+
+        state_path = resolve_safe_path(root, STATE_REL_PATH)
+        if not state_path.is_file() or _strip_timestamps(existing_state.to_dict()) != _strip_timestamps(next_state.to_dict()):
+            next_state.touch()
+            plan.entries.append(
+                PlanEntry(
+                    rel_path=STATE_REL_PATH,
+                    action="update" if state_path.is_file() else "add",
+                    reason="Persist generated package/ownership state",
+                    owner="ag-init",
+                    content=next_state.to_json().encode("utf-8"),
+                )
+            )
+
+    plan.warnings.extend(warnings)
+
+    # If any package failed integrity/archive safety, abort without mutating target!
+    if failed_packages:
+        report = ApplyReport(
+            plan=plan,
+            dry_run=dry_run,
+            error="; ".join(f"{pid}: {err}" for pid, err in failed_packages),
+        )
+        return WorkspaceOperationResult(
+            config=config,
+            state=existing_state,
+            report=report,
+            staged_packages=staged_list,
+            new_workflows=new_workflows,
+            rules_added=merge_res.rules_added,
+            rules_updated=merge_res.rules_updated,
+            rules_unchanged=merge_res.rules_unchanged,
+            warnings=warnings,
+            failed_packages=failed_packages,
+            gitignore_added=added_git_entries,
+            generated_agents_count=gen_agents,
+            generated_workflow_skills_count=gen_wf_skills,
+        )
+
+    report = apply_plan(plan, dry_run=dry_run)
+    return WorkspaceOperationResult(
+        config=config,
+        state=next_state,
+        report=report,
+        staged_packages=staged_list,
+        new_workflows=new_workflows,
+        rules_added=merge_res.rules_added,
+        rules_updated=merge_res.rules_updated,
+        rules_unchanged=merge_res.rules_unchanged,
+        warnings=warnings,
+        failed_packages=failed_packages,
+        gitignore_added=added_git_entries,
+        generated_agents_count=gen_agents,
+        generated_workflow_skills_count=gen_wf_skills,
+    )
+
+
+def remove_packages_from_workspace(
+    project_dir: Path,
+    config: ProjectConfig,
+    package_ids: Sequence[str],
+    *,
+    dry_run: bool = False,
+) -> ApplyReport:
+    """Safely remove managed, unmodified files belonging exclusively to the specified packages."""
+    root = project_dir.resolve()
+    state = load_project_state(root)
+    next_state = ProjectState.from_dict(json.loads(state.to_json()))
+    targets = {normalize_package_id(pid) for pid in package_ids}
+
+    plan = ChangePlan(root=root, reason=f"packages-remove:{','.join(sorted(targets))}")
+
+    for rel_path, meta in sorted(state.managed_files.items()):
+        if meta.source_package not in targets:
+            continue
+        file_path = resolve_safe_path(root, rel_path)
+        if not file_path.is_file():
+            next_state.remove_file(rel_path)
+            continue
+        cur_bytes = file_path.read_bytes()
+        if sha256_bytes(cur_bytes) == meta.sha256 and meta.managed:
+            plan.entries.append(
+                PlanEntry(
+                    rel_path=rel_path,
+                    action="remove",
+                    reason=f"Owned exclusively by {meta.source_package} and unmodified",
+                    owner=meta.owner,
+                    base_hash=meta.sha256,
+                )
+            )
+            next_state.remove_file(rel_path)
+        else:
+            plan.entries.append(
+                PlanEntry(
+                    rel_path=rel_path,
+                    action="preserve_local",
+                    reason=f"User-modified file from {meta.source_package} preserved on removal",
+                    owner=meta.owner,
+                    base_hash=meta.sha256,
+                )
+            )
+
+    for pid in sorted(targets):
+        next_state.packages.pop(pid, None)
+        if pid in ("ag-kit", "antislop-ai"):
+            if pid not in config.excluded_packages:
+                config.excluded_packages.append(pid)
+        if pid in config.enabled_integrations:
+            config.enabled_integrations.remove(pid)
+
+    plan.entries.append(
+        PlanEntry(
+            rel_path=CONFIG_REL_PATH,
+            action="update" if (root / CONFIG_REL_PATH).is_file() else "add",
+            reason="Record removed/excluded packages",
+            owner="ag-init",
+            content=config.to_yaml().encode("utf-8"),
+        )
+    )
+    next_state.touch()
+    plan.entries.append(
+        PlanEntry(
+            rel_path=STATE_REL_PATH,
+            action="update" if (root / STATE_REL_PATH).is_file() else "add",
+            reason="Update generated state after package removal",
+            owner="ag-init",
+            content=next_state.to_json().encode("utf-8"),
+        )
+    )
+    return apply_plan(plan, dry_run=dry_run)

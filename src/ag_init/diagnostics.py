@@ -1,0 +1,533 @@
+"""Read-only status, doctor, measure, and session handoff diagnostics."""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import yaml
+
+from ag_init import _toml
+from ag_init.adapters.codex import LEGACY_CODEX_START
+from ag_init.config import (
+    CONFIG_REL_PATH,
+    LOCAL_REGISTRY_REL_PATH,
+    STATE_REL_PATH,
+    ConfigError,
+    load_project_config,
+    load_project_state,
+)
+from ag_init.fs_ops import (
+    EXIT_CONFLICT,
+    EXIT_OK,
+    EXIT_VALIDATION,
+    MarkerValidationError,
+    list_backups,
+    resolve_safe_path,
+    sha256_bytes,
+)
+from ag_init.registry import PackageRegistry, RegistryError, detect_skill_collisions
+from ag_init.rules_merger import validate_markers
+from ag_init.runner import check_prerequisites, run_command
+
+_UNRESOLVED_PLACEHOLDER_RE = re.compile(
+    r"\{(?:language_in|language_out|badges_directive|git_policy_directive|profile_[a-z_]+)\}"
+)
+_REF_PATH_RE = re.compile(r"`((?:\.agents|\.codex|\.gemini|docs)/[A-Za-z0-9_./-]+)`")
+
+
+@dataclass
+class DoctorFinding:
+    severity: str  # "error" | "warning" | "info"
+    code: str
+    message: str
+    path: str = ""
+    fix: str = ""
+
+
+def _compute_drift(root: Path, state_files: Dict[str, Any]) -> Dict[str, List[str]]:
+    modified: List[str] = []
+    deleted: List[str] = []
+    for rel_path, meta in sorted(state_files.items()):
+        try:
+            target = resolve_safe_path(root, rel_path)
+        except ValueError:
+            modified.append(rel_path)
+            continue
+        if not target.is_file():
+            deleted.append(rel_path)
+        elif sha256_bytes(target.read_bytes()) != meta.sha256:
+            modified.append(rel_path)
+    return {"modified": modified, "deleted": deleted}
+
+
+def collect_status(project_dir: Path) -> Dict[str, Any]:
+    """Collect read-only workspace status dictionary."""
+    root = project_dir.resolve()
+    config_error: Optional[str] = None
+    cfg = None
+    try:
+        cfg = load_project_config(root)
+    except ConfigError as exc:
+        config_error = str(exc)
+
+    state_error: Optional[str] = None
+    state = None
+    try:
+        state = load_project_state(root)
+    except ConfigError as exc:
+        state_error = str(exc)
+
+    backups = list_backups(root) if root.is_dir() else []
+    drift = _compute_drift(root, state.managed_files) if state else {"modified": [], "deleted": []}
+
+    packages_summary = []
+    if state:
+        for pid, pkg in sorted(state.packages.items()):
+            packages_summary.append(
+                {
+                    "id": pid,
+                    "version": pkg.version,
+                    "source": pkg.source,
+                    "integrity": pkg.integrity,
+                    "destination": pkg.destination,
+                    "skills_count": len(pkg.skills),
+                }
+            )
+
+    return {
+        "project_dir": str(root),
+        "initialized": cfg is not None or (root / "AGENTS.md").is_file(),
+        "config_present": cfg is not None,
+        "config_error": config_error,
+        "state_error": state_error,
+        "runtimes": cfg.runtimes if cfg else [],
+        "profile": cfg.profile if cfg else "unknown",
+        "language_in": cfg.language_in if cfg else None,
+        "language_out": cfg.language_out if cfg else None,
+        "badges": cfg.badges if cfg else None,
+        "git_policy": cfg.git_policy if cfg else None,
+        "excluded_packages": cfg.excluded_packages if cfg else [],
+        "packages": packages_summary,
+        "drift": drift,
+        "backups": {
+            "count": len(backups),
+            "latest_id": backups[0].id if backups else None,
+            "restorable_count": sum(1 for b in backups if b.restorable),
+        },
+        "known_workflows": state.known_workflows if state else [],
+    }
+
+
+def _check_toml_file(path: Path, rel: str, findings: List[DoctorFinding]) -> None:
+    try:
+        _toml.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        findings.append(
+            DoctorFinding(
+                severity="error",
+                code="invalid_toml",
+                message=f"Invalid TOML syntax: {exc}",
+                path=rel,
+                fix="Regenerate with `ag-init update` or fix the syntax manually.",
+            )
+        )
+
+
+def _check_yaml_file(path: Path, rel: str, findings: List[DoctorFinding]) -> None:
+    try:
+        yaml.safe_load(path.read_text(encoding="utf-8"))
+    except yaml.YAMLError as exc:
+        findings.append(
+            DoctorFinding(
+                severity="error",
+                code="invalid_yaml",
+                message=f"Invalid YAML syntax: {exc}",
+                path=rel,
+                fix="Fix the YAML syntax or restore a prior backup via `ag-init backups list`.",
+            )
+        )
+
+
+def _check_json_file(path: Path, rel: str, findings: List[DoctorFinding]) -> None:
+    try:
+        json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        findings.append(
+            DoctorFinding(
+                severity="error",
+                code="invalid_json",
+                message=f"Invalid JSON syntax: {exc}",
+                path=rel,
+                fix="Fix the JSON syntax or restore a prior backup via `ag-init backups list`.",
+            )
+        )
+
+
+def run_doctor(project_dir: Path) -> Dict[str, Any]:
+    """Run read-only workspace health checks with actionable fixes and documented exit codes."""
+    root = project_dir.resolve()
+    findings: List[DoctorFinding] = []
+
+    # 1. System prerequisites
+    prereqs = check_prerequisites()
+    if not prereqs.node_available or not prereqs.npx_available:
+        findings.append(
+            DoctorFinding(
+                severity="info",
+                code="missing_node",
+                message="Node.js/npx not found on PATH; offline fallback or GitHub archives will be used.",
+                fix="Install Node.js LTS only if you want live npm updates.",
+            )
+        )
+
+    # 2. Config / state / local registry validation
+    cfg = None
+    cfg_path = root / CONFIG_REL_PATH
+    if cfg_path.is_file():
+        _check_yaml_file(cfg_path, CONFIG_REL_PATH, findings)
+        try:
+            cfg = load_project_config(root)
+        except ConfigError as exc:
+            findings.append(
+                DoctorFinding(
+                    severity="error",
+                    code="invalid_config",
+                    message=str(exc),
+                    path=CONFIG_REL_PATH,
+                    fix=f"Fix {CONFIG_REL_PATH} or restore from `.ag-init-backups/`.",
+                )
+            )
+    else:
+        findings.append(
+            DoctorFinding(
+                severity="warning",
+                code="missing_config",
+                message=f"{CONFIG_REL_PATH} not found (legacy or uninitialized workspace).",
+                path=CONFIG_REL_PATH,
+                fix="Run `ag-init migrate --dry-run` or `ag-init --skip-upstream` to create it.",
+            )
+        )
+
+    state_path = root / STATE_REL_PATH
+    if state_path.is_file():
+        _check_json_file(state_path, STATE_REL_PATH, findings)
+
+    local_reg_path = root / LOCAL_REGISTRY_REL_PATH
+    if local_reg_path.is_file():
+        _check_yaml_file(local_reg_path, LOCAL_REGISTRY_REL_PATH, findings)
+
+    try:
+        pkg_reg = PackageRegistry(project_dir=root if root.is_dir() else None)
+        if cfg:
+            for pkg_id in cfg.enabled_integrations:
+                spec = pkg_reg.get(pkg_id)
+                if not spec:
+                    findings.append(
+                        DoctorFinding(
+                            severity="error",
+                            code="missing_package",
+                            message=f"Enabled package '{pkg_id}' is not in registry.",
+                            path=CONFIG_REL_PATH,
+                            fix=f"Declare '{pkg_id}' in {LOCAL_REGISTRY_REL_PATH} or remove it from config.",
+                        )
+                    )
+                else:
+                    for rt in cfg.runtimes:
+                        if rt not in spec.runtimes:
+                            findings.append(
+                                DoctorFinding(
+                                    severity="error",
+                                    code="incompatible_runtime",
+                                    message=f"Package '{pkg_id}' does not support runtime '{rt}'.",
+                                    path=CONFIG_REL_PATH,
+                                    fix=f"Remove '{pkg_id}' or change configured runtimes.",
+                                )
+                            )
+    except RegistryError as exc:
+        findings.append(
+            DoctorFinding(
+                severity="error",
+                code="invalid_registry",
+                message=str(exc),
+                path=LOCAL_REGISTRY_REL_PATH,
+                fix=f"Fix YAML/schema errors in {LOCAL_REGISTRY_REL_PATH}.",
+            )
+        )
+
+    # 3. Validate instruction files (markers, placeholders, legacy blocks, broken paths)
+    for md_name in ("AGENTS.md", "GEMINI.md"):
+        md_path = root / md_name
+        if not md_path.is_file():
+            continue
+        text = md_path.read_text(encoding="utf-8", errors="replace")
+        try:
+            validate_markers(text)
+        except MarkerValidationError as exc:
+            findings.append(
+                DoctorFinding(
+                    severity="error",
+                    code="invalid_markers",
+                    message=str(exc),
+                    path=md_name,
+                    fix=f"Fix unbalanced/duplicate markers in {md_name} before running update.",
+                )
+            )
+        if LEGACY_CODEX_START in text:
+            findings.append(
+                DoctorFinding(
+                    severity="warning",
+                    code="legacy_marker",
+                    message="Legacy `ag-kit:codex` marker found.",
+                    path=md_name,
+                    fix="Run `ag-init migrate --dry-run` to preview migration to `ag-init:runtime:codex`.",
+                )
+            )
+        for ph in sorted(set(_UNRESOLVED_PLACEHOLDER_RE.findall(text))):
+            findings.append(
+                DoctorFinding(
+                    severity="error",
+                    code="unresolved_placeholder",
+                    message=f"Unresolved template placeholder {ph}.",
+                    path=md_name,
+                    fix="Run `ag-init rules sync` to re-render with current configuration.",
+                )
+            )
+        for ref in sorted(set(_REF_PATH_RE.findall(text))):
+            if "*" in ref or "<" in ref or "{" in ref or ref.endswith("/"):
+                continue
+            if not (root / ref).exists():
+                # Skip optional docs/ or memory/ refs when excluded
+                if ref == ".agents/memory/MEMORY.md" and cfg and "ag-kit" in cfg.excluded_packages:
+                    continue
+                if ref == "docs/engineering-reference.md":
+                    continue
+                findings.append(
+                    DoctorFinding(
+                        severity="warning",
+                        code="broken_path_reference",
+                        message=f"Referenced path `{ref}` does not exist.",
+                        path=md_name,
+                        fix="Run `ag-init update` or remove the stale reference.",
+                    )
+                )
+
+    # 4. Duplicate skills across runtime directories
+    skill_roots = {
+        label: root / label
+        for label in (".agents/skills", ".codex/skills", ".gemini/skills")
+        if (root / label).is_dir()
+    }
+    collisions = detect_skill_collisions(skill_roots)
+    for col in collisions:
+        findings.append(
+            DoctorFinding(
+                severity="warning",
+                code="duplicate_skill",
+                message=f"Duplicate skill '{col['skill']}' found in: {', '.join(col['locations'])}.",
+                path=col["locations"][0],
+                fix="Run `ag-init migrate --dry-run` to consolidate skills into `.agents/skills/`.",
+            )
+        )
+
+    # 5. Codex TOML / JSON / adapter checks
+    codex_agents_dir = root / ".codex" / "agents"
+    if codex_agents_dir.is_dir():
+        for toml_file in sorted(codex_agents_dir.glob("*.toml")):
+            rel = toml_file.relative_to(root).as_posix()
+            _check_toml_file(toml_file, rel, findings)
+
+    codex_cfg = root / ".codex" / "config.toml"
+    if codex_cfg.is_file():
+        _check_toml_file(codex_cfg, ".codex/config.toml", findings)
+
+    codex_hooks = root / ".codex" / "hooks.json"
+    if codex_hooks.is_file():
+        _check_json_file(codex_hooks, ".codex/hooks.json", findings)
+
+    for openai_yaml in sorted((root / ".agents" / "skills").glob("*/agents/openai.yaml")) if (root / ".agents" / "skills").is_dir() else []:
+        rel = openai_yaml.relative_to(root).as_posix()
+        _check_yaml_file(openai_yaml, rel, findings)
+
+    # 6. Check missing runtime adapters
+    if cfg:
+        if "gemini" in cfg.runtimes and not (root / "GEMINI.md").is_file():
+            findings.append(
+                DoctorFinding(
+                    severity="warning",
+                    code="missing_adapter",
+                    message="Gemini runtime configured but GEMINI.md is missing.",
+                    path="GEMINI.md",
+                    fix="Run `ag-init update` to generate GEMINI.md.",
+                )
+            )
+        if "codex" in cfg.runtimes and "ag-kit" not in cfg.excluded_packages:
+            if not codex_agents_dir.is_dir() or not list(codex_agents_dir.glob("*.toml")):
+                findings.append(
+                    DoctorFinding(
+                        severity="warning",
+                        code="missing_adapter",
+                        message="Codex runtime configured but native `.codex/agents/*.toml` files are missing.",
+                        path=".codex/agents",
+                        fix="Run `ag-init update` (or `ag-init migrate`) to generate native Codex agent TOMLs.",
+                    )
+                )
+
+    errors = [f for f in findings if f.severity == "error"]
+    warnings = [f for f in findings if f.severity == "warning"]
+    if errors:
+        exit_code = EXIT_VALIDATION
+    elif any(f.code in ("duplicate_skill", "legacy_marker") for f in warnings):
+        exit_code = EXIT_CONFLICT
+    else:
+        exit_code = EXIT_OK
+
+    return {
+        "project_dir": str(root),
+        "healthy": len(errors) == 0 and len(warnings) == 0,
+        "exit_code": exit_code,
+        "summary": {
+            "errors": len(errors),
+            "warnings": len(warnings),
+            "info": sum(1 for f in findings if f.severity == "info"),
+        },
+        "findings": [asdict(f) for f in findings],
+    }
+
+
+def measure_context(project_dir: Path) -> Dict[str, Any]:
+    """Measure instruction bytes, skill counts, duplicates, and labeled token estimates."""
+    root = project_dir.resolve()
+    cfg = None
+    try:
+        cfg = load_project_config(root)
+    except ConfigError:
+        pass
+
+    agents_md = root / "AGENTS.md"
+    gemini_md = root / "GEMINI.md"
+    agents_bytes = len(agents_md.read_bytes()) if agents_md.is_file() else 0
+    gemini_bytes = len(gemini_md.read_bytes()) if gemini_md.is_file() else 0
+    always_loaded_bytes = agents_bytes + gemini_bytes
+
+    skill_roots = {
+        label: root / label
+        for label in (".agents/skills", ".codex/skills", ".gemini/skills")
+        if (root / label).is_dir()
+    }
+    skills_by_dir: Dict[str, int] = {}
+    unique_names: set[str] = set()
+    total_discovered = 0
+    for label, sdir in skill_roots.items():
+        names = [e.name for e in sorted(sdir.iterdir()) if e.is_dir() and (e / "SKILL.md").is_file()]
+        skills_by_dir[label] = len(names)
+        total_discovered += len(names)
+        unique_names.update(names)
+
+    collisions = detect_skill_collisions(skill_roots)
+    codex_agents = list((root / ".codex" / "agents").glob("*.toml")) if (root / ".codex" / "agents").is_dir() else []
+    codex_agents_bytes = sum(len(f.read_bytes()) for f in codex_agents)
+
+    return {
+        "project_dir": str(root),
+        "profile": cfg.profile if cfg else "unknown",
+        "runtimes": cfg.runtimes if cfg else [],
+        "always_loaded": {
+            "AGENTS.md_bytes": agents_bytes,
+            "GEMINI.md_bytes": gemini_bytes,
+            "total_bytes": always_loaded_bytes,
+            "estimated_tokens": round(always_loaded_bytes / 4),
+            "estimate_method": "bytes / 4 (rough estimate only; actual tokenizer counts vary)",
+        },
+        "skills": {
+            "by_directory": skills_by_dir,
+            "discovered_entries": total_discovered,
+            "unique_names": len(unique_names),
+            "duplicate_count": len(collisions),
+            "duplicates": collisions,
+        },
+        "codex_agents": {
+            "count": len(codex_agents),
+            "total_bytes": codex_agents_bytes,
+        },
+    }
+
+
+def generate_handoff(
+    project_dir: Path,
+    *,
+    objective: str = "",
+    decisions: Optional[List[str]] = None,
+    risks: Optional[List[str]] = None,
+    next_step: str = "",
+) -> str:
+    """Produce a concise, evidence-grounded Markdown session handoff."""
+    root = project_dir.resolve()
+    status = collect_status(root)
+    doctor = run_doctor(root)
+
+    changed_paths: List[str] = []
+    if (root / ".git").exists():
+        ret, out, _ = run_command(["git", "status", "--short"], cwd=root, timeout=10)
+        if ret == 0 and out.strip():
+            changed_paths = [line.strip() for line in out.splitlines()[:25]]
+
+    memory_snippet = ""
+    mem_path = root / ".agents" / "memory" / "MEMORY.md"
+    if mem_path.is_file():
+        lines = [ln.strip() for ln in mem_path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip().startswith("-")]
+        if lines:
+            memory_snippet = "\n".join(lines[:5])
+
+    out_lines = [
+        "# Session Handoff",
+        "",
+        f"- **Objective:** {objective or 'TBD (specify via --objective)'}",
+        f"- **Runtimes / Profile:** {', '.join(status['runtimes']) or 'uninitialized'} / {status['profile']}",
+        f"- **Backups:** {status['backups']['count']} snapshot(s) (latest: `{status['backups']['latest_id'] or 'none'}`)",
+        "",
+        "## Decisions",
+    ]
+    if decisions:
+        out_lines.extend(f"- {d}" for d in decisions)
+    elif memory_snippet:
+        out_lines.append(memory_snippet)
+    else:
+        out_lines.append("- None recorded.")
+
+    out_lines.extend(["", "## Changed Paths"])
+    if changed_paths:
+        out_lines.extend(f"- `{p}`" for p in changed_paths)
+    elif status["drift"]["modified"] or status["drift"]["deleted"]:
+        for p in status["drift"]["modified"][:15]:
+            out_lines.append(f"- modified: `{p}`")
+        for p in status["drift"]["deleted"][:15]:
+            out_lines.append(f"- deleted: `{p}`")
+    else:
+        out_lines.append("- No uncommitted or drifted managed paths detected.")
+
+    out_lines.extend([
+        "",
+        "## Verification Evidence",
+        f"- `ag-init doctor`: {doctor['summary']['errors']} error(s), {doctor['summary']['warnings']} warning(s) (exit {doctor['exit_code']})",
+        "",
+        "## Unresolved Risks",
+    ])
+    if risks:
+        out_lines.extend(f"- {r}" for r in risks)
+    elif doctor["findings"]:
+        for f in [x for x in doctor["findings"] if x["severity"] in ("error", "warning")][:5]:
+            out_lines.append(f"- [{f['severity']}] {f['code']}: {f['message']}")
+    else:
+        out_lines.append("- None reported by doctor.")
+
+    out_lines.extend([
+        "",
+        "## Next Step",
+        f"- {next_step or 'Review doctor findings (if any) and proceed with the next task.'}",
+        "",
+    ])
+    return "\n".join(out_lines)

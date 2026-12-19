@@ -1,0 +1,54 @@
+# Example .ag-init/config.yaml (user-owned, commit this file to Git)
+# Never store API keys, tokens, passwords, or machine-specific absolute paths here.
+schema_version: 1
+
+# Supported runtimes: antigravity, gemini, codex (may be combined without duplicating skills)
+runtimes:
+  - antigravity
+  - gemini
+  - codex
+
+# Toolkit profile: "full" (all baseline skills & workflows) or "lite" (reduced workflow closure)
+profile: full
+
+# Natural language directives applied uniformly across init, update, rules add, and rules sync
+language_in: english
+language_out: english
+
+# Decorative badges/pills in UI: false = prohibited (default), true = allowed
+badges: false
+
+# Git branch policy: "preserve" (keep existing conventions), "main-only", or "branching"
+git_policy: preserve
+
+# Packages excluded from default install/update (e.g. "ag-kit", "antislop-ai")
+excluded_packages: []
+
+# Rule overrides
+included_rules: []
+excluded_rules: []
+
+# Optional subset of workflows (used primarily with profile: lite)
+selected_workflows: []
+
+# Pin upstream package versions to prevent surprise upgrades (override with `packages update --upgrade`)
+pinned_packages: {}
+
+# Opt-in registry integrations (see `ag-init packages list`)
+enabled_integrations: []
+
+# Opt-in OpenAI Codex integrations (never modify global ~/.codex/ or auto-trust)
+codex:
+  hooks: false
+  mcp: false
+
+# User-owned Project Profile fields (filled-in values are preserved across init, update, and rules sync)
+project_profile:
+  purpose: TBD
+  stack: TBD
+  package_manager: TBD
+  commands: TBD
+  environment: "variables documented in `.env.example`; real values in untracked `.env`"
+  key_directories: TBD
+  deployment_target: TBD
+  dev_os_shell: TBD

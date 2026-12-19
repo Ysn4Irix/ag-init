@@ -1,0 +1,167 @@
+schema_version: 1
+packages:
+  ag-kit:
+    id: ag-kit
+    name: AG Kit
+    description: Specialist agents, skills, rules, workflows, and durable memory toolkit (vudovn/ag-kit).
+    source_type: npm_github_bundled
+    source: "@vudovn/ag-kit"
+    github_archive: "https://github.com/vudovn/ag-kit/archive/refs/heads/main.tar.gz"
+    version: "latest"
+    runtimes:
+      - antigravity
+      - gemini
+      - codex
+    dependencies: []
+    conflicts: []
+    destination: ".agents"
+    default_installed: true
+    opt_in: false
+    skills: []
+    integrity: null
+    prerequisites:
+      - "Node.js / npx (optional; falls back to GitHub archive or bundled templates)"
+
+  antislop-ai:
+    id: antislop-ai
+    name: Antislop AI
+    description: Six quality-filter skills for UI, copy, people, responsive layout, and code comments.
+    source_type: npm_bundled
+    source: "antislop-ai"
+    version: "latest"
+    runtimes:
+      - antigravity
+      - gemini
+      - codex
+    dependencies: []
+    conflicts: []
+    destination: ".agents/skills"
+    default_installed: true
+    opt_in: false
+    skills:
+      - antislop
+      - antislop-ui
+      - antislop-copywriting
+      - antislop-human
+      - antislop-layoutmobile
+      - antislop-code
+    integrity: null
+    prerequisites:
+      - "npm (optional; falls back to bundled templates)"
+
+  playwright-cli:
+    id: playwright-cli
+    name: Playwright CLI
+    description: Official Microsoft Playwright CLI for browser automation and end-to-end testing (opt-in).
+    source_type: external_npm
+    source: "@playwright/cli"
+    version: "latest"
+    runtimes:
+      - antigravity
+      - gemini
+      - codex
+    dependencies: []
+    conflicts: []
+    destination: ".agents/skills/playwright-cli"
+    default_installed: false
+    opt_in: true
+    skills:
+      - playwright-cli
+    integrity: null
+    prerequisites:
+      - "Node.js 18+ and npm"
+    verify_url: "https://github.com/microsoft/playwright"
+    install_command: "npm install -D @playwright/cli"
+
+  context7-mcp:
+    id: context7-mcp
+    name: Context7 MCP
+    description: Up-to-date library documentation lookup via Upstash Context7 MCP server (opt-in).
+    source_type: external_mcp
+    source: "@upstash/context7-mcp"
+    version: "latest"
+    runtimes:
+      - antigravity
+      - gemini
+      - codex
+    dependencies: []
+    conflicts: []
+    destination: ".ag-init/integrations/context7-mcp"
+    default_installed: false
+    opt_in: true
+    skills: []
+    integrity: null
+    prerequisites:
+      - "Node.js 18+ and npx"
+    verify_url: "https://github.com/upstash/context7"
+    mcp_server:
+      name: context7
+      command: npx
+      args:
+        - "-y"
+        - "@upstash/context7-mcp"
+
+  gh-ci-repair:
+    id: gh-ci-repair
+    name: GitHub CI Repair Skill
+    description: On-demand project-local skill for diagnosing and repairing failing GitHub Actions checks (opt-in).
+    source_type: builtin_skill
+    source: "builtin:integrations/gh-ci-repair"
+    version: "1.0.0"
+    runtimes:
+      - antigravity
+      - gemini
+      - codex
+    dependencies: []
+    conflicts: []
+    destination: ".agents/skills/gh-ci-repair"
+    default_installed: false
+    opt_in: true
+    skills:
+      - gh-ci-repair
+    integrity: null
+    prerequisites:
+      - "GitHub CLI (`gh`) recommended for live log inspection"
+
+  pr-comments:
+    id: pr-comments
+    name: PR Comments Triage Skill
+    description: On-demand project-local skill for fetching, categorizing, and addressing pull request review comments (opt-in).
+    source_type: builtin_skill
+    source: "builtin:integrations/pr-comments"
+    version: "1.0.0"
+    runtimes:
+      - antigravity
+      - gemini
+      - codex
+    dependencies: []
+    conflicts: []
+    destination: ".agents/skills/pr-comments"
+    default_installed: false
+    opt_in: true
+    skills:
+      - pr-comments
+    integrity: null
+    prerequisites:
+      - "GitHub CLI (`gh`) recommended for live PR review fetch"
+
+  ticket-decomposition:
+    id: ticket-decomposition
+    name: Ticket Decomposition Skill
+    description: On-demand project-local skill for breaking large specs into ordered, verifiable implementation tasks (opt-in).
+    source_type: builtin_skill
+    source: "builtin:integrations/ticket-decomposition"
+    version: "1.0.0"
+    runtimes:
+      - antigravity
+      - gemini
+      - codex
+    dependencies: []
+    conflicts: []
+    destination: ".agents/skills/ticket-decomposition"
+    default_installed: false
+    opt_in: true
+    skills:
+      - ticket-decomposition
+    integrity: null
+    prerequisites: []

@@ -1,8 +1,15 @@
-"""Typer CLI application for ag-init."""
+"""Thin Typer CLI application for ag-init.
+
+Documented exit codes:
+  0: Success (or healthy diagnostics)
+  1: Runtime / I/O / package installation failure
+  2: Unresolved conflict or legacy duplicate/marker needing manual resolution
+  3: Validation error (invalid config, markers, registry, unsafe path, doctor errors)
+"""
 
 from __future__ import annotations
 
-import os
+import json
 import re
 import sys
 from pathlib import Path
@@ -17,31 +24,39 @@ from rich.panel import Panel
 from rich.table import Table
 
 from ag_init import __version__
-from ag_init.hygiene import (
-    cleanup_backup_directories,
-    initialize_git_if_requested,
-    setup_docs_directory,
-    setup_gitignore,
+from ag_init.config import (
+    ConfigError,
+    load_project_config,
+    resolve_effective_config,
 )
-from ag_init.rules_merger import (
-    RuleRegistry,
-    get_rule_delimiters,
-    merge_rules_into_agents_md,
+from ag_init.diagnostics import (
+    collect_status,
+    generate_handoff,
+    measure_context,
+    run_doctor,
 )
-from ag_init.runner import (
-    check_prerequisites,
-    copy_bundled_agents,
-    copy_bundled_codex,
-    copy_bundled_skills,
-    install_ag_kit_without_node,
-    run_ag_kit,
-    run_ag_kit_update,
-    run_antislop,
+from ag_init.fs_ops import (
+    BackupError,
+    ChangePlan,
+    EXIT_CONFLICT,
+    EXIT_ERROR,
+    EXIT_OK,
+    EXIT_VALIDATION,
+    MarkerValidationError,
+    PathSafetyError,
+    build_restore_plan,
+    list_backups,
+    restore_backup,
 )
-from ag_init.installer import (
-    install_ag_init,
-    uninstall_ag_init,
-    update_ag_init,
+from ag_init.hygiene import initialize_git_if_requested, setup_docs_directory
+from ag_init.installer import install_ag_init, uninstall_ag_init, update_ag_init
+from ag_init.migrate import build_migration_plan, run_migration
+from ag_init.registry import PackageRegistry, RegistryError, normalize_package_id
+from ag_init.rules_merger import RuleRegistry, get_rule_delimiters, merge_rules_into_agents_md
+from ag_init.workspace import (
+    WorkspaceOperationResult,
+    execute_workspace_operation,
+    remove_packages_from_workspace,
 )
 
 if sys.platform == "win32":
@@ -55,36 +70,40 @@ if sys.platform == "win32":
 
 app = typer.Typer(
     name="ag-init",
-    help="Automated workspace initializer for Google Antigravity and Gemini CLI agents.",
+    help="Automated workspace initializer for Google Antigravity, Gemini CLI, and OpenAI Codex.",
     no_args_is_help=False,
 )
-rules_app = typer.Typer(
-    name="rules",
-    help="Inspect, list, and manage rules for AGENTS.md.",
-)
+rules_app = typer.Typer(name="rules", help="Inspect, list, add, and sync rules in AGENTS.md.")
+backups_app = typer.Typer(name="backups", help="List, preview, and restore workspace backups safely.")
+packages_app = typer.Typer(name="packages", help="List, install, update, and remove registry packages.")
+
 app.add_typer(rules_app, name="rules")
+app.add_typer(backups_app, name="backups")
+app.add_typer(packages_app, name="packages")
 
 console = Console(legacy_windows=False)
-
 KNOWN_PACKAGES = {"antislop-ai", "ag-kit"}
 
 
-def normalize_package_name(name: str) -> Optional[str]:
+def normalize_package_name(name: str) -> str:
     """Normalize user-supplied package identifier to canonical name."""
-    cleaned = name.strip().lower().replace("_", "-")
-    if cleaned in ("antislop", "antislop-ai", "anti-slop"):
-        return "antislop-ai"
-    if cleaned in ("ag-kit", "agkit"):
-        return "ag-kit"
-    return cleaned
+    return normalize_package_id(name)
 
 
 def parse_excluded_packages(
     exclude_packages: Optional[List[str]] = None,
     no_antislop: bool = False,
     no_ag_kit: bool = False,
+    project_dir: Optional[Path] = None,
 ) -> set[str]:
     """Resolve and validate set of packages to exclude from installation/update."""
+    known = set(KNOWN_PACKAGES)
+    try:
+        reg = PackageRegistry(project_dir=project_dir)
+        known |= set(reg.packages.keys())
+    except RegistryError:
+        pass
+
     excluded: set[str] = set()
     if no_antislop:
         excluded.add("antislop-ai")
@@ -98,321 +117,417 @@ def parse_excluded_packages(
                 if not part:
                     continue
                 norm = normalize_package_name(part)
-                if norm in KNOWN_PACKAGES:
+                if norm in known:
                     excluded.add(norm)
                 else:
                     console.print(
-                        f"[yellow]⚠️  Warning: Unknown package '{part}' in --exclude. Known packages: {', '.join(sorted(KNOWN_PACKAGES))}[/yellow]"
+                        f"[yellow][!] Warning: Unknown package '{part}' in --exclude. "
+                        f"Known packages: {', '.join(sorted(known))}[/yellow]"
                     )
     return excluded
 
 
-def version_callback(value: bool):
+def version_callback(value: bool) -> None:
     if value:
         console.print(f"[bold cyan]ag-init[/bold cyan] version [green]{__version__}[/green]")
         raise typer.Exit()
 
 
-@app.callback(invoke_without_command=True)
-def main(
-    ctx: typer.Context,
-    path: Path = typer.Option(
-        Path("."),
-        "--path",
-        "-p",
-        help="Target project directory",
-        file_okay=False,
-        dir_okay=True,
-    ),
-    language_in: str = typer.Option(
-        "english",
-        "--language-in",
-        help="Input natural language directive",
-    ),
-    language_out: str = typer.Option(
-        "english",
-        "--language-out",
-        help="Output natural language directive",
-    ),
-    badges: bool = typer.Option(
-        False,
-        "--badges/--no-badges",
-        help="Allow or prohibit decorative badges/pills in UI (default: prohibit)",
-    ),
-    rules_dir: Optional[Path] = typer.Option(
-        None,
-        "--rules-dir",
-        help="Custom directory containing markdown rule snippets",
-        exists=True,
-        file_okay=False,
-        dir_okay=True,
-    ),
-    include_rule: Optional[List[str]] = typer.Option(
-        None,
-        "--include-rule",
-        help="Explicitly activate a rule ID (can be specified multiple times)",
-    ),
-    exclude_rule: Optional[List[str]] = typer.Option(
-        None,
-        "--exclude-rule",
-        help="Explicitly deactivate a rule ID (can be specified multiple times)",
-    ),
-    skip_upstream: bool = typer.Option(
-        False,
-        "--skip-upstream",
-        help="Skip running npx antislop-ai and ag-kit init",
-    ),
-    exclude_package: Optional[List[str]] = typer.Option(
-        None,
-        "--exclude",
-        "--exclude-package",
-        help="Exclude package from installation: 'antislop-ai', 'ag-kit' (can be specified multiple times or comma-separated)",
-    ),
-    no_antislop: bool = typer.Option(
-        False,
-        "--no-antislop",
-        "--skip-antislop",
-        help="Exclude antislop-ai skills installation",
-    ),
-    no_ag_kit: bool = typer.Option(
-        False,
-        "--no-ag-kit",
-        "--skip-ag-kit",
-        help="Exclude ag-kit managed .agents tree installation",
-    ),
-    codex: bool = typer.Option(
-        False,
-        "--codex",
-        help="Configure workspace for Codex CLI (.codex/ and AGENTS.md) using ag-kit and antislop-ai",
-    ),
-    git_init: bool = typer.Option(
-        False,
-        "--git-init",
-        help="Initialize git repository if missing",
-    ),
-    force: bool = typer.Option(
-        False,
-        "--force",
-        "-f",
-        help="Non-interactive execution, skip confirmations",
-    ),
-    dry_run: bool = typer.Option(
-        False,
-        "--dry-run",
-        help="Preview actions without writing files or running mutations",
-    ),
-    version: Optional[bool] = typer.Option(
-        None,
-        "--version",
-        "-v",
-        help="Show version and exit",
-        callback=version_callback,
-        is_eager=True,
-    ),
-):
-    """Initialize a project with antislop, ag-kit, and opinionated rules."""
-    if ctx.invoked_subcommand is not None:
-        return
+def _print_plan_summary(plan: ChangePlan, *, title: str = "Planned Changes") -> None:
+    summary = plan.to_summary_dict()
+    table = Table(title=title, border_style="cyan")
+    table.add_column("Action", style="bold")
+    table.add_column("Count", justify="right")
+    table.add_column("Sample Paths")
 
+    rows = [
+        ("Add", summary["add"], "green"),
+        ("Update", summary["update"], "cyan"),
+        ("Replace", summary["replace"], "magenta"),
+        ("Remove", summary["remove"], "yellow"),
+        ("Preserve local", summary["preserve_local"], "blue"),
+        ("Preserve deleted", summary["preserve_deleted"], "blue"),
+        ("Preserve legacy", summary["preserve_legacy"], "yellow"),
+        ("Conflicts", [c["path"] for c in summary["conflicts"]], "red"),
+    ]
+    for label, paths, color in rows:
+        if paths:
+            sample = ", ".join(paths[:5])
+            if len(paths) > 5:
+                sample += f" (+{len(paths) - 5} more)"
+            table.add_row(f"[{color}]{label}[/{color}]", str(len(paths)), sample)
+    table.add_row("[dim]Unchanged[/dim]", str(summary["noop_count"]), "-")
+    console.print(table)
+
+    for item in summary["unknown"]:
+        console.print(f"  [yellow][?] Unknown (not fetched):[/yellow] {item}")
+    for conflict in summary["conflicts"]:
+        console.print(f"  [red][!] Conflict ({conflict['action']}):[/red] {conflict['path']} — {conflict['reason']}")
+    for warning in summary["warnings"]:
+        console.print(f"  [yellow][!][/yellow] {warning}")
+
+
+def _print_workspace_result(res: WorkspaceOperationResult, *, title: str, dry_run: bool) -> None:
+    for pid, err in res.failed_packages:
+        console.print(f"  [bold red][x] {pid} failed:[/bold red] {err}")
+    for staged in res.staged_packages:
+        if staged.ok:
+            console.print(
+                f"  [green][+][/green] {staged.package_id}: {staged.source} (version: {staged.version})"
+            )
+
+    _print_plan_summary(res.report.plan, title=title)
+
+    if res.report.rolled_back:
+        console.print(f"  [bold red][x] Apply failed and rolled back:[/bold red] {res.report.error}")
+    elif res.report.backup_id:
+        console.print(f"  [dim][+] Backup snapshot created:[/dim] {res.report.backup_id}")
+
+    if res.new_workflows:
+        console.print(
+            f"  [cyan][+] New upstream workflow(s) detected:[/cyan] {', '.join(res.new_workflows)}"
+        )
+
+    summary_table = Table(title="Workspace Summary", border_style="dim")
+    summary_table.add_column("Item", style="bold")
+    summary_table.add_column("Value")
+    summary_table.add_row("Runtimes", ", ".join(res.config.runtimes))
+    summary_table.add_row("Profile", res.config.profile)
+    summary_table.add_row("Language", f"in={res.config.language_in}, out={res.config.language_out}")
+    summary_table.add_row("Badges", "allowed" if res.config.badges else "prohibited")
+    summary_table.add_row("Git policy", res.config.git_policy)
+    if res.config.excluded_packages:
+        summary_table.add_row("Excluded packages", ", ".join(res.config.excluded_packages))
+    if res.generated_agents_count:
+        summary_table.add_row("Codex agents", f"{res.generated_agents_count} TOML role(s)")
+    if res.generated_workflow_skills_count:
+        summary_table.add_row("Codex workflow skills", f"{res.generated_workflow_skills_count} explicit skill(s)")
+    console.print()
+    console.print(summary_table)
+
+    if dry_run:
+        console.print("\n[dim]Dry run complete — no target files were modified.[/dim]\n")
+    elif res.exit_code == EXIT_OK:
+        console.print("\n[bold green][+] Workspace operation complete![/bold green]\n")
+    elif res.exit_code == EXIT_CONFLICT:
+        console.print(
+            "\n[bold yellow][!] Completed with unresolved conflicts (exit 2). "
+            "Review flagged files and backups before overwriting.[/bold yellow]\n"
+        )
+    else:
+        console.print("\n[bold red][x] Operation did not complete cleanly.[/bold red]\n")
+
+
+def _run_init_or_update(
+    *,
+    mode: str,
+    path: Path,
+    language_in: Optional[str],
+    language_out: Optional[str],
+    badges: Optional[bool],
+    runtime: Optional[List[str]],
+    codex: bool,
+    profile: Optional[str],
+    git_policy: Optional[str],
+    workflow: Optional[List[str]],
+    codex_hooks: Optional[bool],
+    codex_mcp: Optional[bool],
+    rules_dir: Optional[Path],
+    include_rule: Optional[List[str]],
+    exclude_rule: Optional[List[str]],
+    skip_upstream: bool,
+    exclude_package: Optional[List[str]],
+    no_antislop: bool,
+    no_ag_kit: bool,
+    strategy: str,
+    git_init: bool,
+    dry_run: bool,
+) -> None:
     target_dir = path.resolve()
-    runtime_subdir = ".codex" if codex else ".agents"
-    skills_target = target_dir / runtime_subdir / "skills"
+    explicit_excludes = None
+    if exclude_package or no_antislop or no_ag_kit:
+        explicit_excludes = sorted(
+            parse_excluded_packages(
+                exclude_packages=exclude_package,
+                no_antislop=no_antislop,
+                no_ag_kit=no_ag_kit,
+                project_dir=target_dir if target_dir.exists() else None,
+            )
+        )
+
+    try:
+        config, _existed = resolve_effective_config(
+            target_dir,
+            runtimes=runtime,
+            codex_flag=codex,
+            profile=profile,
+            language_in=language_in,
+            language_out=language_out,
+            badges=badges,
+            git_policy=git_policy,
+            excluded_packages=explicit_excludes,
+            include_rules=include_rule,
+            exclude_rules=exclude_rule,
+            selected_workflows=workflow,
+            codex_hooks=codex_hooks,
+            codex_mcp=codex_mcp,
+        )
+    except (ConfigError, PathSafetyError, RegistryError) as exc:
+        console.print(f"[bold red]Validation error:[/bold red] {exc}")
+        raise typer.Exit(code=EXIT_VALIDATION)
+
     dry_badge = " [bold red](DRY RUN)[/bold red]" if dry_run else ""
-    runtime_line = "\n[dim]Runtime:[/dim] [cyan]Codex CLI (.codex/)[/cyan]" if codex else ""
+    heading = "Workspace Initializer" if mode == "init" else "Workspace Updater"
     console.print(
         Panel(
-            f"[bold cyan]Antigravity Workspace Initializer[/bold cyan] [dim]v{__version__}[/dim]{dry_badge}\n"
-            f"[dim]Target:[/dim] [yellow]{target_dir}[/yellow]{runtime_line}",
+            f"[bold cyan]ag-init {heading}[/bold cyan] [dim]v{__version__}[/dim]{dry_badge}\n"
+            f"[dim]Target:[/dim] [yellow]{target_dir}[/yellow]\n"
+            f"[dim]Runtimes:[/dim] [cyan]{', '.join(config.runtimes)}[/cyan] | [dim]Profile:[/dim] {config.profile}",
             border_style="cyan",
         )
     )
 
-    if not dry_run:
-        target_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        res = execute_workspace_operation(
+            target_dir,
+            config,
+            reason=mode,
+            strategy=strategy,
+            skip_upstream=skip_upstream,
+            dry_run=dry_run,
+            rules_dir=rules_dir,
+            only_installed_rules=(mode == "update" and (target_dir / "AGENTS.md").is_file()),
+        )
+    except (ConfigError, MarkerValidationError, PathSafetyError, RegistryError, ValueError) as exc:
+        console.print(f"[bold red]Validation error:[/bold red] {exc}")
+        raise typer.Exit(code=EXIT_VALIDATION)
 
-    excluded_pkgs = parse_excluded_packages(
-        exclude_packages=exclude_package,
+    if not dry_run and res.exit_code in (EXIT_OK, EXIT_CONFLICT):
+        setup_docs_directory(target_dir, dry_run=False)
+        if git_init:
+            initialize_git_if_requested(target_dir, git_init=True, dry_run=False)
+
+    _print_workspace_result(
+        res,
+        title="Workspace Update Plan" if mode == "update" else "Workspace Initialization Plan",
+        dry_run=dry_run,
+    )
+    if res.exit_code != EXIT_OK:
+        raise typer.Exit(code=res.exit_code)
+
+
+@app.callback(invoke_without_command=True)
+def main(
+    ctx: typer.Context,
+    path: Path = typer.Option(Path("."), "--path", "-p", help="Target project directory", file_okay=False, dir_okay=True),
+    language_in: Optional[str] = typer.Option(None, "--language-in", help="Input natural language directive"),
+    language_out: Optional[str] = typer.Option(None, "--language-out", help="Output natural language directive"),
+    badges: Optional[bool] = typer.Option(
+        None, "--badges/--no-badges", help="Allow or prohibit decorative badges/pills in UI (default: prohibit)"
+    ),
+    runtime: Optional[List[str]] = typer.Option(
+        None, "--runtime", help="Target runtime(s): antigravity, gemini, codex (repeatable or comma-separated)"
+    ),
+    profile: Optional[str] = typer.Option(None, "--profile", help="Toolkit profile: 'full' or 'lite'"),
+    git_policy: Optional[str] = typer.Option(
+        None, "--git-policy", help="Branch policy: 'preserve', 'main-only', or 'branching'"
+    ),
+    workflow: Optional[List[str]] = typer.Option(
+        None, "--workflow", help="Select workflow(s) to generate explicit Codex skills for (repeatable)"
+    ),
+    codex_hooks: Optional[bool] = typer.Option(
+        None, "--codex-hooks/--no-codex-hooks", help="Enable/disable opt-in .codex/hooks.json safety guard"
+    ),
+    codex_mcp: Optional[bool] = typer.Option(
+        None, "--codex-mcp/--no-codex-mcp", help="Enable/disable opt-in .codex/config.toml MCP entries"
+    ),
+    rules_dir: Optional[Path] = typer.Option(
+        None, "--rules-dir", help="Custom directory containing markdown rule snippets", exists=True, file_okay=False, dir_okay=True
+    ),
+    include_rule: Optional[List[str]] = typer.Option(None, "--include-rule", help="Activate a rule ID (repeatable)"),
+    exclude_rule: Optional[List[str]] = typer.Option(None, "--exclude-rule", help="Deactivate a rule ID (repeatable)"),
+    skip_upstream: bool = typer.Option(
+        False, "--skip-upstream", help="Skip live npm/GitHub downloads and use bundled templates offline"
+    ),
+    exclude_package: Optional[List[str]] = typer.Option(
+        None, "--exclude", "--exclude-package", help="Exclude package(s): 'antislop-ai', 'ag-kit' (repeatable or comma-separated)"
+    ),
+    no_antislop: bool = typer.Option(False, "--no-antislop", "--skip-antislop", help="Exclude antislop-ai skills"),
+    no_ag_kit: bool = typer.Option(False, "--no-ag-kit", "--skip-ag-kit", help="Exclude ag-kit managed .agents tree"),
+    codex: bool = typer.Option(
+        False, "--codex", help="Configure workspace for OpenAI Codex (shared .agents/skills/ + .codex/agents/*.toml)"
+    ),
+    git_init: bool = typer.Option(False, "--git-init", help="Initialize git repository if missing"),
+    force: bool = typer.Option(False, "--force", "-f", help="Non-interactive execution"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview actions without writing files or creating backups"),
+    version: Optional[bool] = typer.Option(
+        None, "--version", "-v", help="Show version and exit", callback=version_callback, is_eager=True
+    ),
+) -> None:
+    """Initialize a project workspace with AG Kit, Antislop, runtime adapters, and rules."""
+    if ctx.invoked_subcommand is not None:
+        return
+    _run_init_or_update(
+        mode="init",
+        path=path,
+        language_in=language_in,
+        language_out=language_out,
+        badges=badges,
+        runtime=runtime,
+        codex=codex,
+        profile=profile,
+        git_policy=git_policy,
+        workflow=workflow,
+        codex_hooks=codex_hooks,
+        codex_mcp=codex_mcp,
+        rules_dir=rules_dir,
+        include_rule=include_rule,
+        exclude_rule=exclude_rule,
+        skip_upstream=skip_upstream,
+        exclude_package=exclude_package,
         no_antislop=no_antislop,
         no_ag_kit=no_ag_kit,
-    )
-
-    # 1. Prerequisite verification
-    prereqs = check_prerequisites()
-    for warning in prereqs.warnings:
-        if "ag-kit" in warning and "ag-kit" in excluded_pkgs:
-            continue
-        console.print(f"[yellow]⚠️  {warning}[/yellow]")
-
-    # 2. Run Upstream tools (antislop-ai & ag-kit)
-    # Step A: antislop-ai (installed non-interactively via npm unpack or bundled templates)
-    if "antislop-ai" in excluded_pkgs:
-        if dry_run:
-            console.print("  [dim][dry-run][/dim] Skipped: antislop-ai skills (excluded)")
-        else:
-            console.print("  [dim][>] Skipping antislop-ai installation (excluded via flag)[/dim]")
-    elif not skip_upstream:
-        if not dry_run:
-            with console.status("[bold green]Installing antislop-ai skills...[/bold green]"):
-                if codex:
-                    ok, msg = run_antislop(target_dir, skills_dir=skills_target)
-                else:
-                    ok, msg = run_antislop(target_dir)
-            if ok:
-                console.print(f"  [green][+][/green] antislop-ai: {msg}")
-            else:
-                console.print(f"  [yellow][!] antislop-ai: {msg.strip()}[/yellow]")
-        else:
-            console.print(f"  [dim][dry-run][/dim] Would install: [cyan]antislop-ai skills into {runtime_subdir}/skills/[/cyan]")
-
-    # Step B: ag-kit init
-    if "ag-kit" in excluded_pkgs:
-        if dry_run:
-            console.print("  [dim][dry-run][/dim] Skipped: ag-kit initialization (excluded)")
-        else:
-            console.print("  [dim][>] Skipping ag-kit initialization (excluded via flag)[/dim]")
-    elif not skip_upstream:
-        if not dry_run:
-            if prereqs.node_available and prereqs.npx_available:
-                with console.status("[bold green]Executing ag-kit init...[/bold green]"):
-                    if codex:
-                        ok, msg = run_ag_kit(target_dir, force=force, codex=True)
-                    else:
-                        ok, msg = run_ag_kit(target_dir, force=force)
-                if ok:
-                    console.print(f"  [green][+][/green] ag-kit: {msg}")
-                else:
-                    console.print(f"  [yellow][!] ag-kit non-zero exit: {msg.strip()}[/yellow]")
-            else:
-                copied, source_label = install_ag_kit_without_node(target_dir, codex=codex)
-                if copied > 0:
-                    console.print(f"  [green][+][/green] ag-kit: {runtime_subdir} initialized from {source_label} ({copied} files)")
-                else:
-                    console.print("  [yellow][>] Skipping ag-kit init due to missing Node/npx environment[/yellow]")
-        else:
-            if codex:
-                console.print("  [dim][dry-run][/dim] Would execute: [cyan]ag-kit init (projected to .codex/)[/cyan]")
-            else:
-                console.print("  [dim][dry-run][/dim] Would execute: [cyan]ag-kit init -f -q --strategy merge[/cyan]")
-
-    # 3. Discover and Filter Rules
-    registry = RuleRegistry(project_dir=target_dir, custom_rules_dir=rules_dir)
-    all_rules = registry.list_rules()
-
-    includes = set(include_rule or [])
-    excludes = set(exclude_rule or [])
-
-    # By default, --no-badges includes the 'no-badges' rule; --badges excludes it
-    if badges:
-        excludes.add("no-badges")
-    else:
-        includes.add("no-badges")
-
-    active_rules = []
-    for r in all_rules:
-        if r.id in excludes:
-            continue
-        if r.id in includes or r.default:
-            active_rules.append(r)
-
-    # 4. Merge rules into AGENTS.md
-    agents_md = target_dir / "AGENTS.md"
-    merge_context = {
-        "language_in": language_in,
-        "language_out": language_out,
-    }
-
-    merge_res = merge_rules_into_agents_md(
-        agents_md,
-        active_rules,
-        context=merge_context,
-        create_backup=True,
+        strategy="merge",
+        git_init=git_init,
         dry_run=dry_run,
+    )
+
+
+@app.command("init")
+def init_cmd(
+    path: Path = typer.Option(Path("."), "--path", "-p", help="Target project directory", file_okay=False, dir_okay=True),
+    language_in: Optional[str] = typer.Option(None, "--language-in"),
+    language_out: Optional[str] = typer.Option(None, "--language-out"),
+    badges: Optional[bool] = typer.Option(None, "--badges/--no-badges"),
+    runtime: Optional[List[str]] = typer.Option(None, "--runtime"),
+    profile: Optional[str] = typer.Option(None, "--profile"),
+    git_policy: Optional[str] = typer.Option(None, "--git-policy"),
+    workflow: Optional[List[str]] = typer.Option(None, "--workflow"),
+    codex_hooks: Optional[bool] = typer.Option(None, "--codex-hooks/--no-codex-hooks"),
+    codex_mcp: Optional[bool] = typer.Option(None, "--codex-mcp/--no-codex-mcp"),
+    rules_dir: Optional[Path] = typer.Option(None, "--rules-dir", exists=True, file_okay=False, dir_okay=True),
+    include_rule: Optional[List[str]] = typer.Option(None, "--include-rule"),
+    exclude_rule: Optional[List[str]] = typer.Option(None, "--exclude-rule"),
+    skip_upstream: bool = typer.Option(False, "--skip-upstream"),
+    exclude_package: Optional[List[str]] = typer.Option(None, "--exclude", "--exclude-package"),
+    no_antislop: bool = typer.Option(False, "--no-antislop", "--skip-antislop"),
+    no_ag_kit: bool = typer.Option(False, "--no-ag-kit", "--skip-ag-kit"),
+    codex: bool = typer.Option(False, "--codex"),
+    git_init: bool = typer.Option(False, "--git-init"),
+    force: bool = typer.Option(False, "--force", "-f"),
+    dry_run: bool = typer.Option(False, "--dry-run"),
+) -> None:
+    """Explicit alias for initializing a project workspace."""
+    _run_init_or_update(
+        mode="init",
+        path=path,
+        language_in=language_in,
+        language_out=language_out,
+        badges=badges,
+        runtime=runtime,
         codex=codex,
+        profile=profile,
+        git_policy=git_policy,
+        workflow=workflow,
+        codex_hooks=codex_hooks,
+        codex_mcp=codex_mcp,
+        rules_dir=rules_dir,
+        include_rule=include_rule,
+        exclude_rule=exclude_rule,
+        skip_upstream=skip_upstream,
+        exclude_package=exclude_package,
+        no_antislop=no_antislop,
+        no_ag_kit=no_ag_kit,
+        strategy="merge",
+        git_init=git_init,
+        dry_run=dry_run,
     )
 
-    if merge_res.rules_added:
-        console.print(f"  [green][+] Added rules to AGENTS.md:[/green] {', '.join(merge_res.rules_added)}")
-    if merge_res.rules_updated:
-        console.print(f"  [cyan][+] Updated rules in AGENTS.md:[/cyan] {', '.join(merge_res.rules_updated)}")
 
-    # 5. Git and Workspace Hygiene
-    git_modified, added_git_entries = setup_gitignore(target_dir, dry_run=dry_run)
-    if git_modified:
-        console.print(f"  [green][+] Updated .gitignore:[/green] {', '.join(added_git_entries)}")
-
-    docs_created = setup_docs_directory(target_dir, dry_run=dry_run)
-    if docs_created:
-        console.print("  [green][+] Created docs/ directory[/green]")
-
-    git_init_done = initialize_git_if_requested(target_dir, git_init=git_init, dry_run=dry_run)
-    if git_init_done:
-        console.print("  [green][+] Initialized git repository[/green]")
-
-    # 6. Cleanup temporary backup directories (.ag-init-backups and .ag-kit-backups)
-    removed_backups = cleanup_backup_directories(target_dir, dry_run=dry_run)
-    if removed_backups:
-        console.print(f"  [dim][+] Cleaned up backup folders: {', '.join(removed_backups)}[/dim]")
-
-    # 7. Completion Summary Table
-    table = Table(title="Workspace Configuration Summary", border_style="dim")
-    table.add_column("Component", style="bold")
-    table.add_column("Status", style="green")
-    table.add_column("Details")
-
-    table.add_row(
-        "AGENTS.md",
-        "Configured",
-        f"{len(active_rules)} active rules ({', '.join(r.id for r in active_rules)})",
-    )
-    table.add_row(
-        ".gitignore",
-        "Protected",
-        "Ignoring .ag-init-backups/ and .ag-kit-backups/",
-    )
-    table.add_row(
-        "Docs Directory",
-        "Ready",
-        "docs/ directory available",
-    )
-    if not skip_upstream:
-        tree_label = "Codex Tree" if codex else "Agent Tree"
-        tree_detail = (
-            f"{runtime_subdir}/ managed via ag-kit & antislop"
-            if excluded_pkgs != {"antislop-ai", "ag-kit"}
-            else "Excluded via CLI flags"
+@app.command("update")
+def update_cmd(
+    path: Path = typer.Option(Path("."), "--path", "-p", help="Target project directory", file_okay=False, dir_okay=True),
+    strategy: str = typer.Option("merge", "--strategy", help="'merge' (3-way hash merge) or 'replace' (managed paths, backed up first)"),
+    skip_upstream: bool = typer.Option(False, "--skip-upstream", help="Use bundled templates offline instead of live upstream"),
+    language_in: Optional[str] = typer.Option(None, "--language-in"),
+    language_out: Optional[str] = typer.Option(None, "--language-out"),
+    badges: Optional[bool] = typer.Option(None, "--badges/--no-badges"),
+    runtime: Optional[List[str]] = typer.Option(None, "--runtime"),
+    profile: Optional[str] = typer.Option(None, "--profile"),
+    git_policy: Optional[str] = typer.Option(None, "--git-policy"),
+    workflow: Optional[List[str]] = typer.Option(None, "--workflow"),
+    codex_hooks: Optional[bool] = typer.Option(None, "--codex-hooks/--no-codex-hooks"),
+    codex_mcp: Optional[bool] = typer.Option(None, "--codex-mcp/--no-codex-mcp"),
+    exclude_package: Optional[List[str]] = typer.Option(None, "--exclude", "--exclude-package"),
+    no_antislop: bool = typer.Option(False, "--no-antislop", "--skip-antislop"),
+    no_ag_kit: bool = typer.Option(False, "--no-ag-kit", "--skip-ag-kit"),
+    codex: bool = typer.Option(False, "--codex"),
+    rules_dir: Optional[Path] = typer.Option(None, "--rules-dir", exists=True, file_okay=False, dir_okay=True),
+    self_update: bool = typer.Option(False, "--self", help="Upgrade the global ag-init CLI package itself"),
+    backend: Optional[str] = typer.Option(None, "--backend", "-b", help="Installer backend when using --self"),
+    git: Optional[str] = typer.Option(None, "--git", help="Custom git repository URL when using --self"),
+    force: bool = typer.Option(True, "--force", "-f"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview update plan without writing files"),
+) -> None:
+    """Update workspace packages, runtime adapters, and rules, or upgrade ag-init itself with --self."""
+    if self_update:
+        console.print("[bold cyan]Updating ag-init globally...[/bold cyan]")
+        success, output, cmd = update_ag_init(
+            source_path=path if path != Path(".") else None,
+            git_url=git,
+            backend=backend,
+            dry_run=dry_run,
         )
-        table.add_row(
-            tree_label,
-            "Excluded" if excluded_pkgs == {"antislop-ai", "ag-kit"} else "Installed",
-            tree_detail,
-        )
+        if not success:
+            console.print(f"[bold red]Update failed:[/bold red] {output}")
+            raise typer.Exit(code=EXIT_ERROR)
+        console.print(f"  [green][+][/green] Command: [dim]{' '.join(cmd)}[/dim]")
+        if output and not dry_run:
+            console.print(output, markup=False)
+        console.print("[bold green][+] ag-init updated successfully.[/bold green]")
+        return
 
-    console.print()
-    console.print(table)
-    console.print("\n[bold green]Project workspace initialization complete![/bold green]\n")
+    _run_init_or_update(
+        mode="update",
+        path=path,
+        language_in=language_in,
+        language_out=language_out,
+        badges=badges,
+        runtime=runtime,
+        codex=codex,
+        profile=profile,
+        git_policy=git_policy,
+        workflow=workflow,
+        codex_hooks=codex_hooks,
+        codex_mcp=codex_mcp,
+        rules_dir=rules_dir,
+        include_rule=None,
+        exclude_rule=None,
+        skip_upstream=skip_upstream,
+        exclude_package=exclude_package,
+        no_antislop=no_antislop,
+        no_ag_kit=no_ag_kit,
+        strategy=strategy,
+        git_init=False,
+        dry_run=dry_run,
+    )
+
+
+# ---------------------------------------------------------------------------
+# rules subcommands
+# ---------------------------------------------------------------------------
 
 
 @rules_app.command("list")
 def list_rules(
-    path: Path = typer.Option(
-        Path("."),
-        "--path",
-        "-p",
-        help="Target project directory to check active status against",
-    ),
-    rules_dir: Optional[Path] = typer.Option(
-        None,
-        "--rules-dir",
-        help="Custom directory containing markdown rule snippets",
-    ),
-):
+    path: Path = typer.Option(Path("."), "--path", "-p"),
+    rules_dir: Optional[Path] = typer.Option(None, "--rules-dir"),
+) -> None:
     """List all available rules and check if active in local AGENTS.md."""
     registry = RuleRegistry(project_dir=path, custom_rules_dir=rules_dir)
     rules = registry.list_rules()
-
     agents_md = (path / "AGENTS.md").resolve()
     active_in_project = set()
-
     if agents_md.exists():
         text = agents_md.read_text(encoding="utf-8")
         for r in rules:
@@ -427,74 +542,79 @@ def list_rules(
     table.add_column("Source", style="dim")
     table.add_column("Default", justify="center")
     table.add_column("Active in AGENTS.md", justify="center")
-
     for r in rules:
-        is_active = "[green]YES[/green]" if r.id in active_in_project else "[dim]NO[/dim]"
-        is_default = "[green]YES[/green]" if r.default else "[dim]-[/dim]"
-        table.add_row(r.id, r.name, r.category, r.source, is_default, is_active)
-
+        table.add_row(
+            r.id,
+            r.name,
+            r.category,
+            r.source,
+            "[green]YES[/green]" if r.default else "[dim]-[/dim]",
+            "[green]YES[/green]" if r.id in active_in_project else "[dim]NO[/dim]",
+        )
     console.print(table)
 
 
 @rules_app.command("add")
 def add_rule(
     rule_id: str = typer.Argument(..., help="Rule ID to add to AGENTS.md"),
-    path: Path = typer.Option(
-        Path("."),
-        "--path",
-        "-p",
-        help="Target project directory",
-    ),
-    rules_dir: Optional[Path] = typer.Option(
-        None,
-        "--rules-dir",
-        help="Custom directory containing markdown rule snippets",
-    ),
-):
-    """Add a specific rule to AGENTS.md without full initialization."""
-    registry = RuleRegistry(project_dir=path, custom_rules_dir=rules_dir)
+    path: Path = typer.Option(Path("."), "--path", "-p"),
+    rules_dir: Optional[Path] = typer.Option(None, "--rules-dir"),
+    dry_run: bool = typer.Option(False, "--dry-run"),
+) -> None:
+    """Add a specific rule to AGENTS.md using persisted project configuration."""
+    target_dir = path.resolve()
+    registry = RuleRegistry(project_dir=target_dir, custom_rules_dir=rules_dir)
     rule = registry.get_rule(rule_id)
     if not rule:
         console.print(f"[bold red]Error:[/bold red] Rule '[yellow]{rule_id}[/yellow]' not found.")
         console.print("Run [cyan]ag-init rules list[/cyan] to inspect available rules.")
-        raise typer.Exit(code=1)
+        raise typer.Exit(code=EXIT_ERROR)
 
-    agents_md = (path / "AGENTS.md").resolve()
-    res = merge_rules_into_agents_md(agents_md, [rule], create_backup=True)
+    try:
+        config, _ = resolve_effective_config(target_dir)
+        res = merge_rules_into_agents_md(
+            target_dir / "AGENTS.md",
+            [rule],
+            config=config,
+            ag_kit_enabled="ag-kit" not in config.excluded_packages,
+            antislop_enabled="antislop-ai" not in config.excluded_packages,
+            create_backup=True,
+            dry_run=dry_run,
+        )
+    except (ConfigError, MarkerValidationError, PathSafetyError) as exc:
+        console.print(f"[bold red]Validation error:[/bold red] {exc}")
+        raise typer.Exit(code=EXIT_VALIDATION)
 
     if res.rules_added:
-        console.print(f"[green][+] Added rule '{rule_id}' to {agents_md}[/green]")
+        console.print(f"[green][+] Added rule '{rule_id}' to {res.target_path}[/green]")
     elif res.rules_updated:
-        console.print(f"[cyan][+] Updated rule '{rule_id}' in {agents_md}[/cyan]")
+        console.print(f"[cyan][+] Updated rule '{rule_id}' in {res.target_path}[/cyan]")
+    else:
+        console.print(f"[dim][=] Rule '{rule_id}' is already up to date.[/dim]")
 
 
 @rules_app.command("sync")
 def sync_rules(
-    path: Path = typer.Option(
-        Path("."),
-        "--path",
-        "-p",
-        help="Target project directory",
-    ),
-    rules_dir: Optional[Path] = typer.Option(
-        None,
-        "--rules-dir",
-        help="Custom directory containing markdown rule snippets",
-    ),
-):
-    """Re-sync currently installed tagged rules in AGENTS.md with latest templates."""
-    agents_md = (path / "AGENTS.md").resolve()
+    path: Path = typer.Option(Path("."), "--path", "-p"),
+    rules_dir: Optional[Path] = typer.Option(None, "--rules-dir"),
+    dry_run: bool = typer.Option(False, "--dry-run"),
+) -> None:
+    """Re-sync installed tagged rules in AGENTS.md using persisted runtime, language, badges, and exclusions."""
+    target_dir = path.resolve()
+    agents_md = target_dir / "AGENTS.md"
     if not agents_md.exists():
         console.print(f"[bold red]Error:[/bold red] {agents_md} does not exist.")
-        raise typer.Exit(code=1)
+        raise typer.Exit(code=EXIT_ERROR)
 
-    registry = RuleRegistry(project_dir=path, custom_rules_dir=rules_dir)
+    try:
+        config, _ = resolve_effective_config(target_dir)
+    except (ConfigError, PathSafetyError) as exc:
+        console.print(f"[bold red]Validation error:[/bold red] {exc}")
+        raise typer.Exit(code=EXIT_VALIDATION)
+
+    registry = RuleRegistry(project_dir=target_dir, custom_rules_dir=rules_dir)
     text = agents_md.read_text(encoding="utf-8")
-
-    # Find all tagged rule IDs
-    tag_pattern = re.compile(r"<!-- ag-init:rule:([a-zA-Z0-9_-]+):start -->")
-    installed_ids = tag_pattern.findall(text)
-
+    installed_ids = re.findall(r"<!-- ag-init:rule:([a-zA-Z0-9_-]+):start -->", text)
     if not installed_ids:
         console.print("[yellow]No tagged ag-init rules found in AGENTS.md to sync.[/yellow]")
         return
@@ -508,399 +628,467 @@ def sync_rules(
         else:
             missing_ids.append(rid)
 
-    res = merge_rules_into_agents_md(agents_md, rules_to_sync, create_backup=True)
-    console.print(f"[green][+] Synced {len(res.rules_updated)} rule(s) in {agents_md}[/green]")
+    try:
+        res = merge_rules_into_agents_md(
+            agents_md,
+            rules_to_sync,
+            config=config,
+            ag_kit_enabled="ag-kit" not in config.excluded_packages,
+            antislop_enabled="antislop-ai" not in config.excluded_packages,
+            create_backup=True,
+            dry_run=dry_run,
+        )
+    except (MarkerValidationError, PathSafetyError) as exc:
+        console.print(f"[bold red]Validation error:[/bold red] {exc}")
+        raise typer.Exit(code=EXIT_VALIDATION)
+
+    synced_count = len(res.rules_updated) + len(res.rules_unchanged)
+    console.print(f"[green][+] Synced {synced_count} rule(s) in {agents_md}[/green]")
     if missing_ids:
         console.print(f"[yellow][!] Could not find template for installed rules: {', '.join(missing_ids)}[/yellow]")
 
 
-@app.command("install")
-def install_cmd(
-    path: Optional[Path] = typer.Option(
-        None,
-        "--path",
-        "-p",
-        help="Source checkout directory (auto-detects local ag-init source if omitted)",
-        exists=True,
-        file_okay=False,
-        dir_okay=True,
-    ),
-    git: Optional[str] = typer.Option(
-        None,
-        "--git",
-        "-g",
-        help="Git repository URL to install from (e.g. https://github.com/org/ag-init.git)",
-    ),
-    backend: Optional[str] = typer.Option(
-        None,
-        "--backend",
-        "-b",
-        help="Tool installer backend to use: 'uv', 'pipx', or 'pip' (auto-detects highest priority)",
-    ),
-    editable: bool = typer.Option(
-        False,
-        "--editable",
-        "-e",
-        help="Install in editable mode (only applies when installing from local source)",
-    ),
-    upgrade: bool = typer.Option(
-        True,
-        "--upgrade/--no-upgrade",
-        "-U",
-        help="Force overwrite or upgrade existing installation",
-    ),
-    dry_run: bool = typer.Option(
-        False,
-        "--dry-run",
-        help="Preview command without executing",
-    ),
-):
-    """Install ag-init globally on your system using uv tool, pipx, or pip."""
-    dry_badge = " [bold red](DRY RUN)[/bold red]" if dry_run else ""
-    console.print(
-        Panel(
-            f"[bold cyan]ag-init Package Installer[/bold cyan] [dim]v{__version__}[/dim]{dry_badge}",
-            border_style="cyan",
-        )
-    )
+# ---------------------------------------------------------------------------
+# backups subcommands
+# ---------------------------------------------------------------------------
 
-    if not dry_run:
-        with console.status("[bold green]Installing ag-init globally...[/bold green]"):
-            result = install_ag_init(
-                source_path=path,
-                git_url=git,
-                backend=backend,
-                editable=editable,
-                upgrade=upgrade,
-                dry_run=dry_run,
-            )
+
+@backups_app.command("list")
+def backups_list(
+    path: Path = typer.Option(Path("."), "--path", "-p"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """List ag-init backup snapshots and preserved external backups."""
+    items = list_backups(path.resolve())
+    if as_json:
+        print(json.dumps([item.__dict__ for item in items], indent=2))
+        return
+    if not items:
+        console.print("[dim]No backups found.[/dim]")
+        return
+    table = Table(title="Workspace Backups", border_style="cyan")
+    table.add_column("ID", style="bold cyan")
+    table.add_column("Source")
+    table.add_column("Files", justify="right")
+    table.add_column("Restorable", justify="center")
+    table.add_column("Reason")
+    for item in items:
+        table.add_row(
+            item.id,
+            item.source,
+            str(item.file_count),
+            "[green]YES[/green]" if item.restorable else "[dim]NO[/dim]",
+            item.reason,
+        )
+    console.print(table)
+
+
+@backups_app.command("preview")
+def backups_preview(
+    backup_id: str = typer.Argument(..., help="Backup snapshot ID to preview"),
+    path: Path = typer.Option(Path("."), "--path", "-p"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Preview changes that restoring a backup snapshot would perform."""
+    try:
+        plan = build_restore_plan(path.resolve(), backup_id)
+    except (BackupError, PathSafetyError) as exc:
+        console.print(f"[bold red]Backup error:[/bold red] {exc}")
+        raise typer.Exit(code=EXIT_ERROR)
+    if as_json:
+        print(json.dumps(plan.to_summary_dict(), indent=2))
+        return
+    _print_plan_summary(plan, title=f"Restore Preview: {backup_id}")
+
+
+@backups_app.command("restore")
+def backups_restore(
+    backup_id: str = typer.Argument(..., help="Backup snapshot ID to restore"),
+    path: Path = typer.Option(Path("."), "--path", "-p"),
+    dry_run: bool = typer.Option(False, "--dry-run"),
+) -> None:
+    """Restore a backup snapshot after preserving the current state in a new snapshot."""
+    try:
+        report = restore_backup(path.resolve(), backup_id, dry_run=dry_run)
+    except (BackupError, PathSafetyError) as exc:
+        console.print(f"[bold red]Backup error:[/bold red] {exc}")
+        raise typer.Exit(code=EXIT_ERROR)
+    _print_plan_summary(report.plan, title=f"Restore: {backup_id}")
+    if report.error:
+        console.print(f"[bold red]Restore failed (rolled back={report.rolled_back}):[/bold red] {report.error}")
+        raise typer.Exit(code=EXIT_ERROR)
+    if dry_run:
+        console.print("[dim]Dry run — no files restored.[/dim]")
+    elif report.backup_id:
+        console.print(f"[green][+] Restored {backup_id}. Current state preserved in {report.backup_id}.[/green]")
     else:
-        result = install_ag_init(
-            source_path=path,
-            git_url=git,
-            backend=backend,
-            editable=editable,
-            upgrade=upgrade,
+        console.print(f"[dim][=] Workspace already matches snapshot {backup_id}.[/dim]")
+
+
+# ---------------------------------------------------------------------------
+# packages subcommands
+# ---------------------------------------------------------------------------
+
+
+@packages_app.command("list")
+def packages_list(
+    path: Path = typer.Option(Path("."), "--path", "-p"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """List built-in and project-local declarative registry packages."""
+    target_dir = path.resolve()
+    try:
+        reg = PackageRegistry(project_dir=target_dir if target_dir.is_dir() else None)
+    except RegistryError as exc:
+        console.print(f"[bold red]Registry error:[/bold red] {exc}")
+        raise typer.Exit(code=EXIT_VALIDATION)
+
+    pkgs = reg.list_packages(include_opt_in=True)
+    if as_json:
+        print(
+            json.dumps(
+                [
+                    {
+                        "id": p.id,
+                        "name": p.name,
+                        "version": p.version,
+                        "source_type": p.source_type,
+                        "source": p.source,
+                        "runtimes": p.runtimes,
+                        "opt_in": p.opt_in,
+                        "origin": p.origin,
+                        "dependencies": p.dependencies,
+                        "prerequisites": p.prerequisites,
+                        "description": p.description,
+                    }
+                    for p in pkgs
+                ],
+                indent=2,
+            )
+        )
+        return
+
+    table = Table(title="Declarative Package Registry", border_style="cyan")
+    table.add_column("ID", style="bold cyan")
+    table.add_column("Version")
+    table.add_column("Source Type")
+    table.add_column("Origin", style="dim")
+    table.add_column("Opt-in", justify="center")
+    table.add_column("Description")
+    for p in pkgs:
+        table.add_row(p.id, p.version, p.source_type, p.origin, "YES" if p.opt_in else "NO", p.description)
+    console.print(table)
+
+
+@packages_app.command("install")
+def packages_install(
+    package_ids: List[str] = typer.Argument(..., help="One or more package IDs from the registry"),
+    path: Path = typer.Option(Path("."), "--path", "-p"),
+    skip_upstream: bool = typer.Option(False, "--skip-upstream"),
+    dry_run: bool = typer.Option(False, "--dry-run"),
+) -> None:
+    """Install one or more packages with deterministic dependency resolution."""
+    target_dir = path.resolve()
+    try:
+        config, _ = resolve_effective_config(target_dir)
+        res = execute_workspace_operation(
+            target_dir,
+            config,
+            reason=f"packages-install:{','.join(package_ids)}",
+            requested_packages=package_ids,
+            force_install_packages=[normalize_package_id(p) for p in package_ids],
+            skip_upstream=skip_upstream,
             dry_run=dry_run,
         )
+    except (ConfigError, MarkerValidationError, PathSafetyError, RegistryError) as exc:
+        console.print(f"[bold red]Validation error:[/bold red] {exc}")
+        raise typer.Exit(code=EXIT_VALIDATION)
 
+    _print_workspace_result(res, title="Package Install Plan", dry_run=dry_run)
+    if res.exit_code != EXIT_OK:
+        raise typer.Exit(code=res.exit_code)
+
+
+@packages_app.command("update")
+def packages_update(
+    package_ids: Optional[List[str]] = typer.Argument(None, help="Optional package IDs (defaults to installed)"),
+    path: Path = typer.Option(Path("."), "--path", "-p"),
+    skip_upstream: bool = typer.Option(False, "--skip-upstream"),
+    upgrade: bool = typer.Option(False, "--upgrade", help="Allow updating pinned package versions"),
+    dry_run: bool = typer.Option(False, "--dry-run"),
+) -> None:
+    """Update installed or specified packages via 3-way hash merge."""
+    target_dir = path.resolve()
+    try:
+        config, _ = resolve_effective_config(target_dir)
+        res = execute_workspace_operation(
+            target_dir,
+            config,
+            reason="packages-update",
+            requested_packages=package_ids if package_ids else None,
+            skip_upstream=skip_upstream,
+            upgrade_packages=upgrade,
+            dry_run=dry_run,
+            only_installed_rules=(target_dir / "AGENTS.md").is_file(),
+        )
+    except (ConfigError, MarkerValidationError, PathSafetyError, RegistryError) as exc:
+        console.print(f"[bold red]Validation error:[/bold red] {exc}")
+        raise typer.Exit(code=EXIT_VALIDATION)
+
+    _print_workspace_result(res, title="Package Update Plan", dry_run=dry_run)
+    if res.exit_code != EXIT_OK:
+        raise typer.Exit(code=res.exit_code)
+
+
+@packages_app.command("remove")
+def packages_remove(
+    package_ids: List[str] = typer.Argument(..., help="One or more package IDs to remove safely"),
+    path: Path = typer.Option(Path("."), "--path", "-p"),
+    dry_run: bool = typer.Option(False, "--dry-run"),
+) -> None:
+    """Safely remove unmodified files owned exclusively by the specified package(s)."""
+    target_dir = path.resolve()
+    try:
+        config, _ = resolve_effective_config(target_dir)
+        report = remove_packages_from_workspace(target_dir, config, package_ids, dry_run=dry_run)
+    except (ConfigError, PathSafetyError, RegistryError) as exc:
+        console.print(f"[bold red]Validation error:[/bold red] {exc}")
+        raise typer.Exit(code=EXIT_VALIDATION)
+
+    _print_plan_summary(report.plan, title="Package Removal Plan")
+    if report.error:
+        console.print(f"[bold red]Removal failed:[/bold red] {report.error}")
+        raise typer.Exit(code=EXIT_ERROR)
+    if dry_run:
+        console.print("[dim]Dry run — no files removed.[/dim]")
+    elif report.backup_id:
+        console.print(f"[green][+] Removed package files cleanly. Backup: {report.backup_id}[/green]")
+
+
+# ---------------------------------------------------------------------------
+# status, doctor, migrate, measure, handoff
+# ---------------------------------------------------------------------------
+
+
+@app.command("status")
+def status_cmd(
+    path: Path = typer.Option(Path("."), "--path", "-p"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Show read-only workspace status: runtimes, profile, packages, drift, and backups."""
+    data = collect_status(path.resolve())
+    if as_json:
+        print(json.dumps(data, indent=2))
+        return
+
+    table = Table(title="Workspace Status", border_style="cyan")
+    table.add_column("Property", style="bold")
+    table.add_column("Value")
+    table.add_row("Directory", data["project_dir"])
+    table.add_row("Config present", "YES" if data["config_present"] else "NO")
+    table.add_row("Runtimes", ", ".join(data["runtimes"]) or "none")
+    table.add_row("Profile", data["profile"])
+    table.add_row("Packages", str(len(data["packages"])))
+    table.add_row("Local drift", f"{len(data['drift']['modified'])} modified, {len(data['drift']['deleted'])} deleted")
+    table.add_row(
+        "Backups",
+        f"{data['backups']['count']} total ({data['backups']['restorable_count']} restorable, latest: {data['backups']['latest_id'] or 'none'})",
+    )
+    console.print(table)
+    if data["packages"]:
+        pt = Table(title="Installed Packages", border_style="dim")
+        pt.add_column("ID", style="cyan")
+        pt.add_column("Version")
+        pt.add_column("Source")
+        pt.add_column("Skills", justify="right")
+        for p in data["packages"]:
+            pt.add_row(p["id"], p["version"], p["source"], str(p["skills_count"]))
+        console.print(pt)
+
+
+@app.command("doctor")
+def doctor_cmd(
+    path: Path = typer.Option(Path("."), "--path", "-p"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Run read-only health diagnostics with actionable fixes and documented exit codes."""
+    data = run_doctor(path.resolve())
+    if as_json:
+        print(json.dumps(data, indent=2))
+        if data["exit_code"] != EXIT_OK:
+            raise typer.Exit(code=data["exit_code"])
+        return
+
+    if not data["findings"]:
+        console.print("[bold green][+] Doctor passed — no issues found.[/bold green]")
+        return
+
+    table = Table(title="Workspace Doctor Report", border_style="cyan")
+    table.add_column("Severity", style="bold")
+    table.add_column("Code")
+    table.add_column("Path", style="dim")
+    table.add_column("Message")
+    table.add_column("Suggested Fix")
+    color_map = {"error": "red", "warning": "yellow", "info": "dim"}
+    for f in data["findings"]:
+        c = color_map.get(f["severity"], "white")
+        table.add_row(f"[{c}]{f['severity'].upper()}[/{c}]", f["code"], f["path"] or "-", f["message"], f["fix"])
+    console.print(table)
+    if data["exit_code"] != EXIT_OK:
+        raise typer.Exit(code=data["exit_code"])
+
+
+@app.command("migrate")
+def migrate_cmd(
+    path: Path = typer.Option(Path("."), "--path", "-p"),
+    dry_run: bool = typer.Option(False, "--dry-run"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Migrate legacy .codex/skills/, mixed-fork duplicates, and legacy markers safely."""
+    target_dir = path.resolve()
+    try:
+        if dry_run:
+            plan = build_migration_plan(target_dir)
+            if as_json:
+                print(json.dumps(plan.to_summary_dict(), indent=2))
+                if plan.has_conflicts():
+                    raise typer.Exit(code=EXIT_CONFLICT)
+                return
+            _print_plan_summary(plan, title="Migration Plan (DRY RUN)")
+            if plan.has_conflicts():
+                raise typer.Exit(code=EXIT_CONFLICT)
+            return
+
+        report = run_migration(target_dir, dry_run=False)
+    except (ConfigError, MarkerValidationError, PathSafetyError) as exc:
+        console.print(f"[bold red]Migration validation error:[/bold red] {exc}")
+        raise typer.Exit(code=EXIT_VALIDATION)
+
+    if as_json:
+        out = report.plan.to_summary_dict()
+        out["backup_id"] = report.backup_id
+        out["exit_code"] = report.exit_code
+        print(json.dumps(out, indent=2))
+    else:
+        _print_plan_summary(report.plan, title="Migration Summary")
+        if report.backup_id:
+            console.print(f"  [dim][+] Backup snapshot created:[/dim] {report.backup_id}")
+    if report.exit_code != EXIT_OK:
+        raise typer.Exit(code=report.exit_code)
+
+
+@app.command("measure")
+def measure_cmd(
+    path: Path = typer.Option(Path("."), "--path", "-p"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Report instruction bytes, discovered/unique/duplicate skill counts, and labeled token estimates."""
+    data = measure_context(path.resolve())
+    if as_json:
+        print(json.dumps(data, indent=2))
+        return
+
+    table = Table(title="Context Measurement", border_style="cyan")
+    table.add_column("Metric", style="bold")
+    table.add_column("Value")
+    table.add_row("Profile / Runtimes", f"{data['profile']} / {', '.join(data['runtimes']) or 'none'}")
+    table.add_row("AGENTS.md bytes", str(data["always_loaded"]["AGENTS.md_bytes"]))
+    table.add_row("GEMINI.md bytes", str(data["always_loaded"]["GEMINI.md_bytes"]))
+    table.add_row("Total always-loaded bytes", str(data["always_loaded"]["total_bytes"]))
+    table.add_row(
+        "Estimated tokens (estimate only)",
+        f"~{data['always_loaded']['estimated_tokens']} ({data['always_loaded']['estimate_method']})",
+    )
+    table.add_row("Discovered skill entries", str(data["skills"]["discovered_entries"]))
+    table.add_row("Unique skill names", str(data["skills"]["unique_names"]))
+    table.add_row("Duplicate skill names", str(data["skills"]["duplicate_count"]))
+    table.add_row("Codex agent TOMLs", f"{data['codex_agents']['count']} ({data['codex_agents']['total_bytes']} bytes)")
+    console.print(table)
+
+
+@app.command("handoff")
+def handoff_cmd(
+    path: Path = typer.Option(Path("."), "--path", "-p"),
+    objective: str = typer.Option("", "--objective", help="Current session objective"),
+    decision: Optional[List[str]] = typer.Option(None, "--decision", help="Key decision (repeatable)"),
+    risk: Optional[List[str]] = typer.Option(None, "--risk", help="Unresolved risk (repeatable)"),
+    next_step: str = typer.Option("", "--next", help="Concrete next step"),
+    output: Optional[Path] = typer.Option(None, "--output", "-o", help="Write handoff markdown to file (relative to project)"),
+) -> None:
+    """Generate a concise Markdown session handoff document."""
+    target_dir = path.resolve()
+    md = generate_handoff(
+        target_dir,
+        objective=objective,
+        decisions=decision,
+        risks=risk,
+        next_step=next_step,
+    )
+    if output is not None:
+        from ag_init.fs_ops import atomic_write_text, resolve_safe_path
+
+        rel = output.as_posix() if not output.is_absolute() else output.relative_to(target_dir).as_posix()
+        dest = resolve_safe_path(target_dir, rel)
+        atomic_write_text(dest, md)
+        console.print(f"[green][+] Wrote session handoff to {dest}[/green]")
+    else:
+        print(md)
+
+
+# ---------------------------------------------------------------------------
+# install / uninstall (global CLI lifecycle — preserved)
+# ---------------------------------------------------------------------------
+
+
+@app.command("install")
+def install_cmd(
+    path: Optional[Path] = typer.Option(None, "--path", "-p", exists=True, file_okay=False, dir_okay=True),
+    git: Optional[str] = typer.Option(None, "--git", "-g"),
+    backend: Optional[str] = typer.Option(None, "--backend", "-b"),
+    editable: bool = typer.Option(False, "--editable", "-e"),
+    upgrade: bool = typer.Option(True, "--upgrade/--no-upgrade", "-U"),
+    dry_run: bool = typer.Option(False, "--dry-run"),
+) -> None:
+    """Install ag-init globally on your system using uv tool, pipx, or pip."""
+    dry_badge = " [bold red](DRY RUN)[/bold red]" if dry_run else ""
+    console.print(Panel(f"[bold cyan]ag-init Package Installer[/bold cyan] [dim]v{__version__}[/dim]{dry_badge}", border_style="cyan"))
+    result = install_ag_init(
+        source_path=path, git_url=git, backend=backend, editable=editable, upgrade=upgrade, dry_run=dry_run
+    )
     if not result.success:
         console.print(f"[bold red]Installation failed:[/bold red] {result.output}")
-        raise typer.Exit(code=1)
-
+        raise typer.Exit(code=EXIT_ERROR)
     console.print(f"  [green][+][/green] Backend: [bold cyan]{result.backend_used}[/bold cyan]")
     console.print(f"  [green][+][/green] Command: [dim]{' '.join(result.command_executed)}[/dim]")
-
     if result.output and not dry_run:
         console.print(Panel(result.output, title="Output", border_style="dim"))
-
     if result.is_on_path:
-        console.print("\n[bold green][+] ag-init is installed and ready on your PATH![/bold green]")
-        console.print("You can now run [cyan]ag-init[/cyan] anywhere in your terminal.\n")
-    else:
-        console.print("\n[bold yellow][!] PATH Notice:[/bold yellow]")
-        if result.path_guidance:
-            console.print(f"[yellow]{result.path_guidance}[/yellow]\n")
+        console.print("\n[bold green][+] ag-init is installed and ready on your PATH![/bold green]\n")
+    elif result.path_guidance:
+        console.print(f"\n[bold yellow][!] PATH Notice:[/bold yellow]\n[yellow]{result.path_guidance}[/yellow]\n")
 
 
 @app.command("uninstall")
 def uninstall_cmd(
-    backend: Optional[str] = typer.Option(
-        None,
-        "--backend",
-        "-b",
-        help="Tool installer backend to uninstall from: 'uv', 'pipx', or 'pip'",
-    ),
-    dry_run: bool = typer.Option(
-        False,
-        "--dry-run",
-        help="Preview command without executing",
-    ),
-):
+    backend: Optional[str] = typer.Option(None, "--backend", "-b"),
+    dry_run: bool = typer.Option(False, "--dry-run"),
+) -> None:
     """Uninstall ag-init from your system."""
-    console.print(f"[bold cyan]Uninstalling ag-init...[/bold cyan]")
+    console.print("[bold cyan]Uninstalling ag-init...[/bold cyan]")
     success, output, cmd = uninstall_ag_init(backend=backend, dry_run=dry_run)
-
     if not success:
         sys.excepthook = sys.__excepthook__
         print(f"[-] Uninstallation failed: {output}", file=sys.stderr)
         sys.exit(1)
-
     if dry_run:
         console.print(f"  [green][+][/green] Command: [dim]{' '.join(cmd)}[/dim]")
         if output:
             console.print(output, markup=False)
         console.print("[bold green][+] ag-init uninstalled successfully.[/bold green]")
     else:
-        # The virtual environment files have just been deleted from disk by the uninstaller.
-        # Use standard library print and exit immediately to prevent any lazy disk imports.
         print(f"  [+] Command: {' '.join(cmd)}")
         if output:
             print(output)
         print("[+] ag-init uninstalled successfully.")
         sys.excepthook = sys.__excepthook__
         sys.exit(0)
-
-
-@app.command("update")
-def update_cmd(
-    path: Path = typer.Option(
-        Path("."),
-        "--path",
-        "-p",
-        help="Target project directory to update",
-        file_okay=False,
-        dir_okay=True,
-    ),
-    strategy: str = typer.Option(
-        "merge",
-        "--strategy",
-        help="Update strategy for .agents: 'merge' preserves local changes, 'replace' restores upstream",
-    ),
-    skip_upstream: bool = typer.Option(
-        False,
-        "--skip-upstream",
-        help="Skip running npm/ag-kit upstream updates",
-    ),
-    exclude_package: Optional[List[str]] = typer.Option(
-        None,
-        "--exclude",
-        "--exclude-package",
-        help="Exclude package from update: 'antislop-ai', 'ag-kit' (can be specified multiple times or comma-separated)",
-    ),
-    no_antislop: bool = typer.Option(
-        False,
-        "--no-antislop",
-        "--skip-antislop",
-        help="Exclude antislop-ai skills from update",
-    ),
-    no_ag_kit: bool = typer.Option(
-        False,
-        "--no-ag-kit",
-        "--skip-ag-kit",
-        help="Exclude ag-kit managed .agents tree from update",
-    ),
-    codex: bool = typer.Option(
-        False,
-        "--codex",
-        help="Update Codex CLI workspace layout (.codex/ and AGENTS.md) using ag-kit and antislop-ai",
-    ),
-    rules_dir: Optional[Path] = typer.Option(
-        None,
-        "--rules-dir",
-        help="Custom directory containing markdown rule snippets",
-        exists=True,
-        file_okay=False,
-        dir_okay=True,
-    ),
-    self_update: bool = typer.Option(
-        False,
-        "--self",
-        help="Upgrade the global ag-init CLI package itself instead of workspace",
-    ),
-    backend: Optional[str] = typer.Option(
-        None,
-        "--backend",
-        "-b",
-        help="Tool installer backend ('uv', 'pipx', 'pip') when updating with --self",
-    ),
-    git: Optional[str] = typer.Option(
-        None,
-        "--git",
-        help="Custom git repository URL when updating with --self",
-    ),
-    force: bool = typer.Option(
-        True,
-        "--force",
-        "-f",
-        help="Non-interactive execution, skip confirmations",
-    ),
-    dry_run: bool = typer.Option(
-        False,
-        "--dry-run",
-        help="Preview update actions without writing files or mutating state",
-    ),
-):
-    """Update workspace agents, skills, and rules, or upgrade ag-init itself with --self."""
-    if self_update:
-        console.print("[bold cyan]Updating ag-init globally...[/bold cyan]")
-        success, output, cmd = update_ag_init(
-            source_path=path if path != Path(".") else None,
-            git_url=git,
-            backend=backend,
-            dry_run=dry_run,
-        )
-        if not success:
-            console.print(f"[bold red]Update failed:[/bold red] {output}")
-            raise typer.Exit(code=1)
-
-        console.print(f"  [green][+][/green] Command: [dim]{' '.join(cmd)}[/dim]")
-        if output and not dry_run:
-            console.print(output, markup=False)
-        console.print("[bold green][+] ag-init updated successfully.[/bold green]")
-        return
-
-    target_dir = path.resolve()
-    runtime_subdir = ".codex" if codex else ".agents"
-    skills_target = target_dir / runtime_subdir / "skills"
-    dry_badge = " [bold red](DRY RUN)[/bold red]" if dry_run else ""
-    runtime_line = "\n[dim]Runtime: Codex CLI (.codex/)[/dim]" if codex else ""
-    console.print(
-        Panel(
-            f"[bold cyan]Antigravity Workspace Updater[/bold cyan] [dim]v{__version__}[/dim]{dry_badge}\n"
-            f"[dim]Target: {target_dir}[/dim]{runtime_line}",
-            border_style="cyan",
-        )
-    )
-
-    excluded_pkgs = parse_excluded_packages(
-        exclude_packages=exclude_package,
-        no_antislop=no_antislop,
-        no_ag_kit=no_ag_kit,
-    )
-
-    # 1. Update antislop-ai skills
-    antislop_status = "Skipped"
-    if "antislop-ai" in excluded_pkgs:
-        antislop_status = "Excluded"
-        if dry_run:
-            console.print("  [dim][dry-run][/dim] Skipped: antislop-ai skills (excluded)")
-        else:
-            console.print("  [dim][>] antislop-ai: Excluded from update[/dim]")
-    elif not skip_upstream:
-        if not dry_run:
-            if codex:
-                antislop_ok, antislop_msg = run_antislop(target_dir, skills_dir=skills_target)
-            else:
-                antislop_ok, antislop_msg = run_antislop(target_dir)
-            antislop_status = "Updated" if antislop_ok else "Fallback"
-            console.print(f"  [{'green' if antislop_ok else 'yellow'}][+] antislop-ai: {antislop_msg}[/]")
-        else:
-            console.print(f"  [dim][dry-run][/dim] Would update: [cyan]antislop-ai skills in {runtime_subdir}/skills/[/cyan]")
-            antislop_status = "Would Update"
-    else:
-        if not dry_run:
-            copied = copy_bundled_skills(skills_target)
-            antislop_status = f"Bundled ({copied} skills)"
-        else:
-            antislop_status = "Would Copy Bundled"
-
-    # 2. Update ag-kit tree
-    ag_kit_status = "Skipped"
-    if "ag-kit" in excluded_pkgs:
-        ag_kit_status = "Excluded"
-        if dry_run:
-            console.print("  [dim][dry-run][/dim] Skipped: ag-kit initialization (excluded)")
-        else:
-            console.print("  [dim][>] ag-kit: Excluded from update[/dim]")
-    elif not skip_upstream:
-        if not dry_run:
-            if codex:
-                ag_ok, ag_msg = run_ag_kit_update(target_dir, force=force, strategy=strategy, codex=True)
-            else:
-                ag_ok, ag_msg = run_ag_kit_update(target_dir, force=force, strategy=strategy)
-            ag_kit_status = "Updated" if ag_ok else "Preserved"
-            console.print(f"  [{'green' if ag_ok else 'yellow'}][+] ag-kit: {ag_msg}[/]")
-        else:
-            if codex:
-                console.print(
-                    f"  [dim][dry-run][/dim] Would execute: [cyan]ag-kit update (projected to .codex/, strategy: {strategy})[/cyan]"
-                )
-            else:
-                console.print(
-                    f"  [dim][dry-run][/dim] Would execute: [cyan]ag-kit update -f -q --no-backup -p {target_dir} --strategy {strategy}[/cyan]"
-                )
-            ag_kit_status = "Would Update"
-    else:
-        if not dry_run:
-            if codex:
-                copied = copy_bundled_codex(target_dir, strategy=strategy)
-            else:
-                copied = copy_bundled_agents(target_dir)
-            ag_kit_status = f"Bundled ({copied} files)"
-        else:
-            ag_kit_status = "Would Copy Bundled"
-
-    # 3. Discover and Sync Rules in AGENTS.md
-    registry = RuleRegistry(project_dir=target_dir, custom_rules_dir=rules_dir)
-    all_rules = registry.list_rules()
-    agents_md = target_dir / "AGENTS.md"
-
-    rules_synced = []
-    rules_added = []
-    if agents_md.exists():
-        text = agents_md.read_text(encoding="utf-8")
-        tag_pattern = re.compile(r"<!-- ag-init:rule:([a-zA-Z0-9_-]+):start -->")
-        installed_ids = set(tag_pattern.findall(text))
-
-        rules_to_merge = []
-        for r in all_rules:
-            if r.id in installed_ids or r.default:
-                rules_to_merge.append(r)
-
-        merge_res = merge_rules_into_agents_md(
-            agents_md,
-            rules_to_merge,
-            context={"language_in": "english", "language_out": "english"},
-            create_backup=True,
-            dry_run=dry_run,
-            codex=codex,
-        )
-        rules_synced = merge_res.rules_updated
-        rules_added = merge_res.rules_added
-
-        if rules_synced:
-            console.print(f"  [cyan][+] Synced existing rules in AGENTS.md:[/cyan] {', '.join(rules_synced)}")
-        if rules_added:
-            console.print(f"  [green][+] Added missing default rules to AGENTS.md:[/green] {', '.join(rules_added)}")
-    else:
-        default_rules = [r for r in all_rules if r.default]
-        merge_res = merge_rules_into_agents_md(
-            agents_md,
-            default_rules,
-            context={"language_in": "english", "language_out": "english"},
-            create_backup=True,
-            dry_run=dry_run,
-            codex=codex,
-        )
-        rules_added = merge_res.rules_added
-        if rules_added:
-            console.print(f"  [green][+] Initialized AGENTS.md with rules:[/green] {', '.join(rules_added)}")
-
-    # 4. Workspace Hygiene & Cleanup
-    git_modified, added_git = setup_gitignore(target_dir, dry_run=dry_run)
-    if git_modified:
-        console.print(f"  [green][+] Updated .gitignore:[/green] {', '.join(added_git)}")
-
-    setup_docs_directory(target_dir, dry_run=dry_run)
-
-    removed_backups = cleanup_backup_directories(target_dir, dry_run=dry_run)
-    if removed_backups:
-        console.print(f"  [dim][+] Cleaned up backup folders: {', '.join(removed_backups)}[/dim]")
-
-    # 5. Summary Table
-    table = Table(title="Workspace Update Summary", border_style="dim")
-    table.add_column("Component", style="bold")
-    table.add_column("Status", style="green")
-    table.add_column("Details")
-
-    antislop_detail = (
-        "Package excluded via CLI flag"
-        if antislop_status == "Excluded"
-        else f"Skills in {runtime_subdir}/skills/"
-    )
-    ag_kit_detail = (
-        "Package excluded via CLI flag"
-        if ag_kit_status == "Excluded"
-        else f"Managed {runtime_subdir} tree (strategy: {strategy})"
-    )
-    table.add_row("antislop-ai", antislop_status, antislop_detail)
-    table.add_row("ag-kit", ag_kit_status, ag_kit_detail)
-    rules_detail = f"{len(rules_synced)} synced, {len(rules_added)} added"
-    table.add_row("AGENTS.md", "Up to date", rules_detail)
-    table.add_row("Hygiene", "Clean", ".gitignore protected, backup folders pruned")
-
-    console.print()
-    console.print(table)
-    console.print("\n[bold green][+] Project workspace update complete![/bold green]\n")
-

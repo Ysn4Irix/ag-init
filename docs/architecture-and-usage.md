@@ -1,158 +1,77 @@
-# `ag-init` Architecture & Usage Guide
+# ag-init Architecture & Usage Guide
 
-## Introduction
+`ag-init` separates **project configuration**, **declarative package management**, **runtime adapters**, **unified rule rendering**, and **safe filesystem operations** into simple, testable Python modules.
 
-`ag-init` is an automated workspace orchestrator built in Python for developers configuring Google Antigravity and Gemini CLI environments.
+## Module Layout
 
-It consolidates what was previously a multi-step manual process into a single command:
-1. Running `npx antislop-ai` (anti-slop filters for AI agents)
-2. Running `ag-kit init` (Antigravity agents, skills, and memory system)
-3. Appending and managing opinionated team rules in `AGENTS.md` (Language directives, Badge prohibition, GitHub CI/CD policies)
-4. Enforcing workspace hygiene (`.gitignore` protection and `docs/` conventions)
+| Module | Responsibility |
+|---|---|
+| `src/ag_init/_toml.py` | Python 3.10 (`tomli`) / 3.11+ (`tomllib`) parser + deterministic validated TOML serializer |
+| `src/ag_init/fs_ops.py` | Exit codes, symlink/junction & traversal guard, SHA-256 helpers, unique backup snapshots, restore-with-prebackup, 3-way hash merge classifier, atomic `ChangePlan` + `apply_plan` with full rollback |
+| `src/ag_init/config.py` | Versioned `.ag-init/config.yaml` and generated `.ag-init/state.json`, CLI > config > legacy > defaults precedence (omitted vs explicit `False`), reliable `project_profile` inference |
+| `src/ag_init/registry.py` | Built-in (`templates/registry.yaml`) + project-local (`.ag-init/packages.yaml`) declarative package registry, topological dependency closure, cycle/conflict/skill-collision/runtime validation, integrity checks, downgrade guard |
+| `src/ag_init/runner.py` | Out-of-target staging for `ag-kit` (`npm`/`npx` → GitHub tarball → bundled) and `antislop-ai` (`npm pack` → bundled), safe archive validation, local runtime & git-policy memory adaptation |
+| `src/ag_init/adapters/` | Runtime projection adapters for **Antigravity** (`.agents/` + `AGENTS.md`), **Gemini CLI** (`GEMINI.md` + shared `.agents/skills/`), and **OpenAI Codex** (shared `.agents/skills/`, 20 `.codex/agents/*.toml`, 13 explicit `$ag-<workflow>` skills + `agents/openai.yaml`, single-owner `AGENTS.md` block, opt-in `.codex/hooks.json` & `.codex/config.toml`) |
+| `src/ag_init/rules_merger.py` | Marker validator (outside fenced code blocks) + unified dynamic renderer shared by `init`, `update`, `rules add`, and `rules sync` |
+| `src/ag_init/workspace.py` | Shared plan-and-apply orchestrator used by `init`, `update`, and `packages` commands |
+| `src/ag_init/migrate.py` | Previewable migration for legacy `.codex/skills/`, mixed-fork duplicates, legacy `ag-kit:codex` markers, and legacy `project-profile` extraction |
+| `src/ag_init/diagnostics.py` | Read-only `status`, `doctor`, `measure` (with labeled token estimates), and `handoff` |
+| `src/ag_init/hygiene.py` | Non-destructive `.gitignore` and `docs/` hygiene (never deletes backup folders) |
+| `src/ag_init/cli.py` | Thin Typer CLI handlers |
 
----
+## Configuration Precedence
 
-## Command Reference
+1. Explicit CLI flags (omitted options remain `None`, so explicit `--no-badges` or `--no-codex-hooks` cleanly override persisted `true` values)
+2. Persisted `.ag-init/config.yaml`
+3. Detected legacy artifacts (`.codex/`, `GEMINI.md`, legacy `ag-kit:codex` or `project-profile` blocks in `AGENTS.md`)
+4. Defaults (`runtimes: [antigravity]`, `profile: full`, `language_in: english`, `language_out: english`, `badges: false`, `git_policy: preserve`)
 
-### Initialization
+## Runtime Layouts (Shared Skills, Zero Duplication)
 
-```bash
-# In current working directory
-uvx ag-init
+- **Antigravity**: `.agents/` + `AGENTS.md`
+- **Gemini CLI**: `GEMINI.md` (managed `ag-init:runtime:gemini` block) + shared `.agents/skills/`
+- **OpenAI Codex**:
+  - Shared `.agents/skills/` (AG Kit + 6 Antislop skills + explicit `ag-<workflow>` skills)
+  - `.codex/agents/<role>.toml` (20 baseline roles derived from installed `agent/*.md`; omits model overrides to inherit session settings)
+  - `.agents/skills/ag-<workflow>/SKILL.md` + `agents/openai.yaml` (`policy.allow_implicit_invocation: false`) for all 13 baseline workflows; new upstream workflows are detected and surfaced
+  - Single-owner `<!-- ag-init:runtime:codex:start/end -->` block in `AGENTS.md`
+  - Opt-in `.codex/hooks.json` (with `.codex/hooks/ag_init_guard.py`) and `.codex/config.toml` MCP entries (never auto-trusts, never touches `~/.codex/`, never starts servers)
 
-# Target a specific directory
-uvx ag-init --path ./my-project
+## Declarative Package Registry & Custom Local Skills
 
-# Customize language directives
-uvx ag-init --language-in spanish --language-out spanish
+Extend the built-in registry without modifying CLI code by adding `.ag-init/packages.yaml`:
 
-# Allow decorative badges (default is --no-badges)
-uvx ag-init --badges
-
-# Supply custom team rule snippets
-uvx ag-init --rules-dir /path/to/custom/rules
-
-# Dry run preview
-uvx ag-init --dry-run
+```yaml
+schema_version: 1
+packages:
+  my-team-skill:
+    id: my-team-skill
+    name: My Team Skill
+    source_type: local_skill
+    source: custom_skills/my-team-skill
+    version: "1.0.0"
+    runtimes: [antigravity, gemini, codex]
+    dependencies: []
+    conflicts: []
+    destination: .agents/skills/my-team-skill
+    skills: [my-team-skill]
+    opt_in: true
 ```
 
----
+Optional verified integrations included in the built-in registry (all `opt_in: true`):
+- `playwright-cli` (`@playwright/cli`, https://github.com/microsoft/playwright — external npm install notice)
+- `context7-mcp` (`@upstash/context7-mcp`, https://github.com/upstash/context7 — MCP config snippet for `--codex-mcp`)
+- `gh-ci-repair`, `pr-comments`, `ticket-decomposition` (bundled on-demand skills)
 
-## Zero-Dependency Bootstrap (Clean / Fresh Machines)
+## Profiles: `full` vs `lite`
 
-If the target machine does **not have Python, uv, or pipx installed**, you can bootstrap everything with a single command without requiring admin privileges:
+- `full`: Retains all baseline workflows (13 explicit Codex skills) and full toolkit.
+- `lite`: Includes the core dependency closure and a reduced default workflow set (`plan`, `create`, `debug`, `test`, `verify`, `status`), customizable via `--workflow`.
 
-### Windows (PowerShell)
-```powershell
-powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/Ysn4Irix/ag-init/main/install.ps1 | iex"
-```
+## Context Efficiency & On-Demand Reference
 
-### macOS / Linux (Bash)
-```bash
-curl -fsSL https://raw.githubusercontent.com/Ysn4Irix/ag-init/main/install.sh | sh
-```
+Always-loaded rules in `AGENTS.md` are kept concise. Extended verification, security, delegation, and file-location checklists live on demand in `docs/engineering-reference.md`. Measure exact bytes, skill counts, duplicates, and labeled token estimates with `ag-init measure`.
 
-**How it works:**
-1. Downloads Astral's official standalone `uv` binary (which requires zero Python or compiler dependencies).
-2. `uv` downloads and manages an isolated, self-contained Python runtime in user space (`~/.local/share/uv/python`).
-3. Runs `uv tool install ag-init` from the git repository.
-4. Validates that `ag-init` is available on the shell `PATH`.
+## Offline Mode (`--skip-upstream`)
 
----
-
-## Global Package Installation (Existing Python / uv / pipx)
-
-`ag-init` can install itself permanently as a global CLI tool across your system:
-
-```bash
-# Auto-detects uv tool (or pipx/pip) and installs globally
-ag-init install
-
-# Install local development checkout in editable mode
-ag-init install --editable
-
-# Force a specific installer backend
-ag-init install --backend pipx
-
-# Dry run preview of installation commands
-ag-init install --dry-run
-
-# Update workspace (.agents tree, antislop skills, AGENTS.md rules)
-ag-init update
-
-# Exclude packages from update
-ag-init update --exclude antislop-ai
-ag-init update --no-ag-kit
-
-# Update Codex CLI workspace (.codex/ + AGENTS.md)
-ag-init update --codex
-
-# Upgrade global ag-init tool itself
-ag-init update --self
-
-# Uninstall
-ag-init uninstall
-```
-
-### Codex CLI Mode (`--codex`)
-Configure a Codex-native project tree (`.codex/skills/`, `.codex/agents/`, `.codex/rules/`, `.codex/workflows/`, `.codex/memory/`, and `AGENTS.md`) without creating an Antigravity `.agents/` folder:
-```bash
-# Initialize workspace for Codex CLI
-ag-init --codex
-
-# Combine with package exclusions
-ag-init --codex --exclude ag-kit
-```
-
-### Excluding Packages on Initialization
-```bash
-# Exclude antislop-ai skills installation
-ag-init --exclude antislop-ai
-# or
-ag-init --no-antislop
-
-# Exclude ag-kit .agents initialization
-ag-init --exclude ag-kit
-# or
-ag-init --no-ag-kit
-
-# Exclude both (initialize only AGENTS.md rules, docs, and git hygiene)
-ag-init --exclude antislop-ai,ag-kit
-```
-
-### PATH Verification & Shell Guidance
-When running `ag-init install`, the engine automatically verifies whether the binary directory is present on your active `PATH`. If missing, it provides clear setup instructions (e.g. `uv tool update-shell` or adding the user local bin directory to environment variables).
-
----
-
-## Managing Future & Custom Rules
-
-`ag-init` includes a sub-command group `rules`:
-
-```bash
-# List all discovered rules (built-in, global, custom) and check active status
-uvx ag-init rules list
-
-# Add a single rule without running full init
-uvx ag-init rules add <rule-id>
-
-# Re-sync existing rules in AGENTS.md with latest template versions
-uvx ag-init rules sync
-```
-
-### Adding Project-Scoped Rules (Zero Code Changes)
-Rules are strictly project-scoped to ensure predictability across environments. To introduce a custom rule for a project, place a `.md` file in `.ag-init/rules/` inside your target repository (or pass `--rules-dir <path>`):
-
-```markdown
----
-id: database-migrations
-name: Database Migrations Rule
-category: backend
-default: true
-description: Enforces explicit migration checks before touching models
----
-## Database Migration Standards
-Always create timestamped migrations when altering database schemas...
-```
-
-The CLI will automatically discover project-scoped rules during initialization and rule sync.
+`--skip-upstream` skips live `npm`/`npx` and GitHub tarball downloads and uses bundled templates predictably (ideal for CI, air-gapped machines, and exact `--dry-run` previews).
