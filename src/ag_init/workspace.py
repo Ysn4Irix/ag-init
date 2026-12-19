@@ -685,29 +685,50 @@ def execute_workspace_operation(
                 )
             )
 
-    # Protect runtime/workflow removals still referenced by retained skills or agents (e.g. --profile lite).
+    # Protect runtime/workflow removals still referenced by post-apply skills/agents (e.g. --profile lite),
+    # keep sibling invocation policy files for any retained workflow (including local edits), and keep
+    # Codex hook registration/script/ownership/config coupled as one atomic lifecycle operation.
     planned_runtime_removals = {e.rel_path for e in plan.entries if e.action == "remove"}
-    if planned_runtime_removals:
+    hook_mutation_planned = disabling_codex_hooks and any(
+        e.rel_path == ".codex/hooks.json" and e.action in ("remove", "update") for e in plan.entries
+    )
+    rt_check_targets = set(planned_runtime_removals)
+    if hook_mutation_planned:
+        rt_check_targets.add(".codex/hooks.json")
+    if rt_check_targets:
         from ag_init.registry import scan_skill_inventory
 
+        planned_text_overrides: Dict[str, bytes] = {
+            e.rel_path: e.content
+            for e in plan.entries
+            if e.action in ("add", "update", "replace") and e.content is not None
+        }
         rt_skill_roots = {
             label: root / label
             for label in (".agents/skills", ".codex/skills", ".gemini/skills")
             if (root / label).is_dir()
         }
-        rt_wrappers: List[Path] = []
+        rt_wrapper_rels: set[str] = set()
         if (root / ".codex" / "agents").is_dir():
-            rt_wrappers.extend(sorted((root / ".codex" / "agents").glob("*.toml")))
+            for p in sorted((root / ".codex" / "agents").glob("*.toml")):
+                rt_wrapper_rels.add(p.relative_to(root).as_posix())
         rt_scan_errors: List[Dict[str, str]] = []
         if rt_skill_roots:
             rt_inv = scan_skill_inventory(rt_skill_roots)
             rt_scan_errors = rt_inv.get("scan_errors", [])
             for item in rt_inv["entries"]:
-                rt_wrappers.append(root / Path(*item["skill_md"].split("/")))
+                rt_wrapper_rels.add(item["skill_md"])
 
-        rt_retained = [
-            p for p in rt_wrappers if p.relative_to(root).as_posix() not in planned_runtime_removals
-        ]
+        # Include incoming/updated skills and agents from the current plan (Finding #2).
+        for rel_ov in planned_text_overrides:
+            if rel_ov.startswith(".codex/agents/") and rel_ov.endswith(".toml"):
+                rt_wrapper_rels.add(rel_ov)
+            elif rel_ov.endswith("/SKILL.md") and any(
+                rel_ov.startswith(f"{pfx}/") for pfx in (".agents/skills", ".codex/skills", ".gemini/skills")
+            ):
+                rt_wrapper_rels.add(rel_ov)
+
+        rt_retained_rels = sorted(rt_wrapper_rels - planned_runtime_removals)
         rt_refs: Dict[str, List[str]] = {}
         rt_block_all = False
         rt_scan_conflicts: List[Tuple[str, str]] = []
@@ -718,37 +739,59 @@ def execute_workspace_operation(
                 err_rel = err_path.resolve().relative_to(root).as_posix()
             except ValueError:
                 err_rel = err_path.name or ".agents/skills"
-            rt_scan_conflicts.append((err_rel, f"Cannot enumerate skill directory '{err_rel}' ({err['error']}); runtime removal cancelled safely."))
+            rt_scan_conflicts.append(
+                (err_rel, f"Cannot enumerate skill directory '{err_rel}' ({err['error']}); runtime removal cancelled safely.")
+            )
             rt_block_all = True
 
-        for wrapper in rt_retained:
-            w_rel = wrapper.relative_to(root).as_posix()
-            try:
-                w_text = wrapper.read_text(encoding="utf-8", errors="replace")
-            except OSError as exc:
-                rt_scan_conflicts.append((w_rel, f"Cannot inspect retained skill/agent '{w_rel}' ({exc}); runtime removal cancelled safely."))
-                rt_block_all = True
-                continue
+        for w_rel in rt_retained_rels:
+            if w_rel in planned_text_overrides:
+                w_text = planned_text_overrides[w_rel].decode("utf-8", errors="replace")
+            else:
+                try:
+                    w_text = (root / Path(*w_rel.split("/"))).read_text(encoding="utf-8", errors="replace")
+                except OSError as exc:
+                    rt_scan_conflicts.append(
+                        (w_rel, f"Cannot inspect retained skill/agent '{w_rel}' ({exc}); runtime removal cancelled safely.")
+                    )
+                    rt_block_all = True
+                    continue
             local_refs = _resolve_local_markdown_refs(w_rel, w_text)
-            for cand in planned_runtime_removals:
+            for cand in rt_check_targets:
                 if cand in w_text or cand in local_refs:
                     lst = rt_refs.setdefault(cand, [])
                     if w_rel not in lst:
                         lst.append(w_rel)
 
-        # Keep sibling invocation policy files (e.g. agents/openai.yaml) alongside preserved skill wrappers.
         rt_keep_paths: set[str] = set(planned_runtime_removals) if rt_block_all else set(rt_refs.keys())
-        for ref_rel in list(rt_refs.keys()):
-            if ref_rel.endswith("/SKILL.md"):
-                skill_dir_prefix = ref_rel[: -len("/SKILL.md")] + "/"
-                for cand in planned_runtime_removals:
-                    if cand.startswith(skill_dir_prefix):
-                        rt_keep_paths.add(cand)
+
+        # Keep sibling invocation policy files (e.g. agents/openai.yaml) whenever a workflow SKILL.md
+        # is retained for ANY reason — reference conflict OR local edit (Finding #3).
+        retained_skill_mds = {
+            e.rel_path for e in plan.entries if e.action == "preserve_local" and e.rel_path.endswith("/SKILL.md")
+        } | {rel for rel in rt_refs.keys() if rel.endswith("/SKILL.md")}
+        for ref_rel in retained_skill_mds:
+            skill_dir_prefix = ref_rel[: -len("/SKILL.md")] + "/"
+            for cand in planned_runtime_removals:
+                if cand.startswith(skill_dir_prefix):
+                    rt_keep_paths.add(cand)
+
+        # Keep Codex hook registration, guard script, ownership flag, and config flag coupled (Finding #1).
+        hook_files = {".codex/hooks.json", ".codex/hooks/ag_init_guard.py"}
+        hook_blocked = disabling_codex_hooks and hook_reg_owned and (
+            rt_block_all or bool(hook_files & set(rt_refs.keys()))
+        )
+        if hook_blocked:
+            rt_keep_paths |= hook_files
+            next_state.codex_hook_registration_owned = True
+            if "codex" in config.runtimes and not config.codex_hooks:
+                config.codex_hooks = True
 
         if rt_keep_paths or rt_scan_conflicts:
             updated_rt_entries: List[PlanEntry] = []
             for entry in plan.entries:
-                if entry.action == "remove" and entry.rel_path in rt_keep_paths:
+                keep_update = hook_blocked and entry.rel_path == ".codex/hooks.json" and entry.action == "update"
+                if (entry.action == "remove" or keep_update) and entry.rel_path in rt_keep_paths:
                     refs = rt_refs.get(entry.rel_path)
                     if refs:
                         refs_list = ", ".join(refs[:3])
@@ -774,7 +817,7 @@ def execute_workspace_operation(
                             PlanEntry(
                                 rel_path=entry.rel_path,
                                 action="preserve_local",
-                                reason="Generated runtime file preserved due to incomplete dependency scan or retained sibling wrapper",
+                                reason="Generated runtime file preserved due to incomplete dependency scan, coupled hook state, or retained sibling wrapper",
                                 owner=entry.owner,
                                 base_hash=entry.base_hash,
                             )
