@@ -32,6 +32,7 @@ LEGACY_CODEX_START = "<!-- ag-kit:codex:start -->"
 LEGACY_CODEX_END = "<!-- ag-kit:codex:end -->"
 
 CODEX_HOOK_SCRIPT_REL = ".codex/hooks/ag_init_guard.py"
+MANAGED_HOOK_MATCHER = "Bash|Shell|shell"
 MANAGED_HOOK_COMMAND = f"python {CODEX_HOOK_SCRIPT_REL}"
 MANAGED_HOOK_OBJECT: Dict[str, Any] = {
     "type": "command",
@@ -383,14 +384,24 @@ def remove_ag_init_hook_entry(existing_text: str) -> Tuple[Optional[str], bool, 
             new_pre_list.append(group)
             continue
 
+        matcher_matches = group.get("matcher") == MANAGED_HOOK_MATCHER
         group_modified = False
         new_cmds: List[Any] = []
         for hook_obj in group["hooks"]:
-            if hook_obj == MANAGED_HOOK_OBJECT:
+            is_exact_obj = hook_obj == MANAGED_HOOK_OBJECT
+            is_guard_ref = isinstance(hook_obj, dict) and bool(
+                _GUARD_SCRIPT_REF_RE.search(str(hook_obj.get("command", "")))
+            )
+            if is_exact_obj and matcher_matches:
                 group_modified = True
                 changed = True
                 continue
-            if isinstance(hook_obj, dict) and _GUARD_SCRIPT_REF_RE.search(str(hook_obj.get("command", ""))):
+            if is_exact_obj and not matcher_matches:
+                warnings.append(
+                    f"Hook guard entry under custom matcher '{group.get('matcher')}' in .codex/hooks.json "
+                    "preserved for manual review."
+                )
+            elif is_guard_ref:
                 warnings.append(
                     "Modified ag-init hook guard entry in .codex/hooks.json preserved for manual review."
                 )

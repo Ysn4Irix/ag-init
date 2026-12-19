@@ -260,10 +260,21 @@ def _strip_state_timestamps(d: Dict) -> Dict:
     return cleaned
 
 
-def _stage_legacy_codex_sources(root: Path) -> Tuple[Dict[str, bytes], Dict[str, bytes]]:
-    """Read existing .agents/* and missing legacy 0.5.0 .codex/* trees (including scripts/rules/schemas/hooks)."""
+def _stage_legacy_codex_sources(
+    root: Path,
+    *,
+    skip_targets: Optional[Set[str]] = None,
+    stage_legacy_copies: bool = True,
+) -> Tuple[Dict[str, bytes], Dict[str, bytes]]:
+    """Read existing .agents/* and (when allowed) missing legacy 0.5.0 .codex/* trees.
+
+    Skips any target path in `skip_targets` (previously imported paths that may have been
+    intentionally deleted locally) and skips legacy staging entirely when `stage_legacy_copies`
+    is False (e.g. `ag-kit` is excluded/removed).
+    """
     staged: Dict[str, bytes] = {}
     to_copy_to_agents: Dict[str, bytes] = {}
+    skipped = skip_targets or set()
 
     for _old_sub, new_sub in _LEGACY_DIR_MAP:
         src_dir = root / Path(*new_sub.split("/"))
@@ -277,6 +288,9 @@ def _stage_legacy_codex_sources(root: Path) -> Tuple[Dict[str, bytes], Dict[str,
                         continue
                     rel = f"{new_sub}/{fpath.relative_to(src_dir).as_posix()}"
                     staged[rel] = fpath.read_bytes()
+
+    if not stage_legacy_copies:
+        return staged, to_copy_to_agents
 
     for old_sub, new_sub in _LEGACY_DIR_MAP:
         old_dir = root / Path(*old_sub.split("/"))
@@ -295,7 +309,7 @@ def _stage_legacy_codex_sources(root: Path) -> Tuple[Dict[str, bytes], Dict[str,
                 if is_link_or_junction(fpath) or not fpath.is_file():
                     continue
                 target_rel = f"{new_sub}/{fpath.relative_to(old_dir).as_posix()}"
-                if target_rel in staged:
+                if target_rel in staged or target_rel in skipped:
                     continue
                 raw_bytes = fpath.read_bytes()
                 if fpath.suffix.lower() in _TEXT_SUFFIXES:
@@ -387,11 +401,24 @@ def build_migration_plan(project_dir: Path) -> ChangePlan:
             agents_md_conflict = "Malformed legacy ag-kit:codex start marker without matching end marker."
 
     defer_antislop_skills: Set[str] = set()
-    if agents_md_conflict is not None:
-        defer_antislop_skills = _referenced_antislop_skills_in_block(existing_md)
+    referenced_as_skills = _referenced_antislop_skills_in_block(existing_md)
+    unresolved_precheck = [
+        f".codex/skills/{s}/SKILL.md"
+        for s in sorted(referenced_as_skills)
+        if not (root / ".codex" / "skills" / s / "SKILL.md").is_file()
+        and not (root / ".agents" / "skills" / s / "SKILL.md").is_file()
+    ]
+    if agents_md_conflict is not None or unresolved_precheck:
+        # Defer moving ALL Antislop skills referenced by the block so zero working links break on conflict.
+        defer_antislop_skills = set(referenced_as_skills)
         if defer_antislop_skills:
+            reason_why = (
+                "legacy marker conflict"
+                if agents_md_conflict is not None
+                else f"missing referenced skill(s): {', '.join(unresolved_precheck)}"
+            )
             plan.warnings.append(
-                "Deferred moving Antislop skill(s) referenced by preserved AGENTS.md until legacy marker conflict is resolved: "
+                f"Deferred moving Antislop skill(s) referenced by preserved AGENTS.md ({reason_why}): "
                 + ", ".join(sorted(defer_antislop_skills))
             )
 
@@ -412,20 +439,32 @@ def build_migration_plan(project_dir: Path) -> ChangePlan:
             )
         return plan
 
+    ag_kit_excluded = "ag-kit" in cfg.excluded_packages
+    antislop_excluded = "antislop-ai" in cfg.excluded_packages
+    previously_imported = set(existing_state.imported_legacy_paths)
+
     planned_add_bytes: Dict[str, bytes] = {}
     planned_remove_paths: Set[str] = set()
     moved_skill_files: List[Tuple[str, str, bytes]] = []  # (src_rel, dest_rel, raw_bytes)
+    migration_origin_paths: Set[str] = set()
 
     # 1. Stage legacy 0.5.0 .codex/{agents,workflows,memory,rules,scripts,schemas,hooks} -> .agents/*
-    staged_sources, missing_shared_copies = _stage_legacy_codex_sources(root)
+    # Respect package exclusions and previously imported paths (do not resurrect removed ag-kit or deleted files).
+    staged_sources, missing_shared_copies = _stage_legacy_codex_sources(
+        root,
+        skip_targets=previously_imported,
+        stage_legacy_copies=not ag_kit_excluded,
+    )
     for rel_path, data in sorted(missing_shared_copies.items()):
         dest = resolve_safe_path(root, rel_path)
         if not dest.exists():
             planned_add_bytes[rel_path] = data
+            migration_origin_paths.add(rel_path)
 
-    # 2. Collect legacy .codex/skills/ -> shared .agents/skills/ moves (recursive, link-safe)
+    # 2. Collect legacy .codex/skills/ -> shared .agents/skills/ moves grouped atomically by top-level skill
     legacy_codex_skills = root / ".codex" / "skills"
     if legacy_codex_skills.is_dir() and not is_link_or_junction(legacy_codex_skills):
+        files_by_skill: Dict[str, List[Tuple[str, str, Path, Path]]] = {}
         for dirpath, dirnames, filenames in os.walk(legacy_codex_skills, followlinks=False):
             cur = Path(dirpath)
             dirnames[:] = sorted(d for d in dirnames if not is_link_or_junction(cur / d))
@@ -435,38 +474,61 @@ def build_migration_plan(project_dir: Path) -> ChangePlan:
                     continue
                 rel_inside = src_file.relative_to(legacy_codex_skills).as_posix()
                 top_skill = rel_inside.split("/")[0]
-                if top_skill in defer_antislop_skills:
-                    continue
                 src_rel = f".codex/skills/{rel_inside}"
                 dest_rel = f".agents/skills/{rel_inside}"
-                src_bytes = src_file.read_bytes()
                 dest_file = resolve_safe_path(root, dest_rel)
+                files_by_skill.setdefault(top_skill, []).append((src_rel, dest_rel, src_file, dest_file))
 
+        for top_skill, entries in sorted(files_by_skill.items()):
+            if top_skill in defer_antislop_skills:
+                continue
+            if antislop_excluded and top_skill.startswith("antislop"):
+                continue
+
+            # Check whole skill unit first: if ANY file differs from .agents/skills/<top_skill>/,
+            # defer moving ALL sibling files (e.g. references/local.md) so the retained skill stays intact!
+            conflicting_entries = []
+            for src_rel, dest_rel, src_file, dest_file in entries:
+                if dest_file.exists():
+                    if sha256_bytes(src_file.read_bytes()) != sha256_bytes(dest_file.read_bytes()):
+                        conflicting_entries.append((src_rel, dest_rel))
+
+            if conflicting_entries:
+                for src_rel, dest_rel in conflicting_entries:
+                    plan.entries.append(
+                        PlanEntry(
+                            rel_path=src_rel,
+                            action="conflict",
+                            reason=(
+                                f"Differs from shared {dest_rel}; entire '{top_skill}' legacy skill "
+                                "and its supporting files preserved for manual review."
+                            ),
+                            owner="migrate",
+                        )
+                    )
+                continue
+
+            for src_rel, dest_rel, src_file, dest_file in entries:
+                if dest_rel in previously_imported and not dest_file.exists():
+                    # Previously imported and intentionally deleted locally — do not resurrect!
+                    continue
+                src_bytes = src_file.read_bytes()
                 if not dest_file.exists():
                     moved_skill_files.append((src_rel, dest_rel, src_bytes))
                     planned_add_bytes[dest_rel] = src_bytes
+                    migration_origin_paths.add(dest_rel)
                     planned_remove_paths.add(src_rel)
                 else:
-                    dest_bytes = dest_file.read_bytes()
-                    if sha256_bytes(src_bytes) == sha256_bytes(dest_bytes):
-                        planned_remove_paths.add(src_rel)
-                        plan.entries.append(
-                            PlanEntry(
-                                rel_path=src_rel,
-                                action="remove",
-                                reason=f"Exact duplicate of shared {dest_rel}",
-                                owner="migrate",
-                            )
+                    # Exact duplicate (already verified identical above)
+                    planned_remove_paths.add(src_rel)
+                    plan.entries.append(
+                        PlanEntry(
+                            rel_path=src_rel,
+                            action="remove",
+                            reason=f"Exact duplicate of shared {dest_rel}",
+                            owner="migrate",
                         )
-                    else:
-                        plan.entries.append(
-                            PlanEntry(
-                                rel_path=src_rel,
-                                action="conflict",
-                                reason=f"Differs from shared {dest_rel}; both preserved for manual review.",
-                                owner="migrate",
-                            )
-                        )
+                    )
 
     # Translate recognized .codex/* script/skill references inside moved skill files using full planned filesystem
     all_planned_files = set(planned_add_bytes.keys())
@@ -686,23 +748,18 @@ def build_migration_plan(project_dir: Path) -> ChangePlan:
                     )
                 )
 
-    # 7. Record verified historical 0.5.0 baselines in state.json (Finding #3 — never adopt unknown edits)
+    # 7. Record verified historical 0.5.0 baselines ONLY for paths actually moved/staged by this migration
+    # (NEVER adopt pre-existing untracked files already sitting under .agents/ — Finding #1!)
     ag_kit_known, antislop_known = _load_known_historical_hashes()
     ag_kit_version = "unknown"
     antislop_version = "unknown"
     ag_kit_recorded = 0
     antislop_recorded = 0
 
-    for rel_path in sorted(all_planned_files):
-        if rel_path in next_state.managed_files:
+    for rel_path in sorted(migration_origin_paths):
+        if rel_path in next_state.managed_files or rel_path not in planned_add_bytes:
             continue
-        if rel_path in planned_add_bytes:
-            raw = planned_add_bytes[rel_path]
-        else:
-            fp = root / rel_path
-            if not fp.is_file():
-                continue
-            raw = fp.read_bytes()
+        raw = planned_add_bytes[rel_path]
         digest = sha256_bytes(raw)
         digest_lf = sha256_bytes(raw.replace(b"\r\n", b"\n"))
         if rel_path in ag_kit_known and (digest in ag_kit_known[rel_path] or digest_lf in ag_kit_known[rel_path]):
@@ -711,12 +768,48 @@ def build_migration_plan(project_dir: Path) -> ChangePlan:
         elif rel_path in antislop_known and (digest in antislop_known[rel_path] or digest_lf in antislop_known[rel_path]):
             next_state.record_file(rel_path, digest, owner="antislop-ai", source_package="antislop-ai", managed=True)
             antislop_recorded += 1
-        if rel_path == ".agents/VERSION":
-            ag_kit_version = raw.decode("utf-8", errors="replace").strip() or ag_kit_version
-        elif rel_path == ".agents/skills/antislop/VERSION":
-            antislop_version = raw.decode("utf-8", errors="replace").strip() or antislop_version
 
-    if ag_kit_recorded > 0 and "ag-kit" not in next_state.packages:
+    # Record completed legacy imports so deleted files are never resurrected on repeat migrate (Finding #4)
+    if migration_origin_paths:
+        next_state.imported_legacy_paths = sorted(
+            set(next_state.imported_legacy_paths) | set(migration_origin_paths)
+        )
+
+    # Derive versions truthfully from resulting .agents/ OR legacy .codex/ source (Finding #5)
+    for ver_candidate in (".agents/VERSION", ".codex/VERSION"):
+        if ver_candidate in planned_add_bytes:
+            ag_kit_version = planned_add_bytes[ver_candidate].decode("utf-8", errors="replace").strip() or ag_kit_version
+            break
+        vp = root / Path(*ver_candidate.split("/"))
+        if vp.is_file():
+            ag_kit_version = vp.read_text(encoding="utf-8", errors="replace").strip() or ag_kit_version
+            break
+
+    for as_ver_candidate in (
+        ".agents/skills/antislop/VERSION",
+        ".codex/skills/antislop/VERSION",
+    ):
+        if as_ver_candidate in planned_add_bytes:
+            antislop_version = planned_add_bytes[as_ver_candidate].decode("utf-8", errors="replace").strip() or antislop_version
+            break
+        vp = root / Path(*as_ver_candidate.split("/"))
+        if vp.is_file():
+            antislop_version = vp.read_text(encoding="utf-8", errors="replace").strip() or antislop_version
+            break
+
+    # Derive installed Antislop skill list strictly from verified SKILL.md files present in resulting workspace!
+    actual_antislop_skills: Set[str] = set()
+    for rel_p in all_planned_files:
+        parts = rel_p.split("/")
+        if len(parts) == 4 and parts[0] == ".agents" and parts[1] == "skills" and parts[2].startswith("antislop") and parts[3] == "SKILL.md":
+            actual_antislop_skills.add(parts[2])
+    if (root / ".codex" / "skills").is_dir():
+        for smd in (root / ".codex" / "skills").glob("antislop*/SKILL.md"):
+            rel_s = smd.relative_to(root).as_posix()
+            if rel_s not in planned_remove_paths:
+                actual_antislop_skills.add(smd.parent.name)
+
+    if not ag_kit_excluded and ag_kit_recorded > 0 and "ag-kit" not in next_state.packages:
         next_state.packages["ag-kit"] = InstalledPackageState(
             id="ag-kit",
             version=ag_kit_version,
@@ -725,14 +818,14 @@ def build_migration_plan(project_dir: Path) -> ChangePlan:
             destination=".agents",
             skills=[],
         )
-    if antislop_recorded > 0 and "antislop-ai" not in next_state.packages:
+    if not antislop_excluded and antislop_recorded > 0 and actual_antislop_skills and "antislop-ai" not in next_state.packages:
         next_state.packages["antislop-ai"] = InstalledPackageState(
             id="antislop-ai",
             version=antislop_version,
             source="migrated-legacy",
             installed_at=now_iso,
             destination=".agents/skills",
-            skills=["antislop", "antislop-ui", "antislop-copywriting", "antislop-human", "antislop-layoutmobile", "antislop-code"],
+            skills=sorted(actual_antislop_skills),
         )
     if generated_workflow_names:
         next_state.known_workflows = sorted(set(next_state.known_workflows) | set(generated_workflow_names))

@@ -442,8 +442,13 @@ def execute_workspace_operation(
 
     # Reconcile previously owned runtime/adapter/hook files that are no longer desired
     # (e.g. switching profile full -> lite or passing --no-codex-hooks).
+    # Only touch .codex/hooks.json when Codex is active AND ag-init previously recorded hook ownership!
     preserve_guard_script = False
-    if not config.codex_hooks:
+    had_recorded_hooks = (
+        ".codex/hooks.json" in existing_state.managed_files
+        or ".codex/hooks/ag_init_guard.py" in existing_state.managed_files
+    )
+    if "codex" in config.runtimes and not config.codex_hooks and had_recorded_hooks:
         hooks_path = resolve_safe_path(root, ".codex/hooks.json")
         if hooks_path.is_file():
             from ag_init.adapters.codex import remove_ag_init_hook_entry
