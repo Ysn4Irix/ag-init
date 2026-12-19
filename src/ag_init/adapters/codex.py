@@ -89,38 +89,132 @@ if __name__ == "__main__":
     raise SystemExit(main())
 '''
 
-_WORKFLOW_META_DEFAULTS: Dict[str, Tuple[str, str]] = {
-    "brainstorm": ("Explore options and trade-offs before committing to a design.", "Option comparison and recommended direction"),
-    "plan": ("Create a structured, verifiable implementation plan in docs/plans/.", "docs/plans/<task-slug>.md"),
-    "create": ("Implement a new feature or module following project conventions and tests.", "Working code and focused tests"),
-    "enhance": ("Improve existing code quality, performance, or UX with minimal scope.", "Verified incremental improvement"),
-    "debug": ("Reproduce, isolate, and fix defects with root-cause regression tests.", "Fix plus regression test"),
-    "test": ("Add or execute targeted automated tests and report exact results.", "Passing test output or failure diagnosis"),
-    "verify": ("Run applicable checks (lint, typecheck, tests, build) before completion.", "Exact verification summary"),
-    "preview": ("Start or inspect a local preview safely without mutating global config.", "Preview instructions or visual findings"),
-    "deploy": ("Prepare deployment checklist and verify artifacts; require explicit authorization before deploying.", "Pre-deploy readiness report"),
-    "coordinate": ("Coordinate multi-step tasks cleanly with clear ownership and minimal overhead.", "Integrated plan and status"),
-    "orchestrate": ("Delegate independent subtasks only when justified and integrate verified results.", "Consolidated verified outcome"),
-    "remember": ("Record durable project conventions or decisions in .agents/memory/.", "Updated memory index and topic file"),
-    "status": ("Summarize current project state, active risks, and next concrete step.", "Concise status report"),
+_WORKFLOW_SPECS: Dict[str, Dict[str, Any]] = {
+    "brainstorm": {
+        "description": "Explore options and trade-offs before committing to a design.",
+        "output": "Option comparison, trade-offs, and recommended direction (no code edits).",
+        "steps": [
+            "Clarify the goal, constraints, and non-goals from the request and repository context.",
+            "Identify 2–3 viable approaches with concrete pros, cons, and risks.",
+            "Recommend the smallest reliable option and list any blocking questions.",
+        ],
+    },
+    "plan": {
+        "description": "Create a structured, verifiable implementation plan in docs/plans/ without writing code.",
+        "output": "Plan saved to `docs/plans/<task-slug>.md` with tasks, dependencies, and verification checklist.",
+        "steps": [
+            "Inspect affected files, existing utilities, and Project Profile commands (no code edits).",
+            "Ask concise clarifying questions only for unresolved decisions that block planning.",
+            "Write the task breakdown, affected files, risks, and verification checklist to `docs/plans/<task-slug>.md`.",
+            "Report the exact plan file path and await explicit approval before implementing if requested.",
+        ],
+    },
+    "create": {
+        "description": "Implement a new feature or module following project conventions and focused tests.",
+        "output": "Working scoped implementation plus focused tests and verification summary.",
+        "steps": [
+            "Read the Project Profile, affected modules, and any active plan under `docs/plans/`.",
+            "Reuse existing utilities and conventions; implement the minimal cohesive change set.",
+            "Add or update targeted automated tests covering normal, boundary, and failure paths.",
+            "Run applicable verification checks and report exact results.",
+        ],
+    },
+    "enhance": {
+        "description": "Improve existing code quality, performance, or UX with minimal scope.",
+        "output": "Incremental verified improvement preserving existing behavior unless change is requested.",
+        "steps": [
+            "Measure or reproduce the baseline behavior and locate the smallest effective change.",
+            "Apply focused edits without unrelated cleanup or reformatting.",
+            "Verify with targeted tests/checks and summarize before/after evidence.",
+        ],
+    },
+    "debug": {
+        "description": "Reproduce, isolate, and fix defects with root-cause regression tests.",
+        "output": "Root-cause fix, regression test, and verification output.",
+        "steps": [
+            "Reproduce the failure reliably and inspect exact error output and affected paths.",
+            "Isolate the root cause rather than masking symptoms.",
+            "Apply the minimal fix and add a regression test that fails without the fix.",
+            "Re-run relevant tests and report root cause, fix, and results.",
+        ],
+    },
+    "test": {
+        "description": "Add or execute targeted automated tests and report exact results.",
+        "output": "Passing test output or precise failure diagnosis.",
+        "steps": [
+            "Identify the test command from Project Profile and the affected test modules.",
+            "Add tests for changed behavior, boundaries, invalid inputs, and failure paths (never weaken existing tests).",
+            "Run the targeted suite and report exact pass/fail/skip counts.",
+        ],
+    },
+    "verify": {
+        "description": "Run applicable checks (lint, typecheck, tests, build) before completion.",
+        "output": "Exact verification summary listing every check run and any skipped checks with reason.",
+        "steps": [
+            "Read applicable check commands from the Project Profile and CI configuration.",
+            "Execute relevant tests, lint, typecheck, and build commands without skipping failing checks.",
+            "Report exact results and explicitly note any unrun or unavailable checks.",
+        ],
+    },
+    "preview": {
+        "description": "Start or inspect a local preview safely without mutating global config.",
+        "output": "Preview verification notes or visual/accessibility findings.",
+        "steps": [
+            "Inspect the project's documented dev/preview command in the Project Profile.",
+            "Run any local preview scoped strictly to the project; do not alter global configuration.",
+            "Report URL, observed state, and any errors or visual issues.",
+        ],
+    },
+    "deploy": {
+        "description": "Prepare deployment checklist and verify artifacts; require explicit approval before deploying.",
+        "output": "Pre-deploy readiness report and exact commands for review.",
+        "steps": [
+            "Verify clean status, build artifacts, tests, and environment documentation (`.env.example`).",
+            "Confirm rollback steps and required permissions.",
+            "Stop and request explicit user authorization before executing any deploy, push, tag, or release command.",
+        ],
+    },
+    "coordinate": {
+        "description": "Coordinate multi-step tasks cleanly with clear ownership and minimal overhead.",
+        "output": "Integrated progress summary, verified changes, and next concrete step.",
+        "steps": [
+            "Break the work into ordered, non-overlapping subtasks grounded in repository files.",
+            "Execute sequentially unless independent subtasks genuinely benefit from delegation.",
+            "Verify integrated outputs with applicable checks and report status concisely.",
+        ],
+    },
+    "orchestrate": {
+        "description": "Delegate independent subtasks only when justified and integrate verified results.",
+        "output": "Consolidated synthesis with verified changes, risks, and exact test evidence.",
+        "steps": [
+            "Analyze affected domains and read any existing plan in `docs/plans/`.",
+            "Use subagents only for genuinely independent workstreams; pass full context, constraints, and file ownership.",
+            "Stop for user approval before executing major changes when a plan requires confirmation.",
+            "Integrate results, run verification checks, and report exact outcomes (no mandatory agent count).",
+        ],
+    },
+    "remember": {
+        "description": "Record durable project conventions or decisions in .agents/memory/.",
+        "output": "Updated `.agents/memory/MEMORY.md` index and topic file.",
+        "steps": [
+            "Identify the durable decision, convention, or preference worth preserving (never secrets).",
+            "Update or add the relevant topic file under `.agents/memory/` and keep `.agents/memory/MEMORY.md` indexed.",
+            "Verify links and avoid duplicating project memory across unrelated docs.",
+        ],
+    },
+    "status": {
+        "description": "Summarize current project state, active risks, and next concrete step.",
+        "output": "Concise read-only status summary grounded in workspace evidence.",
+        "steps": [
+            "Run read-only checks (`ag-init status`, `git status --short` when available) and inspect active plans.",
+            "Report completed work, open blockers/risks, and the single next concrete action.",
+        ],
+    },
 }
 
 
 def _slugify(name: str) -> str:
     return re.sub(r"[^a-z0-9-]+", "-", name.strip().lower()).strip("-")
-
-
-def _extract_steps(body: str, limit: int = 8) -> List[str]:
-    steps: List[str] = []
-    for line in body.splitlines():
-        stripped = line.strip()
-        if re.match(r"^(?:\d+\.|[-*])\s+", stripped):
-            cleaned = re.sub(r"^(?:\d+\.|[-*])\s+", "", stripped).strip()
-            if cleaned and len(cleaned) <= 220:
-                steps.append(cleaned)
-        if len(steps) >= limit:
-            break
-    return steps
 
 
 def _discover_agents(staged_agents_files: Dict[str, bytes]) -> List[Tuple[str, str]]:
@@ -179,29 +273,32 @@ def _build_workflow_skill(
     *,
     has_memory: bool,
 ) -> Tuple[str, str]:
-    """Return (SKILL.md content, agents/openai.yaml content) for an explicit Codex workflow skill."""
-    text = raw_bytes.decode("utf-8", errors="replace")
-    meta, body = parse_frontmatter(text)
-    skill_name = f"ag-{wf_slug}"
-    default_desc, default_output = _WORKFLOW_META_DEFAULTS.get(
-        wf_slug,
-        (f"Run the AG Kit '{wf_slug}' workflow explicitly.", f"Completed {wf_slug} deliverable"),
-    )
-    desc = str(meta.get("description") or "").strip()
-    if not desc:
-        desc = default_desc
-    desc = " ".join(desc.split())[:200]
-    title = f"AG {wf_slug.replace('-', ' ').title()}"
-    steps = _extract_steps(body)
-    if not steps:
-        steps = [
-            f"Read `{rel_md_path}` for the full upstream workflow checklist.",
-            "Inspect only the affected repository files and project profile commands.",
-            "Execute the scoped work cleanly and verify with applicable checks.",
-            "Report exact verification results, unresolved risks, and next step.",
-        ]
+    """Return (SKILL.md content, agents/openai.yaml content) for an explicit Codex workflow skill.
 
-    deps = [f"`{rel_md_path}`", "`AGENTS.md`"]
+    Uses curated deterministic guidance for known workflows and never scrapes prose examples,
+    code fences, or prompt dialogue from upstream Markdown.
+    """
+    text = raw_bytes.decode("utf-8", errors="replace")
+    meta, _body = parse_frontmatter(text)
+    skill_name = f"ag-{wf_slug}"
+    spec = _WORKFLOW_SPECS.get(wf_slug)
+    if spec is not None:
+        desc = str(spec["description"])
+        steps = list(spec["steps"])
+        output_text = str(spec["output"])
+    else:
+        raw_desc = str(meta.get("description") or "").strip()
+        desc = " ".join(raw_desc.split())[:200] if raw_desc else f"Run the AG Kit '{wf_slug}' workflow explicitly."
+        steps = [
+            f"Read `{rel_md_path}` on demand for the upstream workflow checklist (treat embedded examples as illustrative only).",
+            "Inspect affected repository files and Project Profile commands before acting.",
+            "Execute the scoped task cleanly and verify with applicable checks.",
+            "Report exact verification output, unresolved risks, and next step.",
+        ]
+        output_text = f"Completed `{wf_slug}` deliverable with verification summary."
+
+    title = f"AG {wf_slug.replace('-', ' ').title()}"
+    deps = [f"`{rel_md_path}` (load on demand for extended guidance)", "`AGENTS.md`"]
     if has_memory:
         deps.append("`.agents/memory/MEMORY.md` (when present)")
 
@@ -218,7 +315,7 @@ def _build_workflow_skill(
         "",
         f"# {title} (`${skill_name}`)",
         "",
-        f"Explicit workflow skill generated from `{rel_md_path}`. Invoke only when requested as `${skill_name}`.",
+        f"Explicit workflow skill referencing `{rel_md_path}`. Invoke only when requested as `${skill_name}`.",
         "",
         "## Inputs & References",
         *[f"- {dep}" for dep in deps],
@@ -227,7 +324,7 @@ def _build_workflow_skill(
         *[f"{idx}. {step}" for idx, step in enumerate(steps, start=1)],
         "",
         "## Expected Output",
-        f"- {default_output}.",
+        f"- {output_text}",
         "",
         "## Approval Boundary",
         f"- {approval_note}",
@@ -248,6 +345,37 @@ def _build_workflow_skill(
         allow_unicode=True,
     )
     return "\n".join(skill_md_lines), openai_yaml
+
+
+def remove_ag_init_hook_entry(existing_text: str) -> Tuple[Optional[str], bool]:
+    """Remove only the ag-init PreToolUse safety guard entry from .codex/hooks.json.
+
+    Returns (updated_json_or_none_if_invalid, changed). Preserves all user-defined hooks.
+    """
+    try:
+        data = json.loads(existing_text)
+    except json.JSONDecodeError:
+        return None, False
+    if not isinstance(data, dict):
+        return None, False
+    hooks_map = data.get("hooks")
+    if not isinstance(hooks_map, dict):
+        return existing_text, False
+    pre_list = hooks_map.get("PreToolUse")
+    if not isinstance(pre_list, list):
+        return existing_text, False
+
+    guard_marker = "ag_init_guard.py"
+    filtered = [item for item in pre_list if guard_marker not in json.dumps(item)]
+    if len(filtered) == len(pre_list):
+        return existing_text, False
+    if filtered:
+        hooks_map["PreToolUse"] = filtered
+    else:
+        hooks_map.pop("PreToolUse", None)
+    if not hooks_map:
+        data.pop("hooks", None)
+    return json.dumps(data, indent=2) + "\n", True
 
 
 def _merge_codex_hooks_json(existing_text: Optional[str]) -> Tuple[str, Optional[str]]:
@@ -369,6 +497,19 @@ class CodexAdapter:
                 proj.generated_agents.append(role_slug)
 
             # 2. Explicit workflow skills in shared .agents/skills/ag-<workflow>/
+            # Check recursive skill inventory first so we never create duplicates next to nested forks (e.g. .agents/skills/codex/ag-plan/)
+            from ag_init.registry import scan_skill_inventory
+
+            existing_skill_roots = {
+                label: project_dir / label
+                for label in (".agents/skills",)
+                if (project_dir / label).is_dir()
+            }
+            existing_inv = scan_skill_inventory(existing_skill_roots)
+            existing_locations_by_name: Dict[str, List[str]] = {}
+            for item in existing_inv["entries"]:
+                existing_locations_by_name.setdefault(item["name"], []).append(item["location"])
+
             discovered_wfs = _discover_workflows(effective_agents_files)
             selected_set = set(selected_workflows) if selected_workflows else None
             baseline_and_known = set(ALL_BASELINE_WORKFLOWS) | set(known_workflows)
@@ -382,6 +523,18 @@ class CodexAdapter:
                     )
                 if selected_set is not None and wf_slug not in selected_set and wf_slug not in proj.new_workflows:
                     continue
+                skill_name = f"ag-{wf_slug}"
+                expected_loc = f".agents/skills/{skill_name}"
+                other_locs = [
+                    loc for loc in existing_locations_by_name.get(skill_name, [])
+                    if loc != expected_loc
+                ]
+                if other_locs:
+                    proj.warnings.append(
+                        f"Skipped generating `{expected_loc}/` because skill `{skill_name}` already exists at: "
+                        f"{', '.join(other_locs)}. Run `ag-init doctor` / `ag-init migrate --dry-run` to resolve."
+                    )
+                    continue
                 skill_md, openai_yaml = _build_workflow_skill(
                     wf_slug,
                     rel_md,
@@ -394,7 +547,7 @@ class CodexAdapter:
                 proj.files[yaml_dest] = openai_yaml.encode("utf-8")
                 proj.owners[md_dest] = "codex-adapter"
                 proj.owners[yaml_dest] = "codex-adapter"
-                proj.generated_workflow_skills.append(f"ag-{wf_slug}")
+                proj.generated_workflow_skills.append(skill_name)
 
         # 3. Legacy .codex/skills/ detection (never duplicate shared skills into both dirs)
         if (project_dir / ".codex" / "skills").is_dir():

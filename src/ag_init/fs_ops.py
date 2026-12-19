@@ -317,6 +317,7 @@ class ApplyReport:
     backup_id: Optional[str] = None
     backup_path: Optional[Path] = None
     rolled_back: bool = False
+    rollback_failures: List[Dict[str, str]] = field(default_factory=list)
     error: Optional[str] = None
 
     @property
@@ -649,6 +650,8 @@ def apply_plan(
                 removed_paths.append(entry.rel_path)
     except Exception as exc:
         # 3. Roll back every mutation applied before failure, including newly created files.
+        # Record per-path failures and verify original bytes / removal before claiming full recovery.
+        rollback_failures: List[Dict[str, str]] = []
         for entry, target in reversed(applied_entries):
             meta = backup_by_rel.get(entry.rel_path)
             try:
@@ -656,12 +659,36 @@ def apply_plan(
                     if target.exists() and target.is_file():
                         target.unlink()
                         _prune_empty_dirs(target.parent, plan.root)
-                elif meta.backup_file:
+                    if target.exists():
+                        rollback_failures.append(
+                            {"path": entry.rel_path, "reason": "Newly created file could not be removed"}
+                        )
+                else:
+                    if not meta.backup_file:
+                        rollback_failures.append(
+                            {"path": entry.rel_path, "reason": "Missing backup_file reference in snapshot manifest"}
+                        )
+                        continue
                     backup_src = resolve_safe_path(snapshot.path, meta.backup_file)
-                    if backup_src.is_file():
-                        atomic_write_bytes(target, backup_src.read_bytes())
-            except Exception:
-                pass
+                    if not backup_src.is_file():
+                        rollback_failures.append(
+                            {"path": entry.rel_path, "reason": f"Snapshot backup file missing: {meta.backup_file}"}
+                        )
+                        continue
+                    original_bytes = backup_src.read_bytes()
+                    atomic_write_bytes(target, original_bytes)
+                    if not target.is_file() or sha256_bytes(target.read_bytes()) != sha256_bytes(original_bytes):
+                        rollback_failures.append(
+                            {"path": entry.rel_path, "reason": "Restored file bytes did not match snapshot"}
+                        )
+            except Exception as rb_exc:
+                rollback_failures.append({"path": entry.rel_path, "reason": str(rb_exc)})
+
+        full_recovery = len(rollback_failures) == 0
+        error_msg = str(exc)
+        if rollback_failures:
+            failed_list = ", ".join(f"{f['path']} ({f['reason']})" for f in rollback_failures)
+            error_msg = f"{error_msg}; rollback incomplete for: {failed_list}"
         return ApplyReport(
             plan=plan,
             dry_run=False,
@@ -669,8 +696,9 @@ def apply_plan(
             removed=[],
             backup_id=snapshot.id,
             backup_path=snapshot.path,
-            rolled_back=True,
-            error=str(exc),
+            rolled_back=full_recovery,
+            rollback_failures=rollback_failures,
+            error=error_msg,
         )
 
     return ApplyReport(

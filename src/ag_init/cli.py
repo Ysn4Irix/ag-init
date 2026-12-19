@@ -178,8 +178,17 @@ def _print_workspace_result(res: WorkspaceOperationResult, *, title: str, dry_ru
 
     _print_plan_summary(res.report.plan, title=title)
 
-    if res.report.rolled_back:
-        console.print(f"  [bold red][x] Apply failed and rolled back:[/bold red] {res.report.error}")
+    if res.report.rollback_failures:
+        console.print(
+            f"  [bold red][x] Apply failed AND rollback was incomplete:[/bold red] {res.report.error}"
+        )
+        console.print(f"  [yellow][!] Backup snapshot preserved for manual recovery:[/yellow] {res.report.backup_id}")
+        for fail in res.report.rollback_failures:
+            console.print(f"    [red]- {fail['path']}:[/red] {fail['reason']}")
+    elif res.report.rolled_back:
+        console.print(f"  [bold red][x] Apply failed and rolled back cleanly:[/bold red] {res.report.error}")
+        if res.report.backup_id:
+            console.print(f"  [dim][+] Backup snapshot preserved:[/dim] {res.report.backup_id}")
     elif res.report.backup_id:
         console.print(f"  [dim][+] Backup snapshot created:[/dim] {res.report.backup_id}")
 

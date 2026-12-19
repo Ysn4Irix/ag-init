@@ -261,21 +261,77 @@ class PackageRegistry:
         return result
 
 
-def detect_skill_collisions(skill_dirs: Dict[str, Path]) -> List[Dict[str, Any]]:
-    """Detect duplicate skill names across one or more skill root directories.
+def _parse_skill_name(skill_md_path: Path) -> str:
+    """Parse canonical skill name from SKILL.md YAML frontmatter, falling back to directory name."""
+    fallback = skill_md_path.parent.name
+    try:
+        text = skill_md_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return fallback
+    if text.startswith("---"):
+        parts = text.split("---", 2)
+        if len(parts) >= 3:
+            try:
+                meta = yaml.safe_load(parts[1])
+                if isinstance(meta, dict) and meta.get("name"):
+                    parsed = str(meta["name"]).strip()
+                    if parsed:
+                        return parsed
+            except yaml.YAMLError:
+                pass
+    return fallback
 
-    `skill_dirs` maps a label (e.g. ".agents/skills", ".codex/skills") to a directory Path.
+
+def scan_skill_inventory(skill_dirs: Dict[str, Path]) -> Dict[str, Any]:
+    """Recursively and safely inventory SKILL.md files across skill root directories.
+
+    Parses YAML frontmatter `name` (falling back to parent dir name), skips symlinks/junctions,
+    records every location, and detects duplicate skill names across AND within roots.
     """
-    locations_by_skill: Dict[str, List[str]] = {}
-    for label, root in skill_dirs.items():
-        if not root.is_dir():
-            continue
-        for entry in sorted(root.iterdir()):
-            if entry.is_dir() and (entry / "SKILL.md").is_file():
-                locations_by_skill.setdefault(entry.name, []).append(f"{label}/{entry.name}")
+    import os
+    from ag_init.fs_ops import is_link_or_junction
 
-    collisions: List[Dict[str, Any]] = []
-    for skill_name, locs in sorted(locations_by_skill.items()):
-        if len(locs) > 1:
-            collisions.append({"skill": skill_name, "locations": locs})
-    return collisions
+    entries: List[Dict[str, str]] = []
+    by_directory: Dict[str, int] = {}
+    locations_by_name: Dict[str, List[str]] = {}
+
+    for label, root in sorted(skill_dirs.items()):
+        if not root.is_dir() or is_link_or_junction(root):
+            continue
+        count = 0
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            current_dir = Path(dirpath)
+            dirnames[:] = sorted(
+                d for d in dirnames if not is_link_or_junction(current_dir / d)
+            )
+            if "SKILL.md" not in filenames:
+                continue
+            skill_md = current_dir / "SKILL.md"
+            if is_link_or_junction(skill_md) or not skill_md.is_file():
+                continue
+            rel_inside = current_dir.relative_to(root).as_posix()
+            loc = label if rel_inside == "." else f"{label}/{rel_inside}"
+            name = _parse_skill_name(skill_md)
+            entries.append({"name": name, "dir_label": label, "location": loc, "skill_md": f"{loc}/SKILL.md"})
+            locations_by_name.setdefault(name, []).append(loc)
+            count += 1
+        by_directory[label] = count
+
+    duplicates = [
+        {"skill": name, "locations": sorted(locs)}
+        for name, locs in sorted(locations_by_name.items())
+        if len(locs) > 1
+    ]
+    return {
+        "entries": entries,
+        "by_directory": by_directory,
+        "discovered_entries": len(entries),
+        "unique_names": len(locations_by_name),
+        "names": set(locations_by_name.keys()),
+        "duplicates": duplicates,
+    }
+
+
+def detect_skill_collisions(skill_dirs: Dict[str, Path]) -> List[Dict[str, Any]]:
+    """Detect duplicate skill names recursively across and within skill root directories."""
+    return scan_skill_inventory(skill_dirs)["duplicates"]

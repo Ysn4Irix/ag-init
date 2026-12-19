@@ -824,6 +824,17 @@ def adapt_memory_bytes_for_runtimes(
     return updated.encode("utf-8") if updated != text else raw_bytes
 
 
+def _pin_matches(pinned_version: Optional[str], actual_version: str) -> bool:
+    """Return True if no strict pin is active, or actual_version matches pinned_version."""
+    if not pinned_version or pinned_version.strip().lower() == "latest":
+        return True
+    pin_norm = pinned_version.strip().lstrip("vV")
+    actual_norm = actual_version.strip().lstrip("vV")
+    if not actual_norm or actual_norm.lower() in ("unknown", "npm", "github", "bundled"):
+        return False
+    return actual_norm == pin_norm
+
+
 def stage_antislop(
     *,
     dest_skills_rel: str = ".agents/skills",
@@ -865,6 +876,17 @@ def stage_antislop(
                         if m:
                             version = m.group(1)
                     if files:
+                        if not _pin_matches(pinned_version, version):
+                            return StagedPackage(
+                                package_id="antislop-ai",
+                                ok=False,
+                                source="error",
+                                error=(
+                                    f"Pinned version '{pinned_version}' for antislop-ai could not be satisfied "
+                                    f"(staged version: '{version}'). Current installation preserved."
+                                ),
+                                warnings=warnings,
+                            )
                         return StagedPackage(
                             package_id="antislop-ai",
                             ok=True,
@@ -900,6 +922,18 @@ def stage_antislop(
     files = _read_dir_files(bundled_dir, dest_skills_rel)
     skills = sorted(d.name for d in bundled_dir.iterdir() if d.is_dir())
     bundle_ver = _detect_version_from_files(files, fallback="bundled")
+    if not _pin_matches(pinned_version, bundle_ver):
+        return StagedPackage(
+            package_id="antislop-ai",
+            ok=False,
+            source="error",
+            error=(
+                f"Pinned version '{pinned_version}' for antislop-ai is unavailable offline "
+                f"(bundled version: '{bundle_ver}'). Current installation preserved; "
+                "remove the pin or run online without --skip-upstream, or pass --upgrade."
+            ),
+            warnings=warnings,
+        )
     if installed_version and is_downgrade(installed_version, bundle_ver):
         warnings.append(
             f"Refusing to downgrade antislop-ai from {installed_version} to older bundle {bundle_ver}; preserving installed files."
@@ -945,6 +979,18 @@ def stage_ag_kit(
 
     def _finalize(raw_files: Dict[str, bytes], source: str, digest: Optional[str] = None) -> StagedPackage:
         ver = _detect_version_from_files(raw_files, fallback=source)
+        if not _pin_matches(pinned_version, ver):
+            return StagedPackage(
+                package_id="ag-kit",
+                ok=False,
+                source="error",
+                error=(
+                    f"Pinned version '{pinned_version}' for ag-kit could not be satisfied from {source} "
+                    f"(staged version: '{ver}'). Current installation preserved; "
+                    "remove/update the pin or pass `ag-init packages update ag-kit --upgrade`."
+                ),
+                warnings=warnings,
+            )
         if installed_version and source == "bundled" and is_downgrade(installed_version, ver):
             warnings.append(
                 f"Refusing to downgrade ag-kit from {installed_version} to older bundle {ver}; preserving installed files."

@@ -29,7 +29,7 @@ from ag_init.fs_ops import (
     resolve_safe_path,
     sha256_bytes,
 )
-from ag_init.registry import PackageRegistry, RegistryError, detect_skill_collisions
+from ag_init.registry import PackageRegistry, RegistryError, detect_skill_collisions, scan_skill_inventory
 from ag_init.rules_merger import validate_markers
 from ag_init.runner import check_prerequisites, run_command
 
@@ -418,16 +418,11 @@ def measure_context(project_dir: Path) -> Dict[str, Any]:
         for label in (".agents/skills", ".codex/skills", ".gemini/skills")
         if (root / label).is_dir()
     }
-    skills_by_dir: Dict[str, int] = {}
-    unique_names: set[str] = set()
-    total_discovered = 0
-    for label, sdir in skill_roots.items():
-        names = [e.name for e in sorted(sdir.iterdir()) if e.is_dir() and (e / "SKILL.md").is_file()]
-        skills_by_dir[label] = len(names)
-        total_discovered += len(names)
-        unique_names.update(names)
-
-    collisions = detect_skill_collisions(skill_roots)
+    inventory = scan_skill_inventory(skill_roots)
+    skills_by_dir = inventory["by_directory"]
+    total_discovered = inventory["discovered_entries"]
+    unique_count = inventory["unique_names"]
+    collisions = inventory["duplicates"]
     codex_agents = list((root / ".codex" / "agents").glob("*.toml")) if (root / ".codex" / "agents").is_dir() else []
     codex_agents_bytes = sum(len(f.read_bytes()) for f in codex_agents)
 
@@ -445,7 +440,7 @@ def measure_context(project_dir: Path) -> Dict[str, Any]:
         "skills": {
             "by_directory": skills_by_dir,
             "discovered_entries": total_discovered,
-            "unique_names": len(unique_names),
+            "unique_names": unique_count,
             "duplicate_count": len(collisions),
             "duplicates": collisions,
         },

@@ -278,7 +278,15 @@ def test_gate6_legacy_codex_and_mixed_fork_migration(tmp_path: Path):
     agents_md = target / "AGENTS.md"
     agents_md.write_text(
         agents_md.read_text(encoding="utf-8")
-        + "\n<!-- ag-kit:codex:start -->\n## ag-kit (Codex Runtime)\nThis workspace uses AG Kit resources projected under `.codex/`\n<!-- ag-kit:codex:end -->\n",
+        + "\n<!-- ag-kit:codex:start -->\n"
+        + "## ag-kit (Codex Runtime)\n"
+        + "This workspace uses AG Kit resources projected under `.codex/` for Codex CLI:\n"
+        + "- **Core Rules**: `.codex/rules/core-protocol.md` and `.codex/rules/universal-rules.md`\n"
+        + "- **Specialist Agents**: `.codex/agents/`\n"
+        + "- **Workflows**: `.codex/workflows/`\n"
+        + "- **Skills**: `.codex/skills/` (auto-discovered by Codex CLI)\n"
+        + "- **Project Memory**: Read `.codex/memory/MEMORY.md` at session start when present\n"
+        + "<!-- ag-kit:codex:end -->\n",
         encoding="utf-8",
     )
 

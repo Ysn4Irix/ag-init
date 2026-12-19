@@ -37,8 +37,8 @@ Note: `codex` CLI is not installed on PATH in this environment; Codex discovery 
 - [x] Add `ag-init handoff` command
 - [x] Add `ag-init measure` command and record before/after measurements:
   - Baseline `bfc2f8b` raw rule bodies: `16,972` bytes (~`4,243` estimated tokens, `bytes / 4` rough estimate)
-  - New rendered `AGENTS.md` (`full` Codex): `6,031` bytes (~`1,508` estimated tokens), 66 unique / 0 duplicate skills, 20 `.codex/agents/*.toml` (`12,933` bytes)
-  - New rendered `AGENTS.md` (`lite` Codex): `5,916` bytes (~`1,479` estimated tokens), 59 unique / 0 duplicate skills, 20 `.codex/agents/*.toml` (`12,933` bytes)
+  - New rendered `AGENTS.md` (`full` Codex): `6,031` bytes (~`1,508` estimated tokens), `77` discovered / `77` unique / `0` duplicate skills (recursive frontmatter scan matching Codex CLI `0.179.0`), `20` `.codex/agents/*.toml` (`12,933` bytes)
+  - New rendered `AGENTS.md` (`lite` Codex & transitioned `full` → `lite`): `5,916` bytes (~`1,479` estimated tokens), `70` discovered / `70` unique / `0` duplicate skills, `20` `.codex/agents/*.toml` (`12,933` bytes)
 
 ### Acceptance Gates, Packaging & Docs
 - [x] Comprehensive regression & acceptance gate tests in `tests/test_fs_ops.py`, `tests/test_acceptance.py`, updated `tests/test_hygiene.py`, `tests/test_rules_merger.py`, `tests/test_cli.py`

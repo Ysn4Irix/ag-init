@@ -93,7 +93,9 @@ def _add_file_entry(
     current_bytes = target.read_bytes() if target.is_file() else None
     meta = state.managed_files.get(rel_path)
     base_hash = meta.sha256 if meta else None
-    is_managed = bool(meta and meta.managed) if meta else (owner in ("ag-init", "codex-adapter", "ag-kit", "antislop-ai"))
+    # Strict ownership: ONLY files with a recorded managed baseline are eligible for --strategy replace.
+    # Never infer ownership for untracked existing files from incoming package owner.
+    is_managed = bool(meta and meta.managed)
 
     action, reason = classify_three_way(
         base_hash,
@@ -104,11 +106,11 @@ def _add_file_entry(
     )
     # Opt-in additive JSON/TOML merges (.codex/hooks.json, .codex/config.toml) already
     # preserve every existing user entry inside the adapter; apply cleanly with backup.
-    if (
+    is_additive_shared = (
         owner in ("codex-hooks", "codex-mcp")
         and rel_path in (".codex/hooks.json", ".codex/config.toml")
-        and action in ("preserve_legacy", "conflict")
-    ):
+    )
+    if is_additive_shared and action in ("preserve_legacy", "conflict"):
         action = "update"
         reason = "Additive opt-in merge preserving existing user entries"
     entry = PlanEntry(
@@ -123,22 +125,16 @@ def _add_file_entry(
     )
     plan.entries.append(entry)
 
-    # Record state hash updates only for applied upstream/managed mutations (not conflicts/local edits)
+    # Record state hash ONLY when ag-init actually writes/creates the file under management.
+    # Untracked existing files that happen to match incoming bytes (noop with meta is None)
+    # MUST NOT be adopted silently as deletable managed files.
     if action in ("add", "update", "replace"):
         state.record_file(
             rel_path,
             sha256_bytes(incoming_bytes),
             owner=owner,
             source_package=source_package,
-            managed=True,
-        )
-    elif action == "noop" and meta is None and incoming_bytes is not None:
-        state.record_file(
-            rel_path,
-            sha256_bytes(incoming_bytes),
-            owner=owner,
-            source_package=source_package,
-            managed=True,
+            managed=not (is_additive_shared and current_bytes is not None and meta is None),
         )
     return entry
 
@@ -222,12 +218,38 @@ def execute_workspace_operation(
         pinned_versions=config.pinned_packages,
     )
 
-    ag_kit_enabled = "ag-kit" not in excluded_set and any(s.id == "ag-kit" for s in resolved_specs)
-    antislop_enabled = "antislop-ai" not in excluded_set and any(s.id == "antislop-ai" for s in resolved_specs)
+    # Post-command effective package set (for consistent runtime rendering even during targeted package ops)
+    post_ag_kit_enabled = "ag-kit" not in excluded_set and (
+        any(s.id == "ag-kit" for s in resolved_specs)
+        or (
+            requested_packages is not None
+            and (
+                "ag-kit" in existing_state.packages
+                or (root / ".agents" / "agent").is_dir()
+                or (root / ".agents" / "workflows").is_dir()
+            )
+        )
+    )
+    post_antislop_enabled = "antislop-ai" not in excluded_set and (
+        any(s.id == "antislop-ai" for s in resolved_specs)
+        or (
+            requested_packages is not None
+            and (
+                "antislop-ai" in existing_state.packages
+                or (root / ".agents" / "skills" / "antislop").is_dir()
+            )
+        )
+    )
+    ag_kit_enabled = post_ag_kit_enabled
+    antislop_enabled = post_antislop_enabled
 
     # Check if already installed (for dry-run unknown upstream reporting)
     staged_agents_files: Dict[str, bytes] = {}
     mcp_servers: Dict[str, Dict[str, Any]] = {}
+    for int_id in config.enabled_integrations:
+        int_spec = pkg_registry.get(int_id)
+        if int_spec and int_spec.source_type == "external_mcp" and int_spec.mcp_server and int_spec.mcp_server.get("name"):
+            mcp_servers[str(int_spec.mcp_server["name"])] = dict(int_spec.mcp_server)
 
     prereqs = check_prerequisites()
     for w in prereqs.warnings:
@@ -371,6 +393,7 @@ def execute_workspace_operation(
     new_workflows: List[str] = []
     gen_agents = 0
     gen_wf_skills = 0
+    projected_rel_paths: set[str] = set()
 
     selected_wfs = config.effective_workflows()
     for rt in config.runtimes:
@@ -392,6 +415,7 @@ def execute_workspace_operation(
         gen_wf_skills += len(projection.generated_workflow_skills)
 
         for rel_path, data in sorted(projection.files.items()):
+            projected_rel_paths.add(rel_path)
             owner = projection.owners.get(rel_path, f"{rt}-adapter")
             _add_file_entry(
                 plan,
@@ -416,6 +440,83 @@ def execute_workspace_operation(
             "workflow_skills_generated": len(projection.generated_workflow_skills),
         }
 
+    # Reconcile previously owned runtime/adapter/hook files that are no longer desired
+    # (e.g. switching profile full -> lite or passing --no-codex-hooks).
+    for prev_rel, prev_meta in sorted(existing_state.managed_files.items()):
+        is_runtime_owned = (
+            (prev_meta.source_package or "").startswith("runtime:")
+            or prev_meta.owner in ("codex-adapter", "codex-hooks")
+        )
+        if not is_runtime_owned or prev_rel in projected_rel_paths:
+            continue
+        if prev_rel == ".codex/hooks.json" and not config.codex_hooks:
+            hooks_path = resolve_safe_path(root, prev_rel)
+            if hooks_path.is_file():
+                from ag_init.adapters.codex import remove_ag_init_hook_entry
+
+                raw_hooks = hooks_path.read_text(encoding="utf-8", errors="replace")
+                cleaned_hooks, hooks_changed = remove_ag_init_hook_entry(raw_hooks)
+                if cleaned_hooks is not None and hooks_changed:
+                    parsed_after = json.loads(cleaned_hooks)
+                    if not parsed_after and prev_meta.managed:
+                        plan.entries.append(
+                            PlanEntry(
+                                rel_path=prev_rel,
+                                action="remove",
+                                reason="Codex hooks disabled; removed ag-init-only hooks.json",
+                                owner=prev_meta.owner,
+                                base_hash=prev_meta.sha256,
+                            )
+                        )
+                        next_state.remove_file(prev_rel)
+                    else:
+                        plan.entries.append(
+                            PlanEntry(
+                                rel_path=prev_rel,
+                                action="update",
+                                reason="Codex hooks disabled; removed only ag-init hook entry",
+                                owner=prev_meta.owner,
+                                content=cleaned_hooks.encode("utf-8"),
+                                base_hash=prev_meta.sha256,
+                            )
+                        )
+                        next_state.remove_file(prev_rel)
+                elif not hooks_changed:
+                    next_state.remove_file(prev_rel)
+            else:
+                next_state.remove_file(prev_rel)
+            continue
+        if prev_rel == ".codex/config.toml":
+            # Never auto-delete shared user MCP config.toml
+            continue
+
+        target = resolve_safe_path(root, prev_rel)
+        if not target.is_file():
+            next_state.remove_file(prev_rel)
+            continue
+        cur_bytes = target.read_bytes()
+        if prev_meta.managed and sha256_bytes(cur_bytes) == prev_meta.sha256:
+            plan.entries.append(
+                PlanEntry(
+                    rel_path=prev_rel,
+                    action="remove",
+                    reason="Obsolete managed runtime/adapter file removed after config change",
+                    owner=prev_meta.owner,
+                    base_hash=prev_meta.sha256,
+                )
+            )
+            next_state.remove_file(prev_rel)
+        else:
+            plan.entries.append(
+                PlanEntry(
+                    rel_path=prev_rel,
+                    action="preserve_local",
+                    reason="User-modified obsolete runtime file preserved for manual review",
+                    owner=prev_meta.owner,
+                    base_hash=prev_meta.sha256,
+                )
+            )
+
     # 3. Render AGENTS.md (and GEMINI.md when active) using the single unified renderer
     rule_registry = RuleRegistry(project_dir=root if root.exists() else None, custom_rules_dir=rules_dir)
     agents_md_path = resolve_safe_path(root, "AGENTS.md")
@@ -433,6 +534,7 @@ def execute_workspace_operation(
         ag_kit_enabled=ag_kit_enabled,
         antislop_enabled=antislop_enabled,
         extra_blocks=extra_blocks_by_file.get("AGENTS.md"),
+        remove_rule_ids=config.excluded_rules,
     )
 
     if rendered_agents_md != existing_agents_md:
@@ -599,7 +701,7 @@ def remove_packages_from_workspace(
     *,
     dry_run: bool = False,
 ) -> ApplyReport:
-    """Safely remove managed, unmodified files belonging exclusively to the specified packages."""
+    """Safely remove managed, unmodified files and reconcile derived runtime outputs & docs."""
     root = project_dir.resolve()
     state = load_project_state(root)
     next_state = ProjectState.from_dict(json.loads(state.to_json()))
@@ -607,8 +709,27 @@ def remove_packages_from_workspace(
 
     plan = ChangePlan(root=root, reason=f"packages-remove:{','.join(sorted(targets))}")
 
+    for pid in sorted(targets):
+        next_state.packages.pop(pid, None)
+        if pid in ("ag-kit", "antislop-ai"):
+            if pid not in config.excluded_packages:
+                config.excluded_packages.append(pid)
+        if pid in config.enabled_integrations:
+            config.enabled_integrations.remove(pid)
+
+    removing_ag_kit = "ag-kit" in targets
+    post_ag_kit_enabled = "ag-kit" not in config.excluded_packages and (
+        "ag-kit" in next_state.packages or (root / ".agents" / "agent").is_dir()
+    )
+    post_antislop_enabled = "antislop-ai" not in config.excluded_packages and (
+        "antislop-ai" in next_state.packages or (root / ".agents" / "skills" / "antislop").is_dir()
+    )
+
+    # Remove direct package files AND derived runtime:codex files when removing ag-kit
     for rel_path, meta in sorted(state.managed_files.items()):
-        if meta.source_package not in targets:
+        is_direct = meta.source_package in targets
+        is_derived_codex = removing_ag_kit and meta.owner == "codex-adapter"
+        if not (is_direct or is_derived_codex):
             continue
         file_path = resolve_safe_path(root, rel_path)
         if not file_path.is_file():
@@ -616,11 +737,16 @@ def remove_packages_from_workspace(
             continue
         cur_bytes = file_path.read_bytes()
         if sha256_bytes(cur_bytes) == meta.sha256 and meta.managed:
+            why = (
+                f"Derived from removed package 'ag-kit' and unmodified"
+                if is_derived_codex and not is_direct
+                else f"Owned exclusively by {meta.source_package} and unmodified"
+            )
             plan.entries.append(
                 PlanEntry(
                     rel_path=rel_path,
                     action="remove",
-                    reason=f"Owned exclusively by {meta.source_package} and unmodified",
+                    reason=why,
                     owner=meta.owner,
                     base_hash=meta.sha256,
                 )
@@ -631,19 +757,78 @@ def remove_packages_from_workspace(
                 PlanEntry(
                     rel_path=rel_path,
                     action="preserve_local",
-                    reason=f"User-modified file from {meta.source_package} preserved on removal",
+                    reason=f"User-modified file preserved on removal of {meta.source_package}",
                     owner=meta.owner,
                     base_hash=meta.sha256,
                 )
             )
 
-    for pid in sorted(targets):
-        next_state.packages.pop(pid, None)
-        if pid in ("ag-kit", "antislop-ai"):
-            if pid not in config.excluded_packages:
-                config.excluded_packages.append(pid)
-        if pid in config.enabled_integrations:
-            config.enabled_integrations.remove(pid)
+    # Reconcile instruction blocks (AGENTS.md / GEMINI.md) inside the same ChangePlan
+    extra_blocks_by_file: Dict[str, List[Tuple[str, str, str]]] = {}
+    for rt in config.runtimes:
+        adapter = get_adapter(rt)
+        proj = adapter.project(
+            root,
+            staged_agents_files={},
+            selected_workflows=config.effective_workflows(),
+            known_workflows=next_state.known_workflows,
+            antislop_enabled=post_antislop_enabled,
+            ag_kit_enabled=post_ag_kit_enabled,
+            codex_hooks=config.codex_hooks,
+            codex_mcp=config.codex_mcp,
+        )
+        for md_rel, block_tuple in proj.instruction_blocks.items():
+            extra_blocks_by_file.setdefault(md_rel, []).append(block_tuple)
+
+    rule_registry = RuleRegistry(project_dir=root if root.exists() else None)
+    agents_md_path = resolve_safe_path(root, "AGENTS.md")
+    if agents_md_path.is_file():
+        existing_agents_md = agents_md_path.read_text(encoding="utf-8")
+        active_rules = _select_active_rules(rule_registry, config, only_installed_in=existing_agents_md)
+        rendered_agents_md, _ = build_merged_markdown(
+            existing_agents_md,
+            active_rules,
+            config=config,
+            ag_kit_enabled=post_ag_kit_enabled,
+            antislop_enabled=post_antislop_enabled,
+            extra_blocks=extra_blocks_by_file.get("AGENTS.md"),
+            remove_rule_ids=config.excluded_rules,
+        )
+        if rendered_agents_md != existing_agents_md:
+            plan.entries.append(
+                PlanEntry(
+                    rel_path="AGENTS.md",
+                    action="update",
+                    reason="Reconciled rules & runtime guidance after package removal",
+                    owner="ag-init-rules",
+                    content=rendered_agents_md.encode("utf-8"),
+                )
+            )
+
+    for md_rel, blocks in sorted(extra_blocks_by_file.items()):
+        if md_rel == "AGENTS.md":
+            continue
+        md_path = resolve_safe_path(root, md_rel)
+        if md_path.is_file():
+            existing_md = md_path.read_text(encoding="utf-8")
+            rendered_md, _ = build_merged_markdown(
+                existing_md,
+                [],
+                config=config,
+                ag_kit_enabled=post_ag_kit_enabled,
+                antislop_enabled=post_antislop_enabled,
+                extra_blocks=blocks,
+            )
+            if rendered_md != existing_md:
+                plan.entries.append(
+                    PlanEntry(
+                        rel_path=md_rel,
+                        action="update",
+                        reason=f"Reconciled {md_rel} after package removal",
+                        owner="ag-init-runtime",
+                        content=rendered_md.encode("utf-8"),
+                    )
+                )
 
     plan.entries.append(
         PlanEntry(
