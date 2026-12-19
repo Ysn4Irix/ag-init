@@ -685,6 +685,116 @@ def execute_workspace_operation(
                 )
             )
 
+    # Protect runtime/workflow removals still referenced by retained skills or agents (e.g. --profile lite).
+    planned_runtime_removals = {e.rel_path for e in plan.entries if e.action == "remove"}
+    if planned_runtime_removals:
+        from ag_init.registry import scan_skill_inventory
+
+        rt_skill_roots = {
+            label: root / label
+            for label in (".agents/skills", ".codex/skills", ".gemini/skills")
+            if (root / label).is_dir()
+        }
+        rt_wrappers: List[Path] = []
+        if (root / ".codex" / "agents").is_dir():
+            rt_wrappers.extend(sorted((root / ".codex" / "agents").glob("*.toml")))
+        rt_scan_errors: List[Dict[str, str]] = []
+        if rt_skill_roots:
+            rt_inv = scan_skill_inventory(rt_skill_roots)
+            rt_scan_errors = rt_inv.get("scan_errors", [])
+            for item in rt_inv["entries"]:
+                rt_wrappers.append(root / Path(*item["skill_md"].split("/")))
+
+        rt_retained = [
+            p for p in rt_wrappers if p.relative_to(root).as_posix() not in planned_runtime_removals
+        ]
+        rt_refs: Dict[str, List[str]] = {}
+        rt_block_all = False
+        rt_scan_conflicts: List[Tuple[str, str]] = []
+
+        for err in rt_scan_errors:
+            err_path = Path(err["path"])
+            try:
+                err_rel = err_path.resolve().relative_to(root).as_posix()
+            except ValueError:
+                err_rel = err_path.name or ".agents/skills"
+            rt_scan_conflicts.append((err_rel, f"Cannot enumerate skill directory '{err_rel}' ({err['error']}); runtime removal cancelled safely."))
+            rt_block_all = True
+
+        for wrapper in rt_retained:
+            w_rel = wrapper.relative_to(root).as_posix()
+            try:
+                w_text = wrapper.read_text(encoding="utf-8", errors="replace")
+            except OSError as exc:
+                rt_scan_conflicts.append((w_rel, f"Cannot inspect retained skill/agent '{w_rel}' ({exc}); runtime removal cancelled safely."))
+                rt_block_all = True
+                continue
+            local_refs = _resolve_local_markdown_refs(w_rel, w_text)
+            for cand in planned_runtime_removals:
+                if cand in w_text or cand in local_refs:
+                    lst = rt_refs.setdefault(cand, [])
+                    if w_rel not in lst:
+                        lst.append(w_rel)
+
+        # Keep sibling invocation policy files (e.g. agents/openai.yaml) alongside preserved skill wrappers.
+        rt_keep_paths: set[str] = set(planned_runtime_removals) if rt_block_all else set(rt_refs.keys())
+        for ref_rel in list(rt_refs.keys()):
+            if ref_rel.endswith("/SKILL.md"):
+                skill_dir_prefix = ref_rel[: -len("/SKILL.md")] + "/"
+                for cand in planned_runtime_removals:
+                    if cand.startswith(skill_dir_prefix):
+                        rt_keep_paths.add(cand)
+
+        if rt_keep_paths or rt_scan_conflicts:
+            updated_rt_entries: List[PlanEntry] = []
+            for entry in plan.entries:
+                if entry.action == "remove" and entry.rel_path in rt_keep_paths:
+                    refs = rt_refs.get(entry.rel_path)
+                    if refs:
+                        refs_list = ", ".join(refs[:3])
+                        updated_rt_entries.append(
+                            PlanEntry(
+                                rel_path=entry.rel_path,
+                                action="preserve_local",
+                                reason=f"Generated wrapper preserved because retained skill/agent still references it: {refs_list}",
+                                owner=entry.owner,
+                                base_hash=entry.base_hash,
+                            )
+                        )
+                        updated_rt_entries.append(
+                            PlanEntry(
+                                rel_path=entry.rel_path,
+                                action="conflict",
+                                reason=f"Cannot remove '{entry.rel_path}' while retained skill/agent references it: {refs_list}",
+                                owner=entry.owner,
+                            )
+                        )
+                    else:
+                        updated_rt_entries.append(
+                            PlanEntry(
+                                rel_path=entry.rel_path,
+                                action="preserve_local",
+                                reason="Generated runtime file preserved due to incomplete dependency scan or retained sibling wrapper",
+                                owner=entry.owner,
+                                base_hash=entry.base_hash,
+                            )
+                        )
+                    prev_meta = existing_state.managed_files.get(entry.rel_path)
+                    if prev_meta is not None:
+                        next_state.managed_files[entry.rel_path] = prev_meta
+                else:
+                    updated_rt_entries.append(entry)
+            for rel_err, msg in rt_scan_conflicts:
+                updated_rt_entries.append(
+                    PlanEntry(
+                        rel_path=rel_err,
+                        action="conflict",
+                        reason=msg,
+                        owner="ag-init",
+                    )
+                )
+            plan.entries = updated_rt_entries
+
     # 3. Render AGENTS.md (and GEMINI.md when active) using the single unified renderer
     rule_registry = RuleRegistry(project_dir=root if root.exists() else None, custom_rules_dir=rules_dir)
     agents_md_path = resolve_safe_path(root, "AGENTS.md")
@@ -1009,6 +1119,8 @@ def remove_packages_from_workspace(
         installed_pkg_ids = set(state.packages.keys()) | set(config.enabled_integrations)
 
         all_wrapper_paths: List[Path] = []
+        skill_name_by_path: Dict[str, str] = {}
+        scan_dir_errors: List[Tuple[str, str]] = []
         if (root / ".codex" / "agents").is_dir():
             all_wrapper_paths.extend(sorted((root / ".codex" / "agents").glob("*.toml")))
         skill_roots = {
@@ -1017,8 +1129,20 @@ def remove_packages_from_workspace(
             if (root / label).is_dir()
         }
         if skill_roots:
-            for item in scan_skill_inventory(skill_roots)["entries"]:
+            inv = scan_skill_inventory(skill_roots)
+            for err in inv.get("scan_errors", []):
+                err_path = Path(err["path"])
+                try:
+                    err_rel = err_path.resolve().relative_to(root).as_posix()
+                except ValueError:
+                    err_rel = err_path.name or ".agents/skills"
+                scan_dir_errors.append((err_rel, err["error"]))
+            for item in inv["entries"]:
                 all_wrapper_paths.append(root / Path(*item["skill_md"].split("/")))
+                skill_name_by_path[item["skill_md"]] = item["name"]
+
+        if scan_dir_errors:
+            blocked_packages |= targets
 
         wrapper_text_cache: Dict[str, str] = {}
         wrapper_read_errors: Dict[str, str] = {}
@@ -1029,7 +1153,7 @@ def remove_packages_from_workspace(
             if referrer_rel not in lst:
                 lst.append(referrer_rel)
 
-        while True:
+        while not scan_dir_errors:
             changed = False
             current_targets = targets - blocked_packages
             current_removed = {
@@ -1082,24 +1206,42 @@ def remove_packages_from_workspace(
                             blocked_packages.add(pkg)
                             changed = True
 
-            # C. Antislop core requirement for EVERY retained specialization (including local edits)
-            for wrapper in current_retained:
-                ret_rel = wrapper.relative_to(root).as_posix()
-                for prefix in (".agents/skills", ".codex/skills"):
-                    if ret_rel.startswith(f"{prefix}/antislop-") and ret_rel.endswith("/SKILL.md"):
-                        core_rel = f"{prefix}/antislop/SKILL.md"
-                        if core_rel in current_removed:
-                            _add_ref(core_rel, ret_rel)
-                            core_pkg = _package_for_path(core_rel)
-                            if core_pkg and core_pkg not in blocked_packages:
-                                blocked_packages.add(core_pkg)
-                                changed = True
+            # C. Antislop core requirement by canonical skill name across all active discovery roots
+            retained_cores = [
+                p.relative_to(root).as_posix()
+                for p in current_retained
+                if skill_name_by_path.get(p.relative_to(root).as_posix()) == "antislop"
+            ]
+            if not retained_cores:
+                removed_cores = [
+                    cand for cand in current_removed if skill_name_by_path.get(cand) == "antislop"
+                ]
+                if removed_cores:
+                    for wrapper in current_retained:
+                        ret_rel = wrapper.relative_to(root).as_posix()
+                        if skill_name_by_path.get(ret_rel, "").startswith("antislop-"):
+                            for core_rel in removed_cores:
+                                _add_ref(core_rel, ret_rel)
+                                core_pkg = _package_for_path(core_rel)
+                                if core_pkg and core_pkg not in blocked_packages:
+                                    blocked_packages.add(core_pkg)
+                                    changed = True
 
             if not changed:
                 break
 
-    # Emit conflict entries for unreadable retained skills, declared package dependencies,
-    # and referenced files; leave blocked packages completely intact (files, config, state).
+    # Emit conflict entries for inaccessible skill dirs, unreadable retained skills,
+    # declared package dependencies, and referenced files; leave blocked packages intact.
+    if planned_removal_set or targets:
+        for err_rel, err_msg in scan_dir_errors:
+            plan.entries.append(
+                PlanEntry(
+                    rel_path=err_rel,
+                    action="conflict",
+                    reason=f"Cannot enumerate skill directory '{err_rel}' ({err_msg}); removal cancelled safely.",
+                    owner="packages-remove",
+                )
+            )
     for w_rel, err in sorted(unreadable_wrappers.items()):
         plan.entries.append(
             PlanEntry(

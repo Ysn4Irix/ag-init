@@ -266,11 +266,15 @@ class PackageRegistry:
         *,
         excluded_packages: Iterable[str] = (),
         removing_packages: Iterable[str] = (),
+        installed_ids: Optional[Iterable[str]] = None,
     ) -> List[Tuple[str, str, str]]:
         """Return `(dependent_pkg, dependency_pkg, reason)` violations for remaining packages."""
         excluded = {normalize_package_id(p) for p in excluded_packages}
         removing = {normalize_package_id(p) for p in removing_packages}
         remaining = sorted({normalize_package_id(p) for p in installed_or_enabled_ids} - removing)
+        installed_set = (
+            {normalize_package_id(p) for p in installed_ids} if installed_ids is not None else None
+        )
         issues: List[Tuple[str, str, str]] = []
         for pkg_id in remaining:
             spec = self.packages.get(pkg_id)
@@ -292,6 +296,10 @@ class PackageRegistry:
                 elif dep not in self.packages:
                     issues.append(
                         (pkg_id, dep, f"Required dependency '{dep}' of '{pkg_id}' is missing from the registry.")
+                    )
+                elif installed_set is not None and dep not in installed_set:
+                    issues.append(
+                        (pkg_id, dep, f"Required dependency '{dep}' of '{pkg_id}' is not installed.")
                     )
         return issues
 
@@ -329,12 +337,17 @@ def scan_skill_inventory(skill_dirs: Dict[str, Path]) -> Dict[str, Any]:
     entries: List[Dict[str, str]] = []
     by_directory: Dict[str, int] = {}
     locations_by_name: Dict[str, List[str]] = {}
+    scan_errors: List[Dict[str, str]] = []
 
     for label, root in sorted(skill_dirs.items()):
         if not root.is_dir() or is_link_or_junction(root):
             continue
         count = 0
-        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+
+        def _on_walk_error(exc: OSError, _root: Path = root) -> None:
+            scan_errors.append({"path": str(exc.filename or _root), "error": str(exc)})
+
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=_on_walk_error):
             current_dir = Path(dirpath)
             dirnames[:] = sorted(
                 d for d in dirnames if not is_link_or_junction(current_dir / d)
@@ -364,6 +377,7 @@ def scan_skill_inventory(skill_dirs: Dict[str, Path]) -> Dict[str, Any]:
         "unique_names": len(locations_by_name),
         "names": set(locations_by_name.keys()),
         "duplicates": duplicates,
+        "scan_errors": scan_errors,
     }
 
 

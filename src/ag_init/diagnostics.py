@@ -259,14 +259,21 @@ def run_doctor(project_dir: Path) -> Dict[str, Any]:
             for dep_owner, dep_pkg, dep_reason in pkg_reg.check_dependency_issues(
                 active_pkgs,
                 excluded_packages=cfg.excluded_packages,
+                installed_ids=state_for_deps.packages.keys() if state_for_deps is not None else None,
             ):
+                is_uninstalled = "is not installed" in dep_reason
                 findings.append(
                     DoctorFinding(
                         severity="error",
-                        code="broken_dependency",
+                        code="missing_dependency" if is_uninstalled else "broken_dependency",
                         message=dep_reason,
                         path=CONFIG_REL_PATH,
-                        fix=f"Re-enable '{dep_pkg}' (remove from excluded_packages) or remove '{dep_owner}'.",
+                        fix=(
+                            f"Restore the source for '{dep_pkg}' and run `ag-init update --skip-upstream`, "
+                            f"or remove '{dep_owner}'."
+                            if is_uninstalled
+                            else f"Re-enable '{dep_pkg}' (remove from excluded_packages) or remove '{dep_owner}'."
+                        ),
                     )
                 )
     except RegistryError as exc:
