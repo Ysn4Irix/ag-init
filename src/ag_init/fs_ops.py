@@ -6,6 +6,7 @@ import hashlib
 import itertools
 import json
 import os
+import re
 import stat
 import tempfile
 from dataclasses import dataclass, field
@@ -24,6 +25,7 @@ EXTERNAL_BACKUP_DIR_NAME = ".ag-kit-backups"
 BACKUP_MANIFEST_NAME = "manifest.json"
 
 _SNAPSHOT_SEQ = itertools.count(1)
+_GENERATED_SNAPSHOT_ID_RE = re.compile(r"^\d{8}T\d{6}\d{6}Z-\d+-\d{4,}$")
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
 
 
@@ -595,6 +597,13 @@ def load_backup_created_paths(
             continue
         manifest_path = child / BACKUP_MANIFEST_NAME
         if not manifest_path.is_file():
+            if _GENERATED_SNAPSHOT_ID_RE.match(child.name):
+                if warnings is not None:
+                    warnings.append(
+                        f"Suspended backup ownership recovery due to missing manifest in generated snapshot "
+                        f"'{BACKUP_DIR_NAME}/{child.name}'."
+                    )
+                return set()
             continue
         try:
             data = json.loads(manifest_path.read_text(encoding="utf-8"))

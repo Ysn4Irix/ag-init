@@ -247,6 +247,28 @@ def run_doctor(project_dir: Path) -> Dict[str, Any]:
                                     fix=f"Remove '{pkg_id}' or change configured runtimes.",
                                 )
                             )
+            state_for_deps = None
+            if state_path.is_file():
+                try:
+                    state_for_deps = load_project_state(root)
+                except Exception:
+                    state_for_deps = None
+            active_pkgs = set(cfg.enabled_integrations) | (
+                set(state_for_deps.packages.keys()) if state_for_deps else set()
+            )
+            for dep_owner, dep_pkg, dep_reason in pkg_reg.check_dependency_issues(
+                active_pkgs,
+                excluded_packages=cfg.excluded_packages,
+            ):
+                findings.append(
+                    DoctorFinding(
+                        severity="error",
+                        code="broken_dependency",
+                        message=dep_reason,
+                        path=CONFIG_REL_PATH,
+                        fix=f"Re-enable '{dep_pkg}' (remove from excluded_packages) or remove '{dep_owner}'.",
+                    )
+                )
     except RegistryError as exc:
         findings.append(
             DoctorFinding(

@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import yaml
 
@@ -259,6 +259,41 @@ class PackageRegistry:
                     pass
             result.append(spec)
         return result
+
+    def check_dependency_issues(
+        self,
+        installed_or_enabled_ids: Iterable[str],
+        *,
+        excluded_packages: Iterable[str] = (),
+        removing_packages: Iterable[str] = (),
+    ) -> List[Tuple[str, str, str]]:
+        """Return `(dependent_pkg, dependency_pkg, reason)` violations for remaining packages."""
+        excluded = {normalize_package_id(p) for p in excluded_packages}
+        removing = {normalize_package_id(p) for p in removing_packages}
+        remaining = sorted({normalize_package_id(p) for p in installed_or_enabled_ids} - removing)
+        issues: List[Tuple[str, str, str]] = []
+        for pkg_id in remaining:
+            spec = self.packages.get(pkg_id)
+            if spec is None:
+                continue
+            for dep in sorted(spec.dependencies):
+                if dep in removing:
+                    issues.append(
+                        (
+                            pkg_id,
+                            dep,
+                            f"Required dependency '{dep}' cannot be removed while '{pkg_id}' remains installed.",
+                        )
+                    )
+                elif dep in excluded:
+                    issues.append(
+                        (pkg_id, dep, f"Required dependency '{dep}' of '{pkg_id}' is excluded.")
+                    )
+                elif dep not in self.packages:
+                    issues.append(
+                        (pkg_id, dep, f"Required dependency '{dep}' of '{pkg_id}' is missing from the registry.")
+                    )
+        return issues
 
 
 def _parse_skill_name(skill_md_path: Path) -> str:

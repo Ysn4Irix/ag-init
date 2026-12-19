@@ -991,20 +991,26 @@ def remove_packages_from_workspace(
                 )
             )
 
-    # Dependent-source safety net (Finding #4): resolve root-relative paths AND relative Markdown
-    # links from all retained skills (including nested wrappers) and `.codex/agents/*.toml`, expand
-    # Antislop core dependency, and leave any blocked package completely intact (files, config, state).
+    # Dependent-source & declared-dependency safety net (Findings #2/#3):
+    # - Check declared PackageRegistry dependencies of all remaining installed/enabled packages.
+    # - Scan all retained skills/agents (including locally edited files and newly blocked packages)
+    #   to a fixed point for root-relative paths and relative Markdown links.
+    # - Enforce the Antislop core requirement for EVERY retained specialization.
+    # - Fail closed if any retained skill/agent cannot be read.
     planned_removal_set = {e.rel_path for e in candidate_removals}
     referenced_by_retained: Dict[str, List[str]] = {}
+    declared_dep_conflicts: Dict[str, Tuple[str, str]] = {}
+    unreadable_wrappers: Dict[str, str] = {}
     blocked_packages: set[str] = set()
-    if planned_removal_set:
+    if planned_removal_set or targets:
         from ag_init.registry import scan_skill_inventory
 
-        retained_wrappers: List[Path] = []
+        pkg_reg = PackageRegistry(project_dir=root if root.exists() else None)
+        installed_pkg_ids = set(state.packages.keys()) | set(config.enabled_integrations)
+
+        all_wrapper_paths: List[Path] = []
         if (root / ".codex" / "agents").is_dir():
-            for p in sorted((root / ".codex" / "agents").glob("*.toml")):
-                if p.relative_to(root).as_posix() not in planned_removal_set:
-                    retained_wrappers.append(p)
+            all_wrapper_paths.extend(sorted((root / ".codex" / "agents").glob("*.toml")))
         skill_roots = {
             label: root / label
             for label in (".agents/skills", ".codex/skills", ".gemini/skills")
@@ -1012,35 +1018,107 @@ def remove_packages_from_workspace(
         }
         if skill_roots:
             for item in scan_skill_inventory(skill_roots)["entries"]:
-                if item["skill_md"] not in planned_removal_set:
-                    retained_wrappers.append(root / Path(*item["skill_md"].split("/")))
+                all_wrapper_paths.append(root / Path(*item["skill_md"].split("/")))
 
-        for wrapper in retained_wrappers:
-            w_rel = wrapper.relative_to(root).as_posix()
-            try:
-                w_text = wrapper.read_text(encoding="utf-8", errors="replace")
-            except OSError:
+        wrapper_text_cache: Dict[str, str] = {}
+        wrapper_read_errors: Dict[str, str] = {}
+        wrapper_refs_cache: Dict[str, set[str]] = {}
+
+        def _add_ref(target_rel: str, referrer_rel: str) -> None:
+            lst = referenced_by_retained.setdefault(target_rel, [])
+            if referrer_rel not in lst:
+                lst.append(referrer_rel)
+
+        while True:
+            changed = False
+            current_targets = targets - blocked_packages
+            current_removed = {
+                rel for rel in planned_removal_set if _package_for_path(rel) not in blocked_packages
+            }
+
+            # A. Declared package dependencies of remaining installed/enabled packages
+            if current_targets:
+                for dep_owner, dep_pkg, reason in pkg_reg.check_dependency_issues(
+                    installed_pkg_ids,
+                    excluded_packages=config.excluded_packages,
+                    removing_packages=current_targets,
+                ):
+                    if dep_pkg in current_targets and dep_pkg not in blocked_packages:
+                        blocked_packages.add(dep_pkg)
+                        declared_dep_conflicts[dep_pkg] = (dep_owner, reason)
+                        changed = True
+
+            # Refresh removed set if declared dependencies blocked additional packages
+            if changed:
                 continue
-            local_refs = _resolve_local_markdown_refs(w_rel, w_text)
-            for cand in planned_removal_set:
-                if cand in w_text or cand in local_refs:
-                    referenced_by_retained.setdefault(cand, []).append(w_rel)
 
-        # If any Antislop specialization is retained, its core SKILL.md is also required.
-        for cand in list(referenced_by_retained.keys()):
-            pkg = _package_for_path(cand)
-            if pkg:
-                blocked_packages.add(pkg)
-            for prefix in (".agents/skills", ".codex/skills"):
-                if cand.startswith(f"{prefix}/antislop-") and cand.endswith("/SKILL.md"):
-                    core_rel = f"{prefix}/antislop/SKILL.md"
-                    if core_rel in planned_removal_set and core_rel not in referenced_by_retained:
-                        referenced_by_retained[core_rel] = [cand]
-                        core_pkg = _package_for_path(core_rel)
-                        if core_pkg:
-                            blocked_packages.add(core_pkg)
+            current_retained = [
+                p for p in all_wrapper_paths if p.relative_to(root).as_posix() not in current_removed
+            ]
 
-    # Emit conflict + preserve entries for referenced files and leave blocked packages untouched.
+            # B. File-level references from every retained skill/agent (fail closed on read errors)
+            for wrapper in current_retained:
+                w_rel = wrapper.relative_to(root).as_posix()
+                if w_rel not in wrapper_text_cache and w_rel not in wrapper_read_errors:
+                    try:
+                        w_text = wrapper.read_text(encoding="utf-8", errors="replace")
+                        wrapper_text_cache[w_rel] = w_text
+                        wrapper_refs_cache[w_rel] = _resolve_local_markdown_refs(w_rel, w_text)
+                    except OSError as exc:
+                        wrapper_read_errors[w_rel] = str(exc)
+                if w_rel in wrapper_read_errors:
+                    unreadable_wrappers[w_rel] = wrapper_read_errors[w_rel]
+                    if targets - blocked_packages:
+                        blocked_packages |= targets
+                        changed = True
+                    continue
+                w_text = wrapper_text_cache[w_rel]
+                local_refs = wrapper_refs_cache[w_rel]
+                for cand in current_removed:
+                    if cand in w_text or cand in local_refs:
+                        _add_ref(cand, w_rel)
+                        pkg = _package_for_path(cand)
+                        if pkg and pkg not in blocked_packages:
+                            blocked_packages.add(pkg)
+                            changed = True
+
+            # C. Antislop core requirement for EVERY retained specialization (including local edits)
+            for wrapper in current_retained:
+                ret_rel = wrapper.relative_to(root).as_posix()
+                for prefix in (".agents/skills", ".codex/skills"):
+                    if ret_rel.startswith(f"{prefix}/antislop-") and ret_rel.endswith("/SKILL.md"):
+                        core_rel = f"{prefix}/antislop/SKILL.md"
+                        if core_rel in current_removed:
+                            _add_ref(core_rel, ret_rel)
+                            core_pkg = _package_for_path(core_rel)
+                            if core_pkg and core_pkg not in blocked_packages:
+                                blocked_packages.add(core_pkg)
+                                changed = True
+
+            if not changed:
+                break
+
+    # Emit conflict entries for unreadable retained skills, declared package dependencies,
+    # and referenced files; leave blocked packages completely intact (files, config, state).
+    for w_rel, err in sorted(unreadable_wrappers.items()):
+        plan.entries.append(
+            PlanEntry(
+                rel_path=w_rel,
+                action="conflict",
+                reason=f"Cannot inspect retained skill/agent '{w_rel}' ({err}); removal cancelled safely.",
+                owner="packages-remove",
+            )
+        )
+    for dep_pkg, (dep_owner, reason) in sorted(declared_dep_conflicts.items()):
+        plan.entries.append(
+            PlanEntry(
+                rel_path=CONFIG_REL_PATH,
+                action="conflict",
+                reason=reason,
+                owner=dep_owner,
+            )
+        )
+
     for entry in candidate_removals:
         pkg = _package_for_path(entry.rel_path)
         if pkg in blocked_packages:

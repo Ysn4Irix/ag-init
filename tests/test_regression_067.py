@@ -76,10 +76,11 @@ def test_independent_ui_survives_remigration_and_removal(root, restore_first):
     standalone.write_bytes(original)
     run(root, "migrate")
     state = json.loads((root / ".ag-init/state.json").read_bytes())
-    run(root, "packages", "remove", "antislop-ai")
+    run(root, "packages", "remove", "antislop-ai", allowed=(0, 2))
     assert standalone.is_file(), f"Independent UI removed, managed={UI in state['managed_files']}"
     assert standalone.read_bytes() == original
     assert UI not in state["managed_files"]
+    assert (root / ".agents/skills/antislop/SKILL.md").is_file()
 
 
 def test_inconsistent_snapshot_cannot_schedule_instruction_deletion(root):
