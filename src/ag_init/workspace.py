@@ -34,8 +34,10 @@ from ag_init.fs_ops import (
 )
 from ag_init.hygiene import compute_gitignore_update
 from ag_init.registry import PackageRegistry, PackageSpec, RegistryError, normalize_package_id
-from ag_init.rules_merger import RuleRegistry, build_merged_markdown
+from ag_init.rules_merger import RuleRegistry, build_merged_markdown, remove_marked_block_text
 from ag_init.runner import (
+    ANTISLOP_POINTER_END,
+    ANTISLOP_POINTER_START,
     StagedPackage,
     check_prerequisites,
     stage_ag_kit,
@@ -44,6 +46,53 @@ from ag_init.runner import (
 )
 
 ENGINEERING_REFERENCE_REL = "docs/engineering-reference.md"
+
+
+def _reconcile_antislop_pointer_block(
+    md_text: str,
+    root: Path,
+    *,
+    removed_paths: set[str],
+) -> str:
+    """Retire legacy <!-- antislop:start/end --> block when all referenced skills are absent.
+
+    Preserves custom text outside markers and retains references to any still-existing
+    independently installed Antislop skills.
+    """
+    import re
+
+    pattern = re.compile(
+        rf"({re.escape(ANTISLOP_POINTER_START)})(.*?)({re.escape(ANTISLOP_POINTER_END)})",
+        re.DOTALL,
+    )
+    match = pattern.search(md_text)
+    if not match:
+        return md_text
+
+    body = match.group(2)
+    refs = re.findall(r"`(\.(?:agents|codex)/skills/antislop[a-zA-Z0-9_.-]*/SKILL\.md)`", body)
+    if not refs:
+        return md_text
+
+    def _still_exists(rel: str) -> bool:
+        return rel not in removed_paths and (root / rel).is_file()
+
+    surviving = [r for r in refs if _still_exists(r)]
+    if not surviving:
+        cleaned, _ = remove_marked_block_text(md_text, ANTISLOP_POINTER_START, ANTISLOP_POINTER_END)
+        return cleaned
+
+    if len(surviving) == len(refs):
+        return md_text
+
+    # Some independently installed skills remain — prune only bullet lines pointing to deleted files
+    missing_set = {r for r in refs if not _still_exists(r)}
+    kept_lines = [
+        line for line in body.splitlines()
+        if not any(f"`{mr}`" in line for mr in missing_set)
+    ]
+    new_block = match.group(1) + "\n".join(kept_lines) + match.group(3)
+    return md_text[:match.start()] + new_block + md_text[match.end():]
 
 
 @dataclass
@@ -431,6 +480,12 @@ def execute_workspace_operation(
         for md_rel, block_tuple in projection.instruction_blocks.items():
             extra_blocks_by_file.setdefault(md_rel, []).append(block_tuple)
 
+        if rt == "codex" and config.codex_hooks:
+            if projection.hook_registration_inserted:
+                next_state.codex_hook_registration_owned = True
+            else:
+                next_state.codex_hook_registration_owned = existing_state.codex_hook_registration_owned
+
         if projection.generated_workflow_skills:
             wf_names = [s.removeprefix("ag-") for s in projection.generated_workflow_skills]
             next_state.known_workflows = sorted(set(next_state.known_workflows) | set(wf_names))
@@ -440,61 +495,82 @@ def execute_workspace_operation(
             "workflow_skills_generated": len(projection.generated_workflow_skills),
         }
 
-    # Reconcile previously owned runtime/adapter/hook files that are no longer desired
-    # (e.g. switching profile full -> lite or passing --no-codex-hooks).
-    # Only touch .codex/hooks.json when Codex is active AND ag-init previously recorded hook ownership!
+    # Determine departing runtimes so switching away from Codex/Gemini reconciles registrations,
+    # scripts, and instruction blocks together (Finding #3).
+    previous_runtimes = set(existing_state.runtime_status.keys())
+    if existing_state.codex_hook_registration_owned or any(
+        (m.source_package == "runtime:codex") for m in existing_state.managed_files.values()
+    ):
+        previous_runtimes.add("codex")
+    departing_runtimes = previous_runtimes - set(config.runtimes)
+    for dep_rt in departing_runtimes:
+        next_state.runtime_status.pop(dep_rt, None)
+
+    # Reconcile Codex hook registration ONLY when ag-init actually owns the registration (Finding #2),
+    # and run it both when hooks are disabled AND when Codex is departing (Finding #3).
     preserve_guard_script = False
-    had_recorded_hooks = (
-        ".codex/hooks.json" in existing_state.managed_files
-        or ".codex/hooks/ag_init_guard.py" in existing_state.managed_files
-    )
-    if "codex" in config.runtimes and not config.codex_hooks and had_recorded_hooks:
+    codex_active_or_departing = ("codex" in config.runtimes) or ("codex" in departing_runtimes)
+    disabling_codex_hooks = (not config.codex_hooks) or ("codex" in departing_runtimes)
+    if codex_active_or_departing and disabling_codex_hooks:
         hooks_path = resolve_safe_path(root, ".codex/hooks.json")
         if hooks_path.is_file():
-            from ag_init.adapters.codex import remove_ag_init_hook_entry
+            from ag_init.adapters.codex import _GUARD_SCRIPT_REF_RE, remove_ag_init_hook_entry
 
-            prev_hooks_meta = existing_state.managed_files.get(".codex/hooks.json")
             raw_hooks = hooks_path.read_text(encoding="utf-8", errors="replace")
-            cleaned_hooks, hooks_changed, hook_warnings = remove_ag_init_hook_entry(raw_hooks)
-            if hook_warnings:
-                preserve_guard_script = True
-                for hw in hook_warnings:
-                    plan.entries.append(
-                        PlanEntry(
-                            rel_path=".codex/hooks.json",
-                            action="conflict",
-                            reason=hw,
-                            owner="codex-hooks",
+            if existing_state.codex_hook_registration_owned:
+                prev_hooks_meta = existing_state.managed_files.get(".codex/hooks.json")
+                cleaned_hooks, hooks_changed, hook_warnings = remove_ag_init_hook_entry(raw_hooks)
+                if hook_warnings:
+                    preserve_guard_script = True
+                    for hw in hook_warnings:
+                        plan.entries.append(
+                            PlanEntry(
+                                rel_path=".codex/hooks.json",
+                                action="conflict",
+                                reason=hw,
+                                owner="codex-hooks",
+                            )
                         )
-                    )
-            if cleaned_hooks is not None and hooks_changed:
-                parsed_after = json.loads(cleaned_hooks)
-                if not parsed_after and prev_hooks_meta and prev_hooks_meta.managed and not hook_warnings:
-                    plan.entries.append(
-                        PlanEntry(
-                            rel_path=".codex/hooks.json",
-                            action="remove",
-                            reason="Codex hooks disabled; removed ag-init-only hooks.json",
-                            owner=prev_hooks_meta.owner,
-                            base_hash=prev_hooks_meta.sha256,
+                if cleaned_hooks is not None and hooks_changed:
+                    parsed_after = json.loads(cleaned_hooks)
+                    if not parsed_after and prev_hooks_meta and prev_hooks_meta.managed and not hook_warnings:
+                        plan.entries.append(
+                            PlanEntry(
+                                rel_path=".codex/hooks.json",
+                                action="remove",
+                                reason="Codex hooks disabled; removed ag-init-only hooks.json",
+                                owner=prev_hooks_meta.owner,
+                                base_hash=prev_hooks_meta.sha256,
+                            )
                         )
-                    )
-                    next_state.remove_file(".codex/hooks.json")
-                else:
-                    plan.entries.append(
-                        PlanEntry(
-                            rel_path=".codex/hooks.json",
-                            action="update",
-                            reason="Codex hooks disabled; removed only exact ag-init hook object",
-                            owner="codex-hooks",
-                            content=cleaned_hooks.encode("utf-8"),
-                            base_hash=prev_hooks_meta.sha256 if prev_hooks_meta else None,
-                        )
-                    )
-                    if not hook_warnings:
                         next_state.remove_file(".codex/hooks.json")
-            elif not hooks_changed and not hook_warnings and prev_hooks_meta:
-                next_state.remove_file(".codex/hooks.json")
+                    else:
+                        plan.entries.append(
+                            PlanEntry(
+                                rel_path=".codex/hooks.json",
+                                action="update",
+                                reason="Codex hooks disabled; removed only exact owned ag-init hook object",
+                                owner="codex-hooks",
+                                content=cleaned_hooks.encode("utf-8"),
+                                base_hash=prev_hooks_meta.sha256 if prev_hooks_meta else None,
+                            )
+                        )
+                        if not hook_warnings:
+                            next_state.remove_file(".codex/hooks.json")
+                    if not hook_warnings:
+                        next_state.codex_hook_registration_owned = False
+                elif not hooks_changed and not hook_warnings:
+                    next_state.codex_hook_registration_owned = False
+                    if prev_hooks_meta:
+                        next_state.remove_file(".codex/hooks.json")
+            else:
+                # Registration was pre-existing / NOT owned by ag-init: preserve hooks.json untouched,
+                # and keep ag_init_guard.py on disk if any hook entry still references it!
+                if _GUARD_SCRIPT_REF_RE.search(raw_hooks):
+                    preserve_guard_script = True
+        elif existing_state.codex_hook_registration_owned:
+            next_state.codex_hook_registration_owned = False
+            next_state.remove_file(".codex/hooks.json")
 
     for prev_rel, prev_meta in sorted(existing_state.managed_files.items()):
         is_runtime_owned = (
@@ -565,6 +641,19 @@ def execute_workspace_operation(
         remove_rule_ids=config.excluded_rules,
     )
 
+    if "codex" in departing_runtimes:
+        from ag_init.adapters.codex import CODEX_RUNTIME_END, CODEX_RUNTIME_START
+
+        rendered_agents_md, _ = remove_marked_block_text(
+            rendered_agents_md, CODEX_RUNTIME_START, CODEX_RUNTIME_END
+        )
+
+    if not antislop_enabled:
+        planned_removed_set = {e.rel_path for e in plan.entries if e.action == "remove"}
+        rendered_agents_md = _reconcile_antislop_pointer_block(
+            rendered_agents_md, root, removed_paths=planned_removed_set
+        )
+
     if rendered_agents_md != existing_agents_md:
         plan.entries.append(
             PlanEntry(
@@ -579,6 +668,26 @@ def execute_workspace_operation(
         plan.entries.append(
             PlanEntry(rel_path="AGENTS.md", action="noop", reason="Up to date", owner="ag-init-rules")
         )
+
+    if "gemini" in departing_runtimes:
+        gemini_md_path = resolve_safe_path(root, "GEMINI.md")
+        if gemini_md_path.is_file():
+            from ag_init.adapters.gemini import GEMINI_RUNTIME_END, GEMINI_RUNTIME_START
+
+            existing_g = gemini_md_path.read_text(encoding="utf-8")
+            cleaned_g, g_changed = remove_marked_block_text(
+                existing_g, GEMINI_RUNTIME_START, GEMINI_RUNTIME_END
+            )
+            if g_changed:
+                plan.entries.append(
+                    PlanEntry(
+                        rel_path="GEMINI.md",
+                        action="update" if cleaned_g else "remove",
+                        reason="Removed departing Gemini runtime block",
+                        owner="ag-init-runtime",
+                        content=cleaned_g.encode("utf-8") if cleaned_g else None,
+                    )
+                )
 
     for md_rel, blocks in sorted(extra_blocks_by_file.items()):
         if md_rel == "AGENTS.md":
@@ -822,6 +931,11 @@ def remove_packages_from_workspace(
             extra_blocks=extra_blocks_by_file.get("AGENTS.md"),
             remove_rule_ids=config.excluded_rules,
         )
+        if "antislop-ai" in targets or not post_antislop_enabled:
+            planned_removed_set = {e.rel_path for e in plan.entries if e.action == "remove"}
+            rendered_agents_md = _reconcile_antislop_pointer_block(
+                rendered_agents_md, root, removed_paths=planned_removed_set
+            )
         if rendered_agents_md != existing_agents_md:
             plan.entries.append(
                 PlanEntry(

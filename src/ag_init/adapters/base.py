@@ -22,6 +22,7 @@ class RuntimeProjection:
     new_workflows: List[str] = field(default_factory=list)
     generated_agents: List[str] = field(default_factory=list)
     generated_workflow_skills: List[str] = field(default_factory=list)
+    hook_registration_inserted: bool = False
 
 
 class RuntimeAdapter(Protocol):

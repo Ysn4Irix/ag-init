@@ -429,8 +429,12 @@ def remove_ag_init_hook_entry(existing_text: str) -> Tuple[Optional[str], bool, 
     return json.dumps(data, indent=2) + "\n", True, warnings
 
 
-def _merge_codex_hooks_json(existing_text: Optional[str]) -> Tuple[str, Optional[str]]:
-    """Merge ag-init PreToolUse safety guard into .codex/hooks.json without losing existing hooks."""
+def _merge_codex_hooks_json(existing_text: Optional[str]) -> Tuple[str, Optional[str], bool]:
+    """Merge ag-init PreToolUse safety guard into .codex/hooks.json without losing existing hooks.
+
+    Returns (merged_json, warning, inserted_new_entry). `inserted_new_entry` is True only when
+    ag-init actually added the managed hook registration (never when it pre-existed).
+    """
     warning: Optional[str] = None
     data: Dict[str, Any] = {}
     if existing_text:
@@ -439,17 +443,17 @@ def _merge_codex_hooks_json(existing_text: Optional[str]) -> Tuple[str, Optional
             if isinstance(loaded, dict):
                 data = loaded
             else:
-                return existing_text, "Existing .codex/hooks.json is not a JSON object; preserved untouched."
+                return existing_text, "Existing .codex/hooks.json is not a JSON object; preserved untouched.", False
         except json.JSONDecodeError as exc:
-            return existing_text, f"Existing .codex/hooks.json is invalid JSON ({exc}); preserved untouched."
+            return existing_text, f"Existing .codex/hooks.json is invalid JSON ({exc}); preserved untouched.", False
 
     hooks_map = data.setdefault("hooks", {})
     if not isinstance(hooks_map, dict):
-        return existing_text or "", "Existing 'hooks' key in .codex/hooks.json is not an object; preserved untouched."
+        return existing_text or "", "Existing 'hooks' key in .codex/hooks.json is not an object; preserved untouched.", False
 
     pre_list = hooks_map.setdefault("PreToolUse", [])
     if not isinstance(pre_list, list):
-        return existing_text or "", "Existing 'hooks.PreToolUse' is not a list; preserved untouched."
+        return existing_text or "", "Existing 'hooks.PreToolUse' is not a list; preserved untouched.", False
 
     already_present = False
     for group in pre_list:
@@ -462,15 +466,17 @@ def _merge_codex_hooks_json(existing_text: Optional[str]) -> Tuple[str, Optional
                     break
         if already_present:
             break
+    inserted = False
     if not already_present:
         pre_list.append(
             {
-                "matcher": "Bash|Shell|shell",
+                "matcher": MANAGED_HOOK_MATCHER,
                 "hooks": [dict(MANAGED_HOOK_OBJECT)],
             }
         )
+        inserted = True
 
-    return json.dumps(data, indent=2) + "\n", warning
+    return json.dumps(data, indent=2) + "\n", warning, inserted
 
 
 def _merge_codex_config_toml(
@@ -664,14 +670,16 @@ class CodexAdapter:
         if codex_hooks:
             hooks_path = project_dir / ".codex" / "hooks.json"
             existing_hooks = hooks_path.read_text(encoding="utf-8") if hooks_path.is_file() else None
-            merged_hooks, hook_warn = _merge_codex_hooks_json(existing_hooks)
+            merged_hooks, hook_warn, inserted_new = _merge_codex_hooks_json(existing_hooks)
             if hook_warn:
                 proj.warnings.append(hook_warn)
             else:
                 proj.files[CODEX_HOOK_SCRIPT_REL] = _HOOK_SCRIPT_CONTENT.encode("utf-8")
                 proj.owners[CODEX_HOOK_SCRIPT_REL] = "codex-hooks"
-                proj.files[".codex/hooks.json"] = merged_hooks.encode("utf-8")
-                proj.owners[".codex/hooks.json"] = "codex-hooks"
+                proj.hook_registration_inserted = inserted_new
+                if inserted_new or existing_hooks is None:
+                    proj.files[".codex/hooks.json"] = merged_hooks.encode("utf-8")
+                    proj.owners[".codex/hooks.json"] = "codex-hooks"
 
         # 6. Opt-in Codex MCP (.codex/config.toml) — preserves existing servers, no secrets
         if codex_mcp:

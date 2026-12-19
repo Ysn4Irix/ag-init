@@ -442,6 +442,24 @@ def build_migration_plan(project_dir: Path) -> ChangePlan:
     ag_kit_excluded = "ag-kit" in cfg.excluded_packages
     antislop_excluded = "antislop-ai" in cfg.excluded_packages
     previously_imported = set(existing_state.imported_legacy_paths)
+    # Finding #5: Respect intentional local deletions of previously managed files even on older 0.6.2 state
+    # schemas that lack `imported_legacy_paths`.
+    intentionally_deleted: Set[str] = {
+        rel for rel, meta in existing_state.managed_files.items() if meta.managed and not (root / rel).exists()
+    }
+    skip_legacy_targets = previously_imported | intentionally_deleted
+
+    # Finding #4: Narrow recovery path specifically for 0.6.1-migrated projects (config exists with codex,
+    # NO state.json yet, .agents/ and .codex/agents/*.toml already present). Never fires on normal projects
+    # that have state.json!
+    is_061_recovery = (
+        existing_cfg is not None
+        and "codex" in existing_cfg.runtimes
+        and not (root / STATE_REL_PATH).is_file()
+        and (root / ".agents").is_dir()
+        and (root / ".codex" / "agents").is_dir()
+        and any((root / ".codex" / "agents").glob("*.toml"))
+    )
 
     planned_add_bytes: Dict[str, bytes] = {}
     planned_remove_paths: Set[str] = set()
@@ -449,10 +467,10 @@ def build_migration_plan(project_dir: Path) -> ChangePlan:
     migration_origin_paths: Set[str] = set()
 
     # 1. Stage legacy 0.5.0 .codex/{agents,workflows,memory,rules,scripts,schemas,hooks} -> .agents/*
-    # Respect package exclusions and previously imported paths (do not resurrect removed ag-kit or deleted files).
+    # Respect package exclusions and previously imported / intentionally deleted paths.
     staged_sources, missing_shared_copies = _stage_legacy_codex_sources(
         root,
-        skip_targets=previously_imported,
+        skip_targets=skip_legacy_targets,
         stage_legacy_copies=not ag_kit_excluded,
     )
     for rel_path, data in sorted(missing_shared_copies.items()):
@@ -509,8 +527,8 @@ def build_migration_plan(project_dir: Path) -> ChangePlan:
                 continue
 
             for src_rel, dest_rel, src_file, dest_file in entries:
-                if dest_rel in previously_imported and not dest_file.exists():
-                    # Previously imported and intentionally deleted locally — do not resurrect!
+                if dest_rel in skip_legacy_targets and not dest_file.exists():
+                    # Previously imported or managed and intentionally deleted locally — do not resurrect!
                     continue
                 src_bytes = src_file.read_bytes()
                 if not dest_file.exists():
@@ -649,11 +667,14 @@ def build_migration_plan(project_dir: Path) -> ChangePlan:
 
         dest = resolve_safe_path(root, rel_path)
         owner = proj.owners.get(rel_path, "codex-adapter")
+        if rel_path in intentionally_deleted:
+            # Respect intentional local deletion of a previously managed generated file (Finding #5)
+            continue
         if dest.is_file():
             if sha256_bytes(dest.read_bytes()) == sha256_bytes(data):
                 plan.entries.append(PlanEntry(rel_path=rel_path, action="noop", reason="Up to date"))
-                # Safe to record baseline for exact generated artifact match
-                next_state.record_file(rel_path, sha256_bytes(data), owner=owner, source_package="runtime:codex", managed=True)
+                # Finding #1: Do NOT adopt pre-existing untracked files just because bytes match!
+                # Leave ownership unchanged unless already recorded in existing_state.managed_files.
             else:
                 plan.entries.append(
                     PlanEntry(
@@ -749,17 +770,57 @@ def build_migration_plan(project_dir: Path) -> ChangePlan:
                 )
 
     # 7. Record verified historical 0.5.0 baselines ONLY for paths actually moved/staged by this migration
-    # (NEVER adopt pre-existing untracked files already sitting under .agents/ — Finding #1!)
+    # (or under the narrow 0.6.1 recovery path when config.yaml exists with codex but state.json is absent).
     ag_kit_known, antislop_known = _load_known_historical_hashes()
     ag_kit_version = "unknown"
     antislop_version = "unknown"
     ag_kit_recorded = 0
     antislop_recorded = 0
 
-    for rel_path in sorted(migration_origin_paths):
-        if rel_path in next_state.managed_files or rel_path not in planned_add_bytes:
+    baseline_candidates = set(migration_origin_paths)
+    if is_061_recovery:
+        baseline_candidates |= set(all_planned_files)
+        unresolved_061: List[str] = []
+        for rel_path in sorted(all_planned_files):
+            fp = root / rel_path
+            if rel_path in planned_add_bytes or not fp.is_file():
+                continue
+            raw_cur = fp.read_bytes()
+            translated_cur = _translate_moved_file_refs(rel_path, raw_cur, all_planned_files, root)
+            digest_cur = sha256_bytes(raw_cur)
+            digest_cur_lf = sha256_bytes(raw_cur.replace(b"\r\n", b"\n"))
+            known_set = ag_kit_known.get(rel_path) or antislop_known.get(rel_path)
+            if known_set and (digest_cur in known_set or digest_cur_lf in known_set):
+                if translated_cur != raw_cur:
+                    plan.entries.append(
+                        PlanEntry(
+                            rel_path=rel_path,
+                            action="update",
+                            reason="0.6.1 migration recovery: translated stale .codex/* reference to .agents/*",
+                            owner="migrate",
+                            content=translated_cur,
+                        )
+                    )
+                    planned_add_bytes[rel_path] = translated_cur
+            elif rel_path in ag_kit_known or rel_path in antislop_known:
+                unresolved_061.append(rel_path)
+        if unresolved_061:
+            plan.warnings.append(
+                f"0.6.1 recovery left {len(unresolved_061)} modified/unrecognized file(s) unowned: "
+                + ", ".join(unresolved_061[:5])
+                + ("..." if len(unresolved_061) > 5 else "")
+            )
+
+    for rel_path in sorted(baseline_candidates):
+        if rel_path in next_state.managed_files:
             continue
-        raw = planned_add_bytes[rel_path]
+        if rel_path in planned_add_bytes:
+            raw = planned_add_bytes[rel_path]
+        else:
+            fp = root / rel_path
+            if not fp.is_file():
+                continue
+            raw = fp.read_bytes()
         digest = sha256_bytes(raw)
         digest_lf = sha256_bytes(raw.replace(b"\r\n", b"\n"))
         if rel_path in ag_kit_known and (digest in ag_kit_known[rel_path] or digest_lf in ag_kit_known[rel_path]):

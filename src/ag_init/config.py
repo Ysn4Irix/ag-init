@@ -269,6 +269,7 @@ class ProjectState:
     managed_files: Dict[str, ManagedFileState] = field(default_factory=dict)
     known_workflows: List[str] = field(default_factory=list)
     imported_legacy_paths: List[str] = field(default_factory=list)
+    codex_hook_registration_owned: bool = False
     runtime_status: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     last_sync_at: str = ""
 
@@ -278,6 +279,7 @@ class ProjectState:
             "last_sync_at": self.last_sync_at,
             "known_workflows": sorted(set(self.known_workflows)),
             "imported_legacy_paths": sorted(set(self.imported_legacy_paths)),
+            "codex_hook_registration_owned": bool(self.codex_hook_registration_owned),
             "runtime_status": self.runtime_status,
             "packages": {
                 pid: asdict(pkg) for pid, pkg in sorted(self.packages.items())
@@ -352,6 +354,7 @@ class ProjectState:
             managed_files=managed_files,
             known_workflows=[str(w) for w in (data.get("known_workflows") or [])],
             imported_legacy_paths=[normalize_rel_path(str(p)) for p in (data.get("imported_legacy_paths") or [])],
+            codex_hook_registration_owned=bool(data.get("codex_hook_registration_owned", False)),
             runtime_status=dict(data.get("runtime_status") or {}),
             last_sync_at=str(data.get("last_sync_at", "")),
         )

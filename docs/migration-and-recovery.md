@@ -57,7 +57,8 @@ If an older project uses `.codex/skills/` or a legacy `<!-- ag-kit:codex:start -
    ag-init migrate
    ```
    - Identical duplicate skills in `.codex/skills/` are removed after confirming `.agents/skills/` matches byte-for-byte.
-   - Differing skills (mixed-fork edits) are **both preserved** and reported as exit code `2` (conflict) for manual review.
+   - Legacy skills actually moved from `.codex/skills/` into `.agents/skills/` (such as `antislop-ui`) receive verified package ownership baselines when bytes match known historical templates, so a later `packages remove` will remove those imported copies. Pre-existing untracked files already under `.agents/` are never adopted or deleted automatically.
+   - Differing skills (mixed-fork edits) are **both preserved** (including their supporting files such as `references/`) and reported as exit code `2` (conflict) for manual review.
    - Standard legacy `ag-kit:codex` boilerplate is replaced with the single-owner `ag-init:runtime:codex` block; custom unrecognized lines are preserved and reported as a conflict.
    - Filled-in `Project Profile` fields are extracted once into `.ag-init/config.yaml`.
 
