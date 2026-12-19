@@ -896,6 +896,26 @@ def execute_workspace_operation(
     )
 
 
+def _resolve_local_markdown_refs(wrapper_rel: str, text: str) -> set[str]:
+    """Return normalized workspace-relative targets referenced by local Markdown links in text."""
+    import posixpath
+    import re
+
+    refs: set[str] = set()
+    wrapper_dir = posixpath.dirname(wrapper_rel)
+    for raw_target in re.findall(r"\[[^\]]*\]\(([^)#?\s]+)(?:[?#][^)]*)?\)", text):
+        if raw_target.startswith("/") or re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", raw_target):
+            continue
+        joined = posixpath.normpath(f"{wrapper_dir}/{raw_target}" if wrapper_dir else raw_target)
+        if joined and joined != "." and not joined.startswith("../") and joined != "..":
+            refs.add(joined)
+    for raw_bt in re.findall(r"`(\.\.?/[^`\s?#]+)`", text):
+        joined = posixpath.normpath(f"{wrapper_dir}/{raw_bt}" if wrapper_dir else raw_bt)
+        if joined and joined != "." and not joined.startswith("../") and joined != "..":
+            refs.add(joined)
+    return refs
+
+
 def remove_packages_from_workspace(
     project_dir: Path,
     config: ProjectConfig,
@@ -920,23 +940,21 @@ def remove_packages_from_workspace(
     if recovered_hook_owned:
         next_state.codex_hook_registration_owned = True
 
-    for pid in sorted(targets):
-        next_state.packages.pop(pid, None)
-        if pid in ("ag-kit", "antislop-ai"):
-            if pid not in config.excluded_packages:
-                config.excluded_packages.append(pid)
-        if pid in config.enabled_integrations:
-            config.enabled_integrations.remove(pid)
+    def _package_for_path(rel_path: str) -> Optional[str]:
+        meta = state.managed_files.get(rel_path)
+        if meta is None:
+            return None
+        if meta.source_package in targets:
+            return meta.source_package
+        if "ag-kit" in targets and meta.owner == "codex-adapter":
+            return "ag-kit"
+        return None
 
+    # Gather candidate removals per target package first (before touching config/state).
+    candidate_removals: List[PlanEntry] = []
+    candidate_preserved: List[PlanEntry] = []
+    removed_from_state: set[str] = set()
     removing_ag_kit = "ag-kit" in targets
-    post_ag_kit_enabled = "ag-kit" not in config.excluded_packages and (
-        "ag-kit" in next_state.packages or (root / ".agents" / "agent").is_dir()
-    )
-    post_antislop_enabled = "antislop-ai" not in config.excluded_packages and (
-        "antislop-ai" in next_state.packages or (root / ".agents" / "skills" / "antislop").is_dir()
-    )
-
-    # Remove direct package files AND derived runtime:codex files when removing ag-kit
     for rel_path, meta in sorted(state.managed_files.items()):
         is_direct = meta.source_package in targets
         is_derived_codex = removing_ag_kit and meta.owner == "codex-adapter"
@@ -944,16 +962,16 @@ def remove_packages_from_workspace(
             continue
         file_path = resolve_safe_path(root, rel_path)
         if not file_path.is_file():
-            next_state.remove_file(rel_path)
+            removed_from_state.add(rel_path)
             continue
         cur_bytes = file_path.read_bytes()
         if sha256_bytes(cur_bytes) == meta.sha256 and meta.managed:
             why = (
-                f"Derived from removed package 'ag-kit' and unmodified"
+                "Derived from removed package 'ag-kit' and unmodified"
                 if is_derived_codex and not is_direct
                 else f"Owned exclusively by {meta.source_package} and unmodified"
             )
-            plan.entries.append(
+            candidate_removals.append(
                 PlanEntry(
                     rel_path=rel_path,
                     action="remove",
@@ -962,9 +980,8 @@ def remove_packages_from_workspace(
                     base_hash=meta.sha256,
                 )
             )
-            next_state.remove_file(rel_path)
         else:
-            plan.entries.append(
+            candidate_preserved.append(
                 PlanEntry(
                     rel_path=rel_path,
                     action="preserve_local",
@@ -974,16 +991,19 @@ def remove_packages_from_workspace(
                 )
             )
 
-    # Dependent-source safety net (Finding #4): never remove ANY managed file while a
-    # retained skill (including nested wrappers) or `.codex/agents/*.toml` still points to it.
-    planned_removals = {e.rel_path for e in plan.entries if e.action == "remove"}
-    if planned_removals:
+    # Dependent-source safety net (Finding #4): resolve root-relative paths AND relative Markdown
+    # links from all retained skills (including nested wrappers) and `.codex/agents/*.toml`, expand
+    # Antislop core dependency, and leave any blocked package completely intact (files, config, state).
+    planned_removal_set = {e.rel_path for e in candidate_removals}
+    referenced_by_retained: Dict[str, List[str]] = {}
+    blocked_packages: set[str] = set()
+    if planned_removal_set:
         from ag_init.registry import scan_skill_inventory
 
         retained_wrappers: List[Path] = []
         if (root / ".codex" / "agents").is_dir():
             for p in sorted((root / ".codex" / "agents").glob("*.toml")):
-                if p.relative_to(root).as_posix() not in planned_removals:
+                if p.relative_to(root).as_posix() not in planned_removal_set:
                     retained_wrappers.append(p)
         skill_roots = {
             label: root / label
@@ -992,48 +1012,87 @@ def remove_packages_from_workspace(
         }
         if skill_roots:
             for item in scan_skill_inventory(skill_roots)["entries"]:
-                if item["skill_md"] not in planned_removals:
+                if item["skill_md"] not in planned_removal_set:
                     retained_wrappers.append(root / Path(*item["skill_md"].split("/")))
 
-        referenced_by_retained: Dict[str, List[str]] = {}
         for wrapper in retained_wrappers:
             w_rel = wrapper.relative_to(root).as_posix()
             try:
                 w_text = wrapper.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
-            for cand in planned_removals:
-                if cand in w_text:
+            local_refs = _resolve_local_markdown_refs(w_rel, w_text)
+            for cand in planned_removal_set:
+                if cand in w_text or cand in local_refs:
                     referenced_by_retained.setdefault(cand, []).append(w_rel)
 
-        if referenced_by_retained:
-            updated_entries: List[PlanEntry] = []
-            for entry in plan.entries:
-                if entry.action == "remove" and entry.rel_path in referenced_by_retained:
-                    refs_list = ", ".join(referenced_by_retained[entry.rel_path][:3])
-                    updated_entries.append(
-                        PlanEntry(
-                            rel_path=entry.rel_path,
-                            action="preserve_local",
-                            reason=f"Source preserved because retained wrapper(s) still reference it: {refs_list}",
-                            owner=entry.owner,
-                            base_hash=entry.base_hash,
-                        )
+        # If any Antislop specialization is retained, its core SKILL.md is also required.
+        for cand in list(referenced_by_retained.keys()):
+            pkg = _package_for_path(cand)
+            if pkg:
+                blocked_packages.add(pkg)
+            for prefix in (".agents/skills", ".codex/skills"):
+                if cand.startswith(f"{prefix}/antislop-") and cand.endswith("/SKILL.md"):
+                    core_rel = f"{prefix}/antislop/SKILL.md"
+                    if core_rel in planned_removal_set and core_rel not in referenced_by_retained:
+                        referenced_by_retained[core_rel] = [cand]
+                        core_pkg = _package_for_path(core_rel)
+                        if core_pkg:
+                            blocked_packages.add(core_pkg)
+
+    # Emit conflict + preserve entries for referenced files and leave blocked packages untouched.
+    for entry in candidate_removals:
+        pkg = _package_for_path(entry.rel_path)
+        if pkg in blocked_packages:
+            if entry.rel_path in referenced_by_retained:
+                refs_list = ", ".join(referenced_by_retained[entry.rel_path][:3])
+                plan.entries.append(
+                    PlanEntry(
+                        rel_path=entry.rel_path,
+                        action="preserve_local",
+                        reason=f"Source preserved because retained wrapper(s) still reference it: {refs_list}",
+                        owner=entry.owner,
+                        base_hash=entry.base_hash,
                     )
-                    updated_entries.append(
-                        PlanEntry(
-                            rel_path=entry.rel_path,
-                            action="conflict",
-                            reason=f"Cannot cleanly remove '{entry.rel_path}' while retained wrapper(s) reference it: {refs_list}",
-                            owner=entry.owner,
-                        )
+                )
+                plan.entries.append(
+                    PlanEntry(
+                        rel_path=entry.rel_path,
+                        action="conflict",
+                        reason=f"Cannot cleanly remove '{entry.rel_path}' while retained wrapper(s) reference it: {refs_list}",
+                        owner=entry.owner,
                     )
-                    prev_meta = state.managed_files.get(entry.rel_path)
-                    if prev_meta is not None:
-                        next_state.managed_files[entry.rel_path] = prev_meta
-                else:
-                    updated_entries.append(entry)
-            plan.entries = updated_entries
+                )
+            continue
+        plan.entries.append(entry)
+        next_state.remove_file(entry.rel_path)
+
+    for entry in candidate_preserved:
+        if _package_for_path(entry.rel_path) not in blocked_packages:
+            plan.entries.append(entry)
+
+    for rel_path in sorted(removed_from_state):
+        if _package_for_path(rel_path) not in blocked_packages:
+            next_state.remove_file(rel_path)
+
+    effective_targets = targets - blocked_packages
+    if not effective_targets:
+        return ApplyReport(plan=plan, dry_run=dry_run)
+
+    for pid in sorted(effective_targets):
+        next_state.packages.pop(pid, None)
+        if pid in ("ag-kit", "antislop-ai"):
+            if pid not in config.excluded_packages:
+                config.excluded_packages.append(pid)
+        if pid in config.enabled_integrations:
+            config.enabled_integrations.remove(pid)
+
+    post_ag_kit_enabled = "ag-kit" not in config.excluded_packages and (
+        "ag-kit" in next_state.packages or (root / ".agents" / "agent").is_dir()
+    )
+    post_antislop_enabled = "antislop-ai" not in config.excluded_packages and (
+        "antislop-ai" in next_state.packages or (root / ".agents" / "skills" / "antislop").is_dir()
+    )
 
     # Reconcile instruction blocks (AGENTS.md / GEMINI.md) inside the same ChangePlan
     extra_blocks_by_file: Dict[str, List[Tuple[str, str, str]]] = {}

@@ -392,7 +392,12 @@ def recover_codex_hook_ownership(
         return True, hook_flag_explicit, False
     if state.codex_hook_registration_owned is False:
         return False, True, False
-    if state_json_path.is_file():
+    has_hook_artifact = (
+        (project_dir / ".codex" / "hooks.json").is_file()
+        or ".codex/hooks/ag_init_guard.py" in state.managed_files
+        or (project_dir / ".codex" / "hooks" / "ag_init_guard.py").is_file()
+    )
+    if state_json_path.is_file() and has_hook_artifact:
         manifest_created = load_backup_created_paths(
             project_dir,
             reasons=("init", "update", "migrate-legacy"),

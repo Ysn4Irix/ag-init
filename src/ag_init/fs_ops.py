@@ -524,11 +524,17 @@ def _parse_manifest_entries(
                     raise BackupError(
                         f"Backup snapshot '{backup_id}' entry #{idx} ({rel_path}) has unsafe saved file path: {exc}"
                     ) from exc
-                if not backup_path.is_file():
+                try:
+                    if not backup_path.is_file():
+                        raise BackupError(
+                            f"Backup snapshot '{backup_id}' is missing saved file bytes for {rel_path}."
+                        )
+                    digest = sha256_file(backup_path)
+                except OSError as exc:
                     raise BackupError(
-                        f"Backup snapshot '{backup_id}' is missing saved file bytes for {rel_path}."
-                    )
-                if sha256_file(backup_path) != norm_sha:
+                        f"Backup snapshot '{backup_id}' cannot read saved file for {rel_path}: {exc}"
+                    ) from exc
+                if digest != norm_sha:
                     raise BackupError(
                         f"Backup snapshot '{backup_id}' integrity check failed for {rel_path}."
                     )
@@ -572,9 +578,12 @@ def load_backup_created_paths(
 ) -> set[str]:
     """Return normalized paths currently traceable to a completed creation without later removal/restore.
 
-    Validates snapshot manifest shape, cross-field consistency, and saved file integrity,
-    ignores incomplete/rolled-back/failed snapshots, processes snapshots chronologically,
-    and discards paths subsequently touched by `packages-remove:*` or `restore:*` snapshots.
+    Separates revocation parsing from ownership-granting validation:
+    - Readable `restore:*` and `packages-remove:*` manifests always revoke prior claims on affected
+      paths even if their saved payload bytes are missing or damaged.
+    - Damaged or incomplete snapshots never grant creation claims.
+    - If a manifest's structure/entries cannot be parsed at all, automatic recovery is suspended
+      across the gap with a warning so older claims cannot silently survive an unreadable event.
     """
     allowed_reasons = set(reasons) if reasons is not None else None
     active_created: set[str] = set()
@@ -591,16 +600,20 @@ def load_backup_created_paths(
             data = json.loads(manifest_path.read_text(encoding="utf-8"))
         except Exception as exc:
             if warnings is not None:
-                warnings.append(f"Ignored unreadable backup manifest '{BACKUP_DIR_NAME}/{child.name}/{BACKUP_MANIFEST_NAME}': {exc}")
-            continue
+                warnings.append(
+                    f"Suspended backup ownership recovery due to unreadable manifest "
+                    f"'{BACKUP_DIR_NAME}/{child.name}/{BACKUP_MANIFEST_NAME}': {exc}"
+                )
+            return set()
         try:
-            entries = _parse_manifest_entries(data, backup_id=child.name, snap_dir=child)
+            entries = _parse_manifest_entries(data, backup_id=child.name, snap_dir=None)
         except BackupError as exc:
             if warnings is not None:
                 warnings.append(
-                    f"Ignored malformed backup manifest '{BACKUP_DIR_NAME}/{child.name}/{BACKUP_MANIFEST_NAME}': {exc}"
+                    f"Suspended backup ownership recovery due to malformed manifest "
+                    f"'{BACKUP_DIR_NAME}/{child.name}/{BACKUP_MANIFEST_NAME}': {exc}"
                 )
-            continue
+            return set()
         status = data.get("status")
         if status in ("pending", "rolled_back", "failed"):
             continue
@@ -609,15 +622,32 @@ def load_backup_created_paths(
         is_restore_op = reason.startswith("restore:")
         is_allowed_create = allowed_reasons is None or reason in allowed_reasons
 
-        for entry in entries:
-            if is_restore_op:
-                # Any completed (or legacy) restore invalidates prior creation claims on affected paths.
-                active_created.discard(entry.rel_path)
-            elif is_removal_op and entry.existed is True:
-                # Package removal touched/deleted this path after any prior migration snapshot.
-                active_created.discard(entry.rel_path)
-            elif is_allowed_create and entry.existed is False:
-                active_created.add(entry.rel_path)
+        # Always process revocation events before checking saved payload integrity.
+        if is_restore_op or is_removal_op:
+            for entry in entries:
+                if is_restore_op or entry.existed is True:
+                    active_created.discard(entry.rel_path)
+
+        # Verify saved payload integrity before granting claims (and warn on damaged snapshots).
+        if is_allowed_create and any(e.existed is False for e in entries):
+            try:
+                verified_entries = _parse_manifest_entries(data, backup_id=child.name, snap_dir=child)
+            except BackupError as exc:
+                if warnings is not None:
+                    warnings.append(
+                        f"Ignored damaged backup snapshot '{BACKUP_DIR_NAME}/{child.name}' for ownership claims: {exc}"
+                    )
+                continue
+            for entry in verified_entries:
+                if entry.existed is False:
+                    active_created.add(entry.rel_path)
+        elif (is_restore_op or is_removal_op) and warnings is not None:
+            try:
+                _parse_manifest_entries(data, backup_id=child.name, snap_dir=child)
+            except BackupError as exc:
+                warnings.append(
+                    f"Revoked prior ownership from '{BACKUP_DIR_NAME}/{child.name}' despite damaged payload: {exc}"
+                )
     return active_created
 
 
@@ -870,6 +900,7 @@ def apply_plan(
                     _prune_empty_dirs(target.parent, plan.root)
                 applied_entries.append((entry, target))
                 removed_paths.append(entry.rel_path)
+        _mark_snapshot_status(snapshot, "completed")
     except Exception as exc:
         # 3. Roll back every mutation applied before failure, including newly created files.
         # Record per-path failures and verify original bytes / removal before claiming full recovery.
@@ -907,14 +938,17 @@ def apply_plan(
                 rollback_failures.append({"path": entry.rel_path, "reason": str(rb_exc)})
 
         full_recovery = len(rollback_failures) == 0
+        status_error: Optional[str] = None
         try:
             _mark_snapshot_status(snapshot, "rolled_back" if full_recovery else "failed")
-        except Exception:
-            pass
+        except Exception as status_exc:
+            status_error = f"could not update snapshot status: {status_exc}"
         error_msg = str(exc)
         if rollback_failures:
             failed_list = ", ".join(f"{f['path']} ({f['reason']})" for f in rollback_failures)
             error_msg = f"{error_msg}; rollback incomplete for: {failed_list}"
+        if status_error:
+            error_msg = f"{error_msg}; {status_error}"
         return ApplyReport(
             plan=plan,
             dry_run=False,
@@ -927,7 +961,6 @@ def apply_plan(
             error=error_msg,
         )
 
-    _mark_snapshot_status(snapshot, "completed")
     return ApplyReport(
         plan=plan,
         dry_run=False,
