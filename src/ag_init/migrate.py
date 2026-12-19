@@ -46,6 +46,7 @@ from ag_init.fs_ops import (
     PlanEntry,
     apply_plan,
     is_link_or_junction,
+    load_backup_created_paths,
     resolve_safe_path,
     sha256_bytes,
 )
@@ -449,17 +450,11 @@ def build_migration_plan(project_dir: Path) -> ChangePlan:
     }
     skip_legacy_targets = previously_imported | intentionally_deleted
 
-    # Finding #4: Narrow recovery path specifically for 0.6.1-migrated projects (config exists with codex,
-    # NO state.json yet, .agents/ and .codex/agents/*.toml already present). Never fires on normal projects
-    # that have state.json!
-    is_061_recovery = (
-        existing_cfg is not None
-        and "codex" in existing_cfg.runtimes
-        and not (root / STATE_REL_PATH).is_file()
-        and (root / ".agents").is_dir()
-        and (root / ".codex" / "agents").is_dir()
-        and any((root / ".codex" / "agents").glob("*.toml"))
-    )
+    # Findings #1, #3, #4: Use backup-manifest provenance (`reason == "migrate-legacy"`) to recover
+    # files actually created/moved by an earlier migration — works whether state.json is absent OR partial,
+    # and NEVER adopts unrelated pre-existing files (e.g. custom team.toml + independent antislop-ui).
+    manifest_migrated_paths = load_backup_created_paths(root, reasons=("migrate-legacy",))
+    is_manifest_recovery = bool(manifest_migrated_paths)
 
     planned_add_bytes: Dict[str, bytes] = {}
     planned_remove_paths: Set[str] = set()
@@ -673,8 +668,12 @@ def build_migration_plan(project_dir: Path) -> ChangePlan:
         if dest.is_file():
             if sha256_bytes(dest.read_bytes()) == sha256_bytes(data):
                 plan.entries.append(PlanEntry(rel_path=rel_path, action="noop", reason="Up to date"))
-                # Finding #1: Do NOT adopt pre-existing untracked files just because bytes match!
-                # Leave ownership unchanged unless already recorded in existing_state.managed_files.
+                # Finding #1 & #4: Record baseline ONLY if a migrate-legacy backup manifest proves
+                # an earlier migration actually created this generated wrapper (never adopt pre-existing files!).
+                if rel_path in manifest_migrated_paths and rel_path not in next_state.managed_files:
+                    next_state.record_file(
+                        rel_path, sha256_bytes(data), owner=owner, source_package="runtime:codex", managed=True
+                    )
             else:
                 plan.entries.append(
                     PlanEntry(
@@ -696,6 +695,12 @@ def build_migration_plan(project_dir: Path) -> ChangePlan:
             planned_add_bytes[rel_path] = data
             all_planned_files.add(rel_path)
             next_state.record_file(rel_path, sha256_bytes(data), owner=owner, source_package="runtime:codex", managed=True)
+
+    # Finding #2: Persist hook registration ownership whenever migration actually inserts a hook!
+    if proj.hook_registration_inserted:
+        next_state.codex_hook_registration_owned = True
+    elif ".codex/hooks.json" in manifest_migrated_paths and not existing_state.codex_hook_registration_owned:
+        next_state.codex_hook_registration_owned = True
 
     codex_block: Optional[str] = None
     if "AGENTS.md" in proj.instruction_blocks:
@@ -778,10 +783,12 @@ def build_migration_plan(project_dir: Path) -> ChangePlan:
     antislop_recorded = 0
 
     baseline_candidates = set(migration_origin_paths)
-    if is_061_recovery:
-        baseline_candidates |= set(all_planned_files)
-        unresolved_061: List[str] = []
-        for rel_path in sorted(all_planned_files):
+    if is_manifest_recovery:
+        # Per-file recovery strictly for files evidenced by an earlier `migrate-legacy` backup manifest.
+        evidenced_existing = manifest_migrated_paths & all_planned_files
+        baseline_candidates |= evidenced_existing
+        unresolved_recovery: List[str] = []
+        for rel_path in sorted(evidenced_existing):
             fp = root / rel_path
             if rel_path in planned_add_bytes or not fp.is_file():
                 continue
@@ -796,19 +803,19 @@ def build_migration_plan(project_dir: Path) -> ChangePlan:
                         PlanEntry(
                             rel_path=rel_path,
                             action="update",
-                            reason="0.6.1 migration recovery: translated stale .codex/* reference to .agents/*",
+                            reason="Migration recovery: translated stale .codex/* reference to .agents/*",
                             owner="migrate",
                             content=translated_cur,
                         )
                     )
                     planned_add_bytes[rel_path] = translated_cur
             elif rel_path in ag_kit_known or rel_path in antislop_known:
-                unresolved_061.append(rel_path)
-        if unresolved_061:
+                unresolved_recovery.append(rel_path)
+        if unresolved_recovery:
             plan.warnings.append(
-                f"0.6.1 recovery left {len(unresolved_061)} modified/unrecognized file(s) unowned: "
-                + ", ".join(unresolved_061[:5])
-                + ("..." if len(unresolved_061) > 5 else "")
+                f"Migration recovery left {len(unresolved_recovery)} modified/unrecognized file(s) unowned: "
+                + ", ".join(unresolved_recovery[:5])
+                + ("..." if len(unresolved_recovery) > 5 else "")
             )
 
     for rel_path in sorted(baseline_candidates):

@@ -29,6 +29,7 @@ from ag_init.fs_ops import (
     PlanEntry,
     apply_plan,
     classify_three_way,
+    load_backup_created_paths,
     resolve_safe_path,
     sha256_bytes,
 )
@@ -48,16 +49,39 @@ from ag_init.runner import (
 ENGINEERING_REFERENCE_REL = "docs/engineering-reference.md"
 
 
+_KNOWN_ANTISLOP_POINTER_LINES = {
+    "## antislop",
+    "For UI, copy, people, mobile layout, or code comments work, read these installed skill files directly (use these paths even if a same-named global skill exists):",
+    'Before starting, follow the core\'s "Two Usage Modes" section in strict order: explicit session instruction first, then global preference, then ask. A session instruction always wins. For a resolved mode, say `antislop active: <mode> (session override).` or `antislop active: <mode> (global preference).` once before presenting findings or making edits, using the actual mode and source. Acknowledging the user\'s request without naming the source does not replace this notice.',
+    "Only an explicit choice of antislop during or after selects a session mode. A request to review, audit, or avoid file edits does not select a mode; read the global preference in that case. Another skill's mode does not select antislop's mode.",
+    "If the mode is unresolved, ask during/after and end the response; wait for the answer before any UI review, planning, or concept. For read-only tasks, put the active-mode notice only at the start of the final answer, never in progress messages. For editing tasks, announce before the first edit and omit it from the final answer.",
+    "To update antislop later: `npx antislop-ai --update`, or run `npx antislop-ai` and pick Overwrite them.",
+}
+
+
+def _is_known_antislop_pointer_line(line: str) -> bool:
+    import re
+
+    stripped = line.strip()
+    if not stripped:
+        return True
+    if stripped in _KNOWN_ANTISLOP_POINTER_LINES:
+        return True
+    if re.match(r"^-\s+.*:\s+`\.(?:agents|codex)/skills/antislop[a-zA-Z0-9_.-]*/SKILL\.md`$", stripped):
+        return True
+    return False
+
+
 def _reconcile_antislop_pointer_block(
     md_text: str,
     root: Path,
     *,
     removed_paths: set[str],
-) -> str:
-    """Retire legacy <!-- antislop:start/end --> block when all referenced skills are absent.
+) -> tuple[str, list[str]]:
+    """Retire legacy <!-- antislop:start/end --> block ONLY if it matches the known generated template.
 
-    Preserves custom text outside markers and retains references to any still-existing
-    independently installed Antislop skills.
+    Preserves custom project instructions inside or outside markers, keeps `<!-- antislop:end -->`
+    on its own line when pruning lines, and returns (updated_text, warnings).
     """
     import re
 
@@ -67,32 +91,41 @@ def _reconcile_antislop_pointer_block(
     )
     match = pattern.search(md_text)
     if not match:
-        return md_text
+        return md_text, []
 
     body = match.group(2)
     refs = re.findall(r"`(\.(?:agents|codex)/skills/antislop[a-zA-Z0-9_.-]*/SKILL\.md)`", body)
     if not refs:
-        return md_text
+        return md_text, []
 
     def _still_exists(rel: str) -> bool:
         return rel not in removed_paths and (root / rel).is_file()
 
     surviving = [r for r in refs if _still_exists(r)]
-    if not surviving:
+    has_custom_lines = any(not _is_known_antislop_pointer_line(ln) for ln in body.splitlines())
+    warnings: list[str] = []
+
+    if not surviving and not has_custom_lines:
         cleaned, _ = remove_marked_block_text(md_text, ANTISLOP_POINTER_START, ANTISLOP_POINTER_END)
-        return cleaned
+        return cleaned, warnings
 
     if len(surviving) == len(refs):
-        return md_text
+        return md_text, warnings
 
-    # Some independently installed skills remain — prune only bullet lines pointing to deleted files
     missing_set = {r for r in refs if not _still_exists(r)}
     kept_lines = [
         line for line in body.splitlines()
         if not any(f"`{mr}`" in line for mr in missing_set)
     ]
-    new_block = match.group(1) + "\n".join(kept_lines) + match.group(3)
-    return md_text[:match.start()] + new_block + md_text[match.end():]
+    # Keep start/end markers on their own lines cleanly
+    inner = "\n".join(kept_lines).strip("\n")
+    new_block = f"{match.group(1)}\n{inner}\n{match.group(3)}" if inner else f"{match.group(1)}\n{match.group(3)}"
+    if not surviving and has_custom_lines:
+        warnings.append(
+            "Custom instructions inside <!-- antislop:start/end --> were preserved after removing antislop-ai; "
+            "review AGENTS.md to keep or relocate them."
+        )
+    return md_text[:match.start()] + new_block + md_text[match.end():], warnings
 
 
 @dataclass
@@ -507,7 +540,24 @@ def execute_workspace_operation(
         next_state.runtime_status.pop(dep_rt, None)
 
     # Reconcile Codex hook registration ONLY when ag-init actually owns the registration (Finding #2),
-    # and run it both when hooks are disabled AND when Codex is departing (Finding #3).
+    # and recover ownership for pre-0.6.4 state.json files via backup-manifest provenance.
+    state_json_path = root / STATE_REL_PATH
+    hook_flag_explicit = False
+    if state_json_path.is_file():
+        try:
+            raw_state_obj = json.loads(state_json_path.read_text(encoding="utf-8"))
+            hook_flag_explicit = isinstance(raw_state_obj, dict) and "codex_hook_registration_owned" in raw_state_obj
+        except Exception:
+            pass
+    hook_reg_owned = existing_state.codex_hook_registration_owned
+    hook_ownership_ambiguous = False
+    if not hook_flag_explicit and not hook_reg_owned and state_json_path.is_file():
+        manifest_created = load_backup_created_paths(root, reasons=("init", "update", "migrate-legacy"))
+        if ".codex/hooks.json" in manifest_created:
+            hook_reg_owned = True
+        elif ".codex/hooks/ag_init_guard.py" in existing_state.managed_files:
+            hook_ownership_ambiguous = True
+
     preserve_guard_script = False
     codex_active_or_departing = ("codex" in config.runtimes) or ("codex" in departing_runtimes)
     disabling_codex_hooks = (not config.codex_hooks) or ("codex" in departing_runtimes)
@@ -517,7 +567,7 @@ def execute_workspace_operation(
             from ag_init.adapters.codex import _GUARD_SCRIPT_REF_RE, remove_ag_init_hook_entry
 
             raw_hooks = hooks_path.read_text(encoding="utf-8", errors="replace")
-            if existing_state.codex_hook_registration_owned:
+            if hook_reg_owned:
                 prev_hooks_meta = existing_state.managed_files.get(".codex/hooks.json")
                 cleaned_hooks, hooks_changed, hook_warnings = remove_ag_init_hook_entry(raw_hooks)
                 if hook_warnings:
@@ -564,11 +614,16 @@ def execute_workspace_operation(
                     if prev_hooks_meta:
                         next_state.remove_file(".codex/hooks.json")
             else:
-                # Registration was pre-existing / NOT owned by ag-init: preserve hooks.json untouched,
-                # and keep ag_init_guard.py on disk if any hook entry still references it!
+                # Registration was pre-existing or ambiguous: preserve hooks.json untouched,
+                # keep ag_init_guard.py on disk if referenced, and warn loudly if ambiguous.
                 if _GUARD_SCRIPT_REF_RE.search(raw_hooks):
                     preserve_guard_script = True
-        elif existing_state.codex_hook_registration_owned:
+                    if hook_ownership_ambiguous:
+                        plan.warnings.append(
+                            "Hook registration in .codex/hooks.json could not be proven ag-init-owned; "
+                            "it remains registered and .codex/hooks/ag_init_guard.py was preserved."
+                        )
+        elif hook_reg_owned:
             next_state.codex_hook_registration_owned = False
             next_state.remove_file(".codex/hooks.json")
 
@@ -650,9 +705,10 @@ def execute_workspace_operation(
 
     if not antislop_enabled:
         planned_removed_set = {e.rel_path for e in plan.entries if e.action == "remove"}
-        rendered_agents_md = _reconcile_antislop_pointer_block(
+        rendered_agents_md, as_warns = _reconcile_antislop_pointer_block(
             rendered_agents_md, root, removed_paths=planned_removed_set
         )
+        warnings.extend(as_warns)
 
     if rendered_agents_md != existing_agents_md:
         plan.entries.append(
@@ -900,6 +956,60 @@ def remove_packages_from_workspace(
                 )
             )
 
+    # Dependent-source safety net (Finding #4): never remove a source Markdown file while a
+    # retained (unowned/preserved) .codex/agents/*.toml or .agents/skills/ag-*/SKILL.md still points to it.
+    planned_removals = {e.rel_path for e in plan.entries if e.action == "remove"}
+    if removing_ag_kit and planned_removals:
+        retained_wrappers: List[Path] = []
+        if (root / ".codex" / "agents").is_dir():
+            for p in sorted((root / ".codex" / "agents").glob("*.toml")):
+                if p.relative_to(root).as_posix() not in planned_removals:
+                    retained_wrappers.append(p)
+        if (root / ".agents" / "skills").is_dir():
+            for p in sorted((root / ".agents" / "skills").glob("ag-*/SKILL.md")):
+                if p.relative_to(root).as_posix() not in planned_removals:
+                    retained_wrappers.append(p)
+
+        referenced_by_retained: Dict[str, List[str]] = {}
+        for wrapper in retained_wrappers:
+            w_rel = wrapper.relative_to(root).as_posix()
+            try:
+                w_text = wrapper.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for cand in planned_removals:
+                if cand in w_text:
+                    referenced_by_retained.setdefault(cand, []).append(w_rel)
+
+        if referenced_by_retained:
+            updated_entries: List[PlanEntry] = []
+            for entry in plan.entries:
+                if entry.action == "remove" and entry.rel_path in referenced_by_retained:
+                    refs_list = ", ".join(referenced_by_retained[entry.rel_path][:3])
+                    updated_entries.append(
+                        PlanEntry(
+                            rel_path=entry.rel_path,
+                            action="preserve_local",
+                            reason=f"Source preserved because retained wrapper(s) still reference it: {refs_list}",
+                            owner=entry.owner,
+                            base_hash=entry.base_hash,
+                        )
+                    )
+                    updated_entries.append(
+                        PlanEntry(
+                            rel_path=entry.rel_path,
+                            action="conflict",
+                            reason=f"Cannot cleanly remove '{entry.rel_path}' while retained wrapper(s) reference it: {refs_list}",
+                            owner=entry.owner,
+                        )
+                    )
+                    prev_meta = state.managed_files.get(entry.rel_path)
+                    if prev_meta is not None:
+                        next_state.managed_files[entry.rel_path] = prev_meta
+                else:
+                    updated_entries.append(entry)
+            plan.entries = updated_entries
+
     # Reconcile instruction blocks (AGENTS.md / GEMINI.md) inside the same ChangePlan
     extra_blocks_by_file: Dict[str, List[Tuple[str, str, str]]] = {}
     for rt in config.runtimes:
@@ -933,9 +1043,10 @@ def remove_packages_from_workspace(
         )
         if "antislop-ai" in targets or not post_antislop_enabled:
             planned_removed_set = {e.rel_path for e in plan.entries if e.action == "remove"}
-            rendered_agents_md = _reconcile_antislop_pointer_block(
+            rendered_agents_md, as_warns = _reconcile_antislop_pointer_block(
                 rendered_agents_md, root, removed_paths=planned_removed_set
             )
+            plan.warnings.extend(as_warns)
         if rendered_agents_md != existing_agents_md:
             plan.entries.append(
                 PlanEntry(

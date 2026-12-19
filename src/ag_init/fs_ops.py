@@ -439,6 +439,45 @@ def _load_snapshot(root: Path, backup_id: str) -> BackupSnapshot:
     )
 
 
+def load_backup_created_paths(
+    root: Path,
+    *,
+    reasons: Optional[Iterable[str]] = None,
+) -> set[str]:
+    """Return normalized relative paths recorded as newly created (`existed: false`) in ag-init snapshots.
+
+    Provides tamper-evident historical provenance for recovering missing/partial state without
+    ever guessing ownership from file contents alone.
+    """
+    allowed_reasons = set(reasons) if reasons is not None else None
+    created: set[str] = set()
+    backups_root = root / BACKUP_DIR_NAME
+    if not backups_root.is_dir() or is_link_or_junction(backups_root):
+        return created
+    for child in sorted(backups_root.iterdir()):
+        if is_link_or_junction(child) or not child.is_dir():
+            continue
+        manifest_path = child / BACKUP_MANIFEST_NAME
+        if not manifest_path.is_file():
+            continue
+        try:
+            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        reason = str(data.get("reason", ""))
+        if allowed_reasons is not None and reason not in allowed_reasons:
+            continue
+        for entry in data.get("entries") or []:
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("existed") is False and entry.get("rel_path"):
+                try:
+                    created.add(normalize_rel_path(str(entry["rel_path"])))
+                except PathSafetyError:
+                    continue
+    return created
+
+
 def list_backups(root: Path) -> List[BackupSummary]:
     """List ag-init backup snapshots and preserve/report external/legacy backups read-only."""
     summaries: List[BackupSummary] = []

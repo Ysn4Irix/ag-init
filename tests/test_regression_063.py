@@ -96,22 +96,12 @@ def test_switch_runtime_removes_managed_codex_instructions(root: Path) -> None:
     assert "<!-- ag-init:runtime:codex:start -->" not in (root / "AGENTS.md").read_text(encoding="utf-8")
 
 
-# Finding 4 (High): Recovery of a 0.6.1-migrated project (config exists with codex, NO state.json, stale script ref)
+# Finding 4 (High): Recovery of a 0.6.1-migrated project (manifest exists, NO state.json, stale script ref)
 def test_061_migrated_project_recovery_translates_refs_and_clears_update_conflicts(root: Path) -> None:
-    # Build a 0.6.1-like post-migration workspace: config.yaml with codex, NO state.json,
-    # real generated .codex/agents/debugger.toml present, and stale .codex/ ref in clean-code/SKILL.md
-    donor = root.parent / "donor061"
-    donor.mkdir()
-    run(donor, "--codex", "--skip-upstream")
-    copy_bundled_agents(root)
-    copy_bundled_skills(root / ".agents" / "skills")
-    (root / ".codex" / "agents").mkdir(parents=True)
-    shutil.copyfile(donor / ".codex" / "agents" / "debugger.toml", root / ".codex" / "agents" / "debugger.toml")
-    (root / ".ag-init").mkdir(parents=True)
-    (root / ".ag-init" / "config.yaml").write_text(
-        yaml.safe_dump({"schema_version": 1, "runtimes": ["codex"], "profile": "full"}, sort_keys=False),
-        encoding="utf-8",
-    )
+    # Build a 0.6.1-like post-migration workspace: real migrate-legacy backup manifest,
+    # missing state.json, and stale .codex/ ref in clean-code/SKILL.md
+    migrate_legacy(root)
+    (root / ".ag-init" / "state.json").unlink()
     cc = root / ".agents" / "skills" / "clean-code" / "SKILL.md"
     cc.write_text(rewrite_codex_references(cc.read_text(encoding="utf-8")), encoding="utf-8")
     assert ".codex/skills/frontend-design/scripts/ux_audit.py" in cc.read_text(encoding="utf-8")
