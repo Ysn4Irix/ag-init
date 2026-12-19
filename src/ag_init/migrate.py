@@ -13,6 +13,7 @@ Safety invariants:
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from datetime import datetime, timezone
@@ -450,10 +451,14 @@ def build_migration_plan(project_dir: Path) -> ChangePlan:
     }
     skip_legacy_targets = previously_imported | intentionally_deleted
 
-    # Findings #1, #3, #4: Use backup-manifest provenance (`reason == "migrate-legacy"`) to recover
-    # files actually created/moved by an earlier migration — works whether state.json is absent OR partial,
-    # and NEVER adopts unrelated pre-existing files (e.g. custom team.toml + independent antislop-ui).
-    manifest_migrated_paths = load_backup_created_paths(root, reasons=("migrate-legacy",))
+    # Findings #1, #3, #4, #5: Use validated, chronological backup-manifest provenance (`reason == "migrate-legacy"`)
+    # to recover files created by an earlier migration without reclaiming removed/reinstalled files or crashing on
+    # malformed manifests (e.g. `[]`).
+    manifest_migrated_paths = load_backup_created_paths(
+        root,
+        reasons=("migrate-legacy",),
+        warnings=plan.warnings,
+    )
     is_manifest_recovery = bool(manifest_migrated_paths)
 
     planned_add_bytes: Dict[str, bytes] = {}
@@ -696,10 +701,24 @@ def build_migration_plan(project_dir: Path) -> ChangePlan:
             all_planned_files.add(rel_path)
             next_state.record_file(rel_path, sha256_bytes(data), owner=owner, source_package="runtime:codex", managed=True)
 
-    # Finding #2: Persist hook registration ownership whenever migration actually inserts a hook!
+    # Finding #2 & #1B: Persist hook registration ownership ONLY when migration actually inserts a hook
+    # (or when state.json did not explicitly record False and manifest provenance proves creation).
+    state_json_path = root / STATE_REL_PATH
+    hook_flag_explicit = False
+    if state_json_path.is_file():
+        try:
+            raw_state_obj = json.loads(state_json_path.read_text(encoding="utf-8"))
+            hook_flag_explicit = isinstance(raw_state_obj, dict) and "codex_hook_registration_owned" in raw_state_obj
+        except Exception:
+            pass
     if proj.hook_registration_inserted:
         next_state.codex_hook_registration_owned = True
-    elif ".codex/hooks.json" in manifest_migrated_paths and not existing_state.codex_hook_registration_owned:
+    elif (
+        not hook_flag_explicit
+        and not existing_state.codex_hook_registration_owned
+        and cfg.codex_hooks
+        and ".codex/hooks.json" in manifest_migrated_paths
+    ):
         next_state.codex_hook_registration_owned = True
 
     codex_block: Optional[str] = None
@@ -818,6 +837,28 @@ def build_migration_plan(project_dir: Path) -> ChangePlan:
                 + ("..." if len(unresolved_recovery) > 5 else "")
             )
 
+    # Finding #5: When backup history is absent on a workspace that already looks migrated/configured for codex,
+    # warn loudly about stale `.codex/*` refs without silently adopting files!
+    if not is_manifest_recovery and existing_cfg is not None and not (root / STATE_REL_PATH).is_file():
+        stale_refs: List[str] = []
+        for rel_path in sorted(all_planned_files):
+            if not rel_path.endswith(".md"):
+                continue
+            fp = root / rel_path
+            if not fp.is_file():
+                continue
+            raw_cur = fp.read_bytes()
+            translated_cur = _translate_moved_file_refs(rel_path, raw_cur, all_planned_files, root)
+            if translated_cur != raw_cur:
+                stale_refs.append(rel_path)
+        if stale_refs:
+            plan.warnings.append(
+                f"Backup history unavailable; {len(stale_refs)} file(s) retain stale legacy `.codex/*` references "
+                "and were left unowned for manual review: "
+                + ", ".join(stale_refs[:5])
+                + ("..." if len(stale_refs) > 5 else "")
+            )
+
     for rel_path in sorted(baseline_candidates):
         if rel_path in next_state.managed_files:
             continue
@@ -830,10 +871,10 @@ def build_migration_plan(project_dir: Path) -> ChangePlan:
             raw = fp.read_bytes()
         digest = sha256_bytes(raw)
         digest_lf = sha256_bytes(raw.replace(b"\r\n", b"\n"))
-        if rel_path in ag_kit_known and (digest in ag_kit_known[rel_path] or digest_lf in ag_kit_known[rel_path]):
+        if not ag_kit_excluded and rel_path in ag_kit_known and (digest in ag_kit_known[rel_path] or digest_lf in ag_kit_known[rel_path]):
             next_state.record_file(rel_path, digest, owner="ag-kit", source_package="ag-kit", managed=True)
             ag_kit_recorded += 1
-        elif rel_path in antislop_known and (digest in antislop_known[rel_path] or digest_lf in antislop_known[rel_path]):
+        elif not antislop_excluded and rel_path in antislop_known and (digest in antislop_known[rel_path] or digest_lf in antislop_known[rel_path]):
             next_state.record_file(rel_path, digest, owner="antislop-ai", source_package="antislop-ai", managed=True)
             antislop_recorded += 1
 

@@ -420,6 +420,8 @@ def _load_snapshot(root: Path, backup_id: str) -> BackupSnapshot:
         data = json.loads(manifest_path.read_text(encoding="utf-8"))
     except Exception as exc:
         raise BackupError(f"Backup snapshot '{backup_id}' has an invalid manifest: {exc}") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("entries", []), list):
+        raise BackupError(f"Backup snapshot '{backup_id}' manifest must be a JSON object with an 'entries' list.")
 
     entries = [
         BackupManifestEntry(
@@ -443,17 +445,19 @@ def load_backup_created_paths(
     root: Path,
     *,
     reasons: Optional[Iterable[str]] = None,
+    warnings: Optional[List[str]] = None,
 ) -> set[str]:
-    """Return normalized relative paths recorded as newly created (`existed: false`) in ag-init snapshots.
+    """Return normalized paths currently traceable to an earlier creation without a later removal.
 
-    Provides tamper-evident historical provenance for recovering missing/partial state without
-    ever guessing ownership from file contents alone.
+    Validates snapshot manifest shape (never crashes on malformed JSON such as `[]`),
+    processes snapshots chronologically, and discards any path subsequently recorded in a
+    `packages-remove:*` snapshot so later independent reinstalls are never reclaimed.
     """
     allowed_reasons = set(reasons) if reasons is not None else None
-    created: set[str] = set()
+    active_created: set[str] = set()
     backups_root = root / BACKUP_DIR_NAME
     if not backups_root.is_dir() or is_link_or_junction(backups_root):
-        return created
+        return active_created
     for child in sorted(backups_root.iterdir()):
         if is_link_or_junction(child) or not child.is_dir():
             continue
@@ -462,20 +466,34 @@ def load_backup_created_paths(
             continue
         try:
             data = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except Exception:
+        except Exception as exc:
+            if warnings is not None:
+                warnings.append(f"Ignored unreadable backup manifest '{BACKUP_DIR_NAME}/{child.name}/{BACKUP_MANIFEST_NAME}': {exc}")
+            continue
+        if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
+            if warnings is not None:
+                warnings.append(
+                    f"Ignored malformed backup manifest '{BACKUP_DIR_NAME}/{child.name}/{BACKUP_MANIFEST_NAME}': "
+                    "expected a JSON object with an 'entries' list."
+                )
             continue
         reason = str(data.get("reason", ""))
-        if allowed_reasons is not None and reason not in allowed_reasons:
-            continue
-        for entry in data.get("entries") or []:
-            if not isinstance(entry, dict):
+        is_removal_op = reason.startswith("packages-remove:")
+        is_allowed_create = allowed_reasons is None or reason in allowed_reasons
+
+        for entry in data["entries"]:
+            if not isinstance(entry, dict) or not entry.get("rel_path"):
                 continue
-            if entry.get("existed") is False and entry.get("rel_path"):
-                try:
-                    created.add(normalize_rel_path(str(entry["rel_path"])))
-                except PathSafetyError:
-                    continue
-    return created
+            try:
+                rel = normalize_rel_path(str(entry["rel_path"]))
+            except PathSafetyError:
+                continue
+            if is_removal_op and entry.get("existed") is True:
+                # Package removal touched/deleted this path after any prior migration snapshot.
+                active_created.discard(rel)
+            elif is_allowed_create and entry.get("existed") is False:
+                active_created.add(rel)
+    return active_created
 
 
 def list_backups(root: Path) -> List[BackupSummary]:

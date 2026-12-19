@@ -113,10 +113,16 @@ def _reconcile_antislop_pointer_block(
         return md_text, warnings
 
     missing_set = {r for r in refs if not _still_exists(r)}
-    kept_lines = [
-        line for line in body.splitlines()
-        if not any(f"`{mr}`" in line for mr in missing_set)
-    ]
+    kept_lines: list[str] = []
+    stale_in_custom: list[str] = []
+    for line in body.splitlines():
+        matching_missing = [mr for mr in missing_set if f"`{mr}`" in line]
+        if matching_missing and _is_known_antislop_pointer_line(line):
+            continue
+        if matching_missing:
+            stale_in_custom.extend(matching_missing)
+        kept_lines.append(line)
+
     # Keep start/end markers on their own lines cleanly
     inner = "\n".join(kept_lines).strip("\n")
     new_block = f"{match.group(1)}\n{inner}\n{match.group(3)}" if inner else f"{match.group(1)}\n{match.group(3)}"
@@ -124,6 +130,11 @@ def _reconcile_antislop_pointer_block(
         warnings.append(
             "Custom instructions inside <!-- antislop:start/end --> were preserved after removing antislop-ai; "
             "review AGENTS.md to keep or relocate them."
+        )
+    if stale_in_custom:
+        warnings.append(
+            "Preserved custom line(s) in <!-- antislop:start/end --> still reference removed skill(s): "
+            + ", ".join(sorted(set(stale_in_custom)))
         )
     return md_text[:match.start()] + new_block + md_text[match.end():], warnings
 
@@ -477,6 +488,30 @@ def execute_workspace_operation(
     gen_wf_skills = 0
     projected_rel_paths: set[str] = set()
 
+    # Recover pre-0.6.4 hook registration ownership UP FRONT before rendering/persisting state.json
+    # so unrelated updates (e.g. `update --profile lite`) never wipe recovered ownership (Finding #2).
+    state_json_path = root / STATE_REL_PATH
+    hook_flag_explicit = False
+    if state_json_path.is_file():
+        try:
+            raw_state_obj = json.loads(state_json_path.read_text(encoding="utf-8"))
+            hook_flag_explicit = isinstance(raw_state_obj, dict) and "codex_hook_registration_owned" in raw_state_obj
+        except Exception:
+            pass
+    hook_reg_owned = existing_state.codex_hook_registration_owned
+    hook_ownership_ambiguous = False
+    if not hook_flag_explicit and not hook_reg_owned and state_json_path.is_file():
+        manifest_created = load_backup_created_paths(
+            root,
+            reasons=("init", "update", "migrate-legacy"),
+            warnings=warnings,
+        )
+        if ".codex/hooks.json" in manifest_created:
+            hook_reg_owned = True
+            next_state.codex_hook_registration_owned = True
+        elif ".codex/hooks/ag_init_guard.py" in existing_state.managed_files:
+            hook_ownership_ambiguous = True
+
     selected_wfs = config.effective_workflows()
     for rt in config.runtimes:
         adapter = get_adapter(rt)
@@ -516,8 +551,9 @@ def execute_workspace_operation(
         if rt == "codex" and config.codex_hooks:
             if projection.hook_registration_inserted:
                 next_state.codex_hook_registration_owned = True
+                hook_reg_owned = True
             else:
-                next_state.codex_hook_registration_owned = existing_state.codex_hook_registration_owned
+                next_state.codex_hook_registration_owned = hook_reg_owned
 
         if projection.generated_workflow_skills:
             wf_names = [s.removeprefix("ag-") for s in projection.generated_workflow_skills]
@@ -538,25 +574,6 @@ def execute_workspace_operation(
     departing_runtimes = previous_runtimes - set(config.runtimes)
     for dep_rt in departing_runtimes:
         next_state.runtime_status.pop(dep_rt, None)
-
-    # Reconcile Codex hook registration ONLY when ag-init actually owns the registration (Finding #2),
-    # and recover ownership for pre-0.6.4 state.json files via backup-manifest provenance.
-    state_json_path = root / STATE_REL_PATH
-    hook_flag_explicit = False
-    if state_json_path.is_file():
-        try:
-            raw_state_obj = json.loads(state_json_path.read_text(encoding="utf-8"))
-            hook_flag_explicit = isinstance(raw_state_obj, dict) and "codex_hook_registration_owned" in raw_state_obj
-        except Exception:
-            pass
-    hook_reg_owned = existing_state.codex_hook_registration_owned
-    hook_ownership_ambiguous = False
-    if not hook_flag_explicit and not hook_reg_owned and state_json_path.is_file():
-        manifest_created = load_backup_created_paths(root, reasons=("init", "update", "migrate-legacy"))
-        if ".codex/hooks.json" in manifest_created:
-            hook_reg_owned = True
-        elif ".codex/hooks/ag_init_guard.py" in existing_state.managed_files:
-            hook_ownership_ambiguous = True
 
     preserve_guard_script = False
     codex_active_or_departing = ("codex" in config.runtimes) or ("codex" in departing_runtimes)
@@ -956,19 +973,27 @@ def remove_packages_from_workspace(
                 )
             )
 
-    # Dependent-source safety net (Finding #4): never remove a source Markdown file while a
-    # retained (unowned/preserved) .codex/agents/*.toml or .agents/skills/ag-*/SKILL.md still points to it.
+    # Dependent-source safety net (Finding #4): never remove a source Markdown file while ANY
+    # retained skill (including nested fork wrappers like `.agents/skills/codex/ag-plan/SKILL.md`)
+    # or `.codex/agents/*.toml` still points to it.
     planned_removals = {e.rel_path for e in plan.entries if e.action == "remove"}
     if removing_ag_kit and planned_removals:
+        from ag_init.registry import scan_skill_inventory
+
         retained_wrappers: List[Path] = []
         if (root / ".codex" / "agents").is_dir():
             for p in sorted((root / ".codex" / "agents").glob("*.toml")):
                 if p.relative_to(root).as_posix() not in planned_removals:
                     retained_wrappers.append(p)
-        if (root / ".agents" / "skills").is_dir():
-            for p in sorted((root / ".agents" / "skills").glob("ag-*/SKILL.md")):
-                if p.relative_to(root).as_posix() not in planned_removals:
-                    retained_wrappers.append(p)
+        skill_roots = {
+            label: root / label
+            for label in (".agents/skills", ".codex/skills", ".gemini/skills")
+            if (root / label).is_dir()
+        }
+        if skill_roots:
+            for item in scan_skill_inventory(skill_roots)["entries"]:
+                if item["skill_md"] not in planned_removals:
+                    retained_wrappers.append(root / Path(*item["skill_md"].split("/")))
 
         referenced_by_retained: Dict[str, List[str]] = {}
         for wrapper in retained_wrappers:
