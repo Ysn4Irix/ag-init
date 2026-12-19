@@ -269,17 +269,16 @@ class ProjectState:
     managed_files: Dict[str, ManagedFileState] = field(default_factory=dict)
     known_workflows: List[str] = field(default_factory=list)
     imported_legacy_paths: List[str] = field(default_factory=list)
-    codex_hook_registration_owned: bool = False
+    codex_hook_registration_owned: Optional[bool] = None
     runtime_status: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     last_sync_at: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        payload: Dict[str, Any] = {
             "schema_version": self.schema_version,
             "last_sync_at": self.last_sync_at,
             "known_workflows": sorted(set(self.known_workflows)),
             "imported_legacy_paths": sorted(set(self.imported_legacy_paths)),
-            "codex_hook_registration_owned": bool(self.codex_hook_registration_owned),
             "runtime_status": self.runtime_status,
             "packages": {
                 pid: asdict(pkg) for pid, pkg in sorted(self.packages.items())
@@ -288,6 +287,9 @@ class ProjectState:
                 rel: asdict(meta) for rel, meta in sorted(self.managed_files.items())
             },
         }
+        if self.codex_hook_registration_owned is not None:
+            payload["codex_hook_registration_owned"] = bool(self.codex_hook_registration_owned)
+        return payload
 
     def to_json(self) -> str:
         return json.dumps(self.to_dict(), indent=2, sort_keys=False) + "\n"
@@ -348,13 +350,15 @@ class ProjectState:
                     source_package=raw.get("source_package"),
                     managed=bool(raw.get("managed", True)),
                 )
+        raw_hook_owned = data.get("codex_hook_registration_owned")
+        hook_owned: Optional[bool] = raw_hook_owned if isinstance(raw_hook_owned, bool) else None
         return cls(
             schema_version=int(data.get("schema_version", STATE_SCHEMA_VERSION)),
             packages=packages,
             managed_files=managed_files,
             known_workflows=[str(w) for w in (data.get("known_workflows") or [])],
             imported_legacy_paths=[normalize_rel_path(str(p)) for p in (data.get("imported_legacy_paths") or [])],
-            codex_hook_registration_owned=bool(data.get("codex_hook_registration_owned", False)),
+            codex_hook_registration_owned=hook_owned,
             runtime_status=dict(data.get("runtime_status") or {}),
             last_sync_at=str(data.get("last_sync_at", "")),
         )
@@ -369,9 +373,9 @@ def recover_codex_hook_ownership(
     """Recover pre-0.6.4 Codex hook registration ownership before persisting state.json.
 
     Returns `(hook_reg_owned, hook_flag_explicit, hook_ownership_ambiguous)`.
-    Preserves an explicit `codex_hook_registration_owned` value recorded in `state.json`
-    (including explicit `False`), and otherwise consults validated chronological backup
-    history across `init`, `update`, and `migrate-legacy` snapshots.
+    Preserves an explicit boolean `codex_hook_registration_owned` value in `state.json`
+    (including explicit `False`), treats missing/`None` as unknown, and consults validated
+    chronological backup history across `init`, `update`, and `migrate-legacy` snapshots.
     """
     state_json_path = project_dir / STATE_REL_PATH
     hook_flag_explicit = False
@@ -379,13 +383,16 @@ def recover_codex_hook_ownership(
         try:
             raw_state_obj = json.loads(state_json_path.read_text(encoding="utf-8"))
             hook_flag_explicit = (
-                isinstance(raw_state_obj, dict) and "codex_hook_registration_owned" in raw_state_obj
+                isinstance(raw_state_obj, dict)
+                and isinstance(raw_state_obj.get("codex_hook_registration_owned"), bool)
             )
         except Exception:
             pass
-    if state.codex_hook_registration_owned:
+    if state.codex_hook_registration_owned is True:
         return True, hook_flag_explicit, False
-    if not hook_flag_explicit and state_json_path.is_file():
+    if state.codex_hook_registration_owned is False:
+        return False, True, False
+    if state_json_path.is_file():
         manifest_created = load_backup_created_paths(
             project_dir,
             reasons=("init", "update", "migrate-legacy"),
@@ -395,7 +402,7 @@ def recover_codex_hook_ownership(
             return True, False, False
         if ".codex/hooks/ag_init_guard.py" in state.managed_files:
             return False, False, True
-    return False, hook_flag_explicit, False
+    return False, False, False
 
 
 def load_project_config(project_dir: Path) -> Optional[ProjectConfig]:

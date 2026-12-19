@@ -709,7 +709,7 @@ def build_migration_plan(project_dir: Path) -> ChangePlan:
         existing_state,
         warnings=plan.warnings,
     )
-    if proj.hook_registration_inserted or (recovered_hook_owned and not existing_state.codex_hook_registration_owned):
+    if proj.hook_registration_inserted or recovered_hook_owned:
         next_state.codex_hook_registration_owned = True
     elif hook_ownership_ambiguous and not cfg.codex_hooks:
         plan.warnings.append(

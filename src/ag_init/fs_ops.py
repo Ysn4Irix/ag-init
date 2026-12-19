@@ -343,10 +343,44 @@ def _unique_snapshot_id(backups_root: Path) -> str:
             return candidate
 
 
+def _is_sha256_hex(value: object) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(ch in "0123456789abcdefABCDEF" for ch in value)
+
+
+def _write_snapshot_manifest(
+    snap_dir: Path,
+    *,
+    snap_id: str,
+    created_at: str,
+    reason: str,
+    entries: List[BackupManifestEntry],
+    status: str = "completed",
+) -> None:
+    manifest = {
+        "schema_version": 1,
+        "id": snap_id,
+        "created_at": created_at,
+        "reason": reason,
+        "status": status,
+        "entries": [
+            {
+                "rel_path": e.rel_path,
+                "existed": e.existed,
+                "sha256": e.sha256,
+                "backup_file": e.backup_file,
+            }
+            for e in entries
+        ],
+    }
+    atomic_write_text(snap_dir / BACKUP_MANIFEST_NAME, json.dumps(manifest, indent=2) + "\n")
+
+
 def create_backup_snapshot(
     root: Path,
     rel_paths: Iterable[str],
     reason: str,
+    *,
+    status: str = "completed",
 ) -> BackupSnapshot:
     """Create a unique backup snapshot preserving existing file bytes and recording new files."""
     backups_root = resolve_safe_path(root, BACKUP_DIR_NAME)
@@ -390,27 +424,35 @@ def create_backup_snapshot(
                 )
             )
 
-    manifest = {
-        "schema_version": 1,
-        "id": snap_id,
-        "created_at": created_at,
-        "reason": reason,
-        "entries": [
-            {
-                "rel_path": e.rel_path,
-                "existed": e.existed,
-                "sha256": e.sha256,
-                "backup_file": e.backup_file,
-            }
-            for e in entries
-        ],
-    }
-    atomic_write_text(snap_dir / BACKUP_MANIFEST_NAME, json.dumps(manifest, indent=2) + "\n")
+    _write_snapshot_manifest(
+        snap_dir,
+        snap_id=snap_id,
+        created_at=created_at,
+        reason=reason,
+        entries=entries,
+        status=status,
+    )
     return BackupSnapshot(id=snap_id, path=snap_dir, created_at=created_at, reason=reason, entries=entries)
 
 
-def _parse_manifest_entries(data: object, *, backup_id: str) -> List[BackupManifestEntry]:
-    """Validate a backup manifest object and every entry before restore or provenance use."""
+def _mark_snapshot_status(snapshot: BackupSnapshot, status: str) -> None:
+    _write_snapshot_manifest(
+        snapshot.path,
+        snap_id=snapshot.id,
+        created_at=snapshot.created_at,
+        reason=snapshot.reason,
+        entries=snapshot.entries,
+        status=status,
+    )
+
+
+def _parse_manifest_entries(
+    data: object,
+    *,
+    backup_id: str,
+    snap_dir: Optional[Path] = None,
+) -> List[BackupManifestEntry]:
+    """Validate a backup manifest object, cross-field consistency, and optional saved bytes."""
     if not isinstance(data, dict) or "entries" not in data or not isinstance(data["entries"], list):
         raise BackupError(
             f"Backup snapshot '{backup_id}' manifest must be a JSON object with an 'entries' list."
@@ -447,12 +489,55 @@ def _parse_manifest_entries(data: object, *, backup_id: str) -> List[BackupManif
             raise BackupError(
                 f"Backup snapshot '{backup_id}' entry #{idx} ({rel_path}) has non-string 'backup_file'."
             )
+        if not existed:
+            if sha is not None or backup_file is not None:
+                raise BackupError(
+                    f"Backup snapshot '{backup_id}' entry #{idx} ({rel_path}) contradicts existed=false "
+                    "by specifying 'sha256' or 'backup_file'."
+                )
+            norm_backup_file = None
+            norm_sha = None
+        else:
+            if not backup_file or not backup_file.strip():
+                raise BackupError(
+                    f"Backup snapshot '{backup_id}' entry #{idx} ({rel_path}) has existed=true without 'backup_file'."
+                )
+            try:
+                norm_backup_file = normalize_rel_path(backup_file)
+            except PathSafetyError as exc:
+                raise BackupError(
+                    f"Backup snapshot '{backup_id}' entry #{idx} ({rel_path}) has unsafe 'backup_file': {exc}"
+                ) from exc
+            if not norm_backup_file.startswith("files/"):
+                raise BackupError(
+                    f"Backup snapshot '{backup_id}' entry #{idx} ({rel_path}) 'backup_file' must reside under 'files/'."
+                )
+            if not _is_sha256_hex(sha):
+                raise BackupError(
+                    f"Backup snapshot '{backup_id}' entry #{idx} ({rel_path}) has existed=true without a valid SHA-256 'sha256'."
+                )
+            norm_sha = sha.lower()
+            if snap_dir is not None:
+                try:
+                    backup_path = resolve_safe_path(snap_dir, norm_backup_file)
+                except PathSafetyError as exc:
+                    raise BackupError(
+                        f"Backup snapshot '{backup_id}' entry #{idx} ({rel_path}) has unsafe saved file path: {exc}"
+                    ) from exc
+                if not backup_path.is_file():
+                    raise BackupError(
+                        f"Backup snapshot '{backup_id}' is missing saved file bytes for {rel_path}."
+                    )
+                if sha256_file(backup_path) != norm_sha:
+                    raise BackupError(
+                        f"Backup snapshot '{backup_id}' integrity check failed for {rel_path}."
+                    )
         entries.append(
             BackupManifestEntry(
                 rel_path=rel_path,
                 existed=existed,
-                sha256=sha,
-                backup_file=backup_file,
+                sha256=norm_sha,
+                backup_file=norm_backup_file,
             )
         )
     return entries
@@ -469,7 +554,7 @@ def _load_snapshot(root: Path, backup_id: str) -> BackupSnapshot:
         data = json.loads(manifest_path.read_text(encoding="utf-8"))
     except Exception as exc:
         raise BackupError(f"Backup snapshot '{backup_id}' has an invalid manifest: {exc}") from exc
-    entries = _parse_manifest_entries(data, backup_id=backup_id)
+    entries = _parse_manifest_entries(data, backup_id=backup_id, snap_dir=snap_dir)
     return BackupSnapshot(
         id=str(data.get("id", backup_id)),
         path=snap_dir,
@@ -485,11 +570,11 @@ def load_backup_created_paths(
     reasons: Optional[Iterable[str]] = None,
     warnings: Optional[List[str]] = None,
 ) -> set[str]:
-    """Return normalized paths currently traceable to an earlier creation without a later removal.
+    """Return normalized paths currently traceable to a completed creation without later removal/restore.
 
-    Validates snapshot manifest shape (never crashes on malformed JSON such as `[]`),
-    processes snapshots chronologically, and discards any path subsequently recorded in a
-    `packages-remove:*` snapshot so later independent reinstalls are never reclaimed.
+    Validates snapshot manifest shape, cross-field consistency, and saved file integrity,
+    ignores incomplete/rolled-back/failed snapshots, processes snapshots chronologically,
+    and discards paths subsequently touched by `packages-remove:*` or `restore:*` snapshots.
     """
     allowed_reasons = set(reasons) if reasons is not None else None
     active_created: set[str] = set()
@@ -509,19 +594,26 @@ def load_backup_created_paths(
                 warnings.append(f"Ignored unreadable backup manifest '{BACKUP_DIR_NAME}/{child.name}/{BACKUP_MANIFEST_NAME}': {exc}")
             continue
         try:
-            entries = _parse_manifest_entries(data, backup_id=child.name)
+            entries = _parse_manifest_entries(data, backup_id=child.name, snap_dir=child)
         except BackupError as exc:
             if warnings is not None:
                 warnings.append(
                     f"Ignored malformed backup manifest '{BACKUP_DIR_NAME}/{child.name}/{BACKUP_MANIFEST_NAME}': {exc}"
                 )
             continue
+        status = data.get("status")
+        if status in ("pending", "rolled_back", "failed"):
+            continue
         reason = str(data.get("reason", ""))
         is_removal_op = reason.startswith("packages-remove:")
+        is_restore_op = reason.startswith("restore:")
         is_allowed_create = allowed_reasons is None or reason in allowed_reasons
 
         for entry in entries:
-            if is_removal_op and entry.existed is True:
+            if is_restore_op:
+                # Any completed (or legacy) restore invalidates prior creation claims on affected paths.
+                active_created.discard(entry.rel_path)
+            elif is_removal_op and entry.existed is True:
                 # Package removal touched/deleted this path after any prior migration snapshot.
                 active_created.discard(entry.rel_path)
             elif is_allowed_create and entry.existed is False:
@@ -753,6 +845,7 @@ def apply_plan(
         plan.root,
         [entry.rel_path for entry, _ in mutations],
         reason=plan.reason,
+        status="pending",
     )
     backup_by_rel: Dict[str, BackupManifestEntry] = {e.rel_path: e for e in snapshot.entries}
 
@@ -814,6 +907,10 @@ def apply_plan(
                 rollback_failures.append({"path": entry.rel_path, "reason": str(rb_exc)})
 
         full_recovery = len(rollback_failures) == 0
+        try:
+            _mark_snapshot_status(snapshot, "rolled_back" if full_recovery else "failed")
+        except Exception:
+            pass
         error_msg = str(exc)
         if rollback_failures:
             failed_list = ", ".join(f"{f['path']} ({f['reason']})" for f in rollback_failures)
@@ -830,6 +927,7 @@ def apply_plan(
             error=error_msg,
         )
 
+    _mark_snapshot_status(snapshot, "completed")
     return ApplyReport(
         plan=plan,
         dry_run=False,

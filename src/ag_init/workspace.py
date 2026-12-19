@@ -493,13 +493,13 @@ def execute_workspace_operation(
     projected_rel_paths: set[str] = set()
 
     # Recover pre-0.6.4 hook registration ownership UP FRONT before rendering/persisting state.json
-    # so unrelated updates (e.g. `update --profile lite`) never wipe recovered ownership (Finding #2/#3).
-    hook_reg_owned, _hook_flag_explicit, hook_ownership_ambiguous = recover_codex_hook_ownership(
+    # while keeping unknown ownership distinct from explicit False (Finding #2/#3).
+    hook_reg_owned, hook_flag_explicit, hook_ownership_ambiguous = recover_codex_hook_ownership(
         root,
         existing_state,
         warnings=warnings,
     )
-    if hook_reg_owned and not existing_state.codex_hook_registration_owned:
+    if hook_reg_owned:
         next_state.codex_hook_registration_owned = True
 
     selected_wfs = config.effective_workflows()
@@ -542,8 +542,10 @@ def execute_workspace_operation(
             if projection.hook_registration_inserted:
                 next_state.codex_hook_registration_owned = True
                 hook_reg_owned = True
-            else:
-                next_state.codex_hook_registration_owned = hook_reg_owned
+            elif hook_reg_owned:
+                next_state.codex_hook_registration_owned = True
+            elif hook_flag_explicit:
+                next_state.codex_hook_registration_owned = False
 
         if projection.generated_workflow_skills:
             wf_names = [s.removeprefix("ag-") for s in projection.generated_workflow_skills]
@@ -915,7 +917,7 @@ def remove_packages_from_workspace(
         state,
         warnings=plan.warnings,
     )
-    if recovered_hook_owned and not next_state.codex_hook_registration_owned:
+    if recovered_hook_owned:
         next_state.codex_hook_registration_owned = True
 
     for pid in sorted(targets):
@@ -972,11 +974,10 @@ def remove_packages_from_workspace(
                 )
             )
 
-    # Dependent-source safety net (Finding #4): never remove a source Markdown file while ANY
-    # retained skill (including nested fork wrappers like `.agents/skills/codex/ag-plan/SKILL.md`)
-    # or `.codex/agents/*.toml` still points to it.
+    # Dependent-source safety net (Finding #4): never remove ANY managed file while a
+    # retained skill (including nested wrappers) or `.codex/agents/*.toml` still points to it.
     planned_removals = {e.rel_path for e in plan.entries if e.action == "remove"}
-    if removing_ag_kit and planned_removals:
+    if planned_removals:
         from ag_init.registry import scan_skill_inventory
 
         retained_wrappers: List[Path] = []
