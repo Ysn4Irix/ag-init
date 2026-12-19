@@ -1,11 +1,25 @@
-"""Previewable migration engine for legacy 0.5.0 Codex layouts, mixed forks, and legacy markers."""
+"""Previewable migration engine for legacy 0.5.0 Codex layouts, mixed forks, and legacy markers.
+
+Safety invariants:
+1. Respect explicit existing .ag-init/config.yaml runtime selections (never activate Codex from an empty .codex/ dir).
+2. Check AGENTS.md legacy marker conflicts BEFORE moving referenced Antislop files so preserved links stay intact.
+3. Stage legacy .codex/{agents,workflows,memory,rules,scripts,schemas,hooks} into shared .agents/* and translate
+   recognized .codex/* references in moved text files against the planned filesystem.
+4. Build ONE unified prospective skill inventory (on-disk - removals + moves + reserved) BEFORE invoking
+   CodexAdapter and validate canonical paths + frontmatter names before returning exit 0.
+5. Record .ag-init/state.json baselines inside the same ChangePlan for generated artifacts and recognized
+   historical 0.5.0 bundled files (never adopting unknown local edits).
+"""
 
 from __future__ import annotations
 
 import os
 import re
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
+
+import yaml
 
 from ag_init.adapters.codex import (
     CODEX_RUNTIME_END,
@@ -16,7 +30,10 @@ from ag_init.adapters.codex import (
 )
 from ag_init.config import (
     CONFIG_REL_PATH,
+    STATE_REL_PATH,
+    InstalledPackageState,
     ProjectConfig,
+    ProjectState,
     detect_legacy_runtimes,
     extract_profile_from_agents_md,
     infer_project_profile,
@@ -33,7 +50,15 @@ from ag_init.fs_ops import (
     sha256_bytes,
 )
 from ag_init.registry import scan_skill_inventory
-from ag_init.runner import ANTISLOP_POINTER_END, ANTISLOP_POINTER_START
+from ag_init.runner import (
+    ANTISLOP_POINTER_END,
+    ANTISLOP_POINTER_START,
+    get_bundled_agents_dir,
+    get_bundled_skills_dir,
+    rewrite_codex_references,
+)
+
+_TEXT_SUFFIXES = {".md", ".txt", ".py", ".sh", ".ps1", ".json", ".toml", ".yaml", ".yml"}
 
 # Exact historical templates emitted by ag-init <= 0.5.0 generate_codex_ag_kit_block()
 _EXACT_HISTORICAL_CODEX_BLOCKS: Tuple[Tuple[str, ...], ...] = tuple(
@@ -49,6 +74,16 @@ _EXACT_HISTORICAL_CODEX_BLOCKS: Tuple[Tuple[str, ...], ...] = tuple(
     for prefix in (".codex", ".agents")
 )
 
+_LEGACY_DIR_MAP: Tuple[Tuple[str, str], ...] = (
+    (".codex/agents", ".agents/agent"),
+    (".codex/workflows", ".agents/workflows"),
+    (".codex/memory", ".agents/memory"),
+    (".codex/rules", ".agents/rules"),
+    (".codex/scripts", ".agents/scripts"),
+    (".codex/schemas", ".agents/schemas"),
+    (".codex/hooks", ".agents/hooks"),
+)
+
 
 def _normalize_block_lines(block_body: str) -> Tuple[str, ...]:
     return tuple(
@@ -59,13 +94,8 @@ def _normalize_block_lines(block_body: str) -> Tuple[str, ...]:
 
 
 def _is_standard_legacy_codex_block(block_body: str) -> bool:
-    """Match ONLY complete known historical boilerplate templates (whitespace-normalized).
-
-    Custom rules, extra lines, or modified suffixes on bullet lines MUST return False so
-    they are preserved byte-for-byte and surfaced as a conflict (exit 2).
-    """
-    normalized = _normalize_block_lines(block_body)
-    return normalized in _EXACT_HISTORICAL_CODEX_BLOCKS
+    """Match ONLY complete known historical boilerplate templates (whitespace-normalized)."""
+    return _normalize_block_lines(block_body) in _EXACT_HISTORICAL_CODEX_BLOCKS
 
 
 def _rewrite_legacy_refs_to_shared(text: str) -> str:
@@ -87,15 +117,40 @@ def _rewrite_legacy_refs_to_shared(text: str) -> str:
     return updated
 
 
+def _parse_skill_name_bytes(raw_bytes: bytes, fallback: str) -> str:
+    text = raw_bytes.decode("utf-8", errors="replace")
+    if text.startswith("---"):
+        parts = text.split("---", 2)
+        if len(parts) >= 3:
+            try:
+                meta = yaml.safe_load(parts[1])
+                if isinstance(meta, dict) and meta.get("name"):
+                    parsed = str(meta["name"]).strip()
+                    if parsed:
+                        return parsed
+            except yaml.YAMLError:
+                pass
+    return fallback
+
+
+def _referenced_antislop_skills_in_block(md_text: str) -> Set[str]:
+    """Return antislop skill dir names referenced as .codex/skills/<name>/SKILL.md in AGENTS.md."""
+    pattern = re.compile(
+        rf"{re.escape(ANTISLOP_POINTER_START)}(.*?){re.escape(ANTISLOP_POINTER_END)}",
+        re.DOTALL,
+    )
+    match = pattern.search(md_text)
+    if not match:
+        return set()
+    return set(re.findall(r"\.codex/skills/(antislop[a-zA-Z0-9_.-]*)/SKILL\.md", match.group(1)))
+
+
 def _rewrite_antislop_pointer_paths(
     md_text: str,
     planned_paths: Set[str],
     root: Path,
 ) -> Tuple[str, List[str], List[str]]:
-    """Rewrite stale .codex/skills/antislop* paths inside <!-- antislop:start/end -->.
-
-    Returns (updated_text, rewritten_paths, unresolved_paths).
-    """
+    """Rewrite stale .codex/skills/antislop* paths inside <!-- antislop:start/end -->."""
     pattern = re.compile(
         rf"({re.escape(ANTISLOP_POINTER_START)})(.*?)({re.escape(ANTISLOP_POINTER_END)})",
         re.DOTALL,
@@ -109,7 +164,7 @@ def _rewrite_antislop_pointer_paths(
     unresolved: List[str] = []
 
     def _replace_ref(m: re.Match[str]) -> str:
-        rel_suffix = m.group(1)  # e.g. antislop-ui/SKILL.md
+        rel_suffix = m.group(1)
         old_ref = f".codex/skills/{rel_suffix}"
         new_ref = f".agents/skills/{rel_suffix}"
         if new_ref in planned_paths or (root / new_ref).is_file():
@@ -121,50 +176,171 @@ def _rewrite_antislop_pointer_paths(
     new_body = re.sub(r"\.codex/skills/(antislop[a-zA-Z0-9_.-]*/SKILL\.md)", _replace_ref, body)
     if new_body == body:
         return md_text, rewritten, unresolved
-    updated = md_text[:match.start(2)] + new_body + md_text[match.end(2):]
-    return updated, rewritten, unresolved
+    return md_text[:match.start(2)] + new_body + md_text[match.end(2):], rewritten, unresolved
+
+
+def _load_known_historical_hashes() -> Tuple[Dict[str, Set[str]], Dict[str, Set[str]]]:
+    """Return accepted SHA-256 sets for exact bundled historical 0.5.0/0.6.x files.
+
+    Matches raw bundled bytes AND legacy .codex/-rewritten bytes (and CRLF/LF variants)
+    so only verified unmodified toolkit files receive a baseline in state.json.
+    """
+    ag_kit_hashes: Dict[str, Set[str]] = {}
+    bundled_agents = get_bundled_agents_dir()
+    if bundled_agents.is_dir():
+        for dirpath, _dirnames, filenames in os.walk(bundled_agents):
+            for fname in filenames:
+                src = Path(dirpath) / fname
+                rel = f".agents/{src.relative_to(bundled_agents).as_posix()}"
+                raw = src.read_bytes()
+                candidates = {sha256_bytes(raw)}
+                if src.suffix.lower() in _TEXT_SUFFIXES:
+                    try:
+                        txt = raw.decode("utf-8")
+                        candidates.add(sha256_bytes(txt.replace("\r\n", "\n").encode("utf-8")))
+                        rw = rewrite_codex_references(txt)
+                        rw_lf = rw.replace("\r\n", "\n")
+                        candidates.add(sha256_bytes(rw_lf.encode("utf-8")))
+                        candidates.add(sha256_bytes(_rewrite_legacy_refs_to_shared(rw_lf).encode("utf-8")))
+                        # Also match partial rewrites where only existing script/skill paths were translated
+                        def _only_real_refs(s: str, base_root: Path) -> str:
+                            def _rep(m: re.Match[str]) -> str:
+                                new_r = _rewrite_legacy_refs_to_shared(m.group(0))
+                                rel_sub = new_r.removeprefix(".agents/")
+                                return new_r if (base_root / Path(*rel_sub.split("/"))).exists() else m.group(0)
+                            return re.sub(
+                                r"\.codex/(?:skills|scripts|agents|workflows|rules|memory|schemas|hooks)/[A-Za-z0-9_./-]+",
+                                _rep,
+                                s,
+                            )
+                        candidates.add(sha256_bytes(_only_real_refs(rw_lf, bundled_agents).encode("utf-8")))
+                    except UnicodeDecodeError:
+                        pass
+                ag_kit_hashes[rel] = candidates
+
+    antislop_hashes: Dict[str, Set[str]] = {}
+    bundled_as = get_bundled_skills_dir()
+    if bundled_as.is_dir():
+        for dirpath, _dirnames, filenames in os.walk(bundled_as):
+            for fname in filenames:
+                src = Path(dirpath) / fname
+                rel = f".agents/skills/{src.relative_to(bundled_as).as_posix()}"
+                raw = src.read_bytes()
+                candidates = {sha256_bytes(raw)}
+                if src.suffix.lower() in _TEXT_SUFFIXES:
+                    try:
+                        txt = raw.decode("utf-8")
+                        candidates.add(sha256_bytes(txt.replace("\r\n", "\n").encode("utf-8")))
+                    except UnicodeDecodeError:
+                        pass
+                antislop_hashes[rel] = candidates
+
+    return ag_kit_hashes, antislop_hashes
+
+
+def _has_concrete_legacy_codex_files(root: Path) -> bool:
+    for rel in (".codex/skills", ".codex/agents", ".codex/workflows", ".codex/rules", ".codex/memory", ".codex/scripts"):
+        p = root / Path(*rel.split("/"))
+        if p.is_dir() and any(p.rglob("*")):
+            return True
+    return False
+
+
+def _strip_state_timestamps(d: Dict) -> Dict:
+    cleaned = dict(d)
+    cleaned.pop("last_sync_at", None)
+    cleaned["packages"] = {
+        pid: {k: v for k, v in pdata.items() if k != "installed_at"}
+        for pid, pdata in (d.get("packages") or {}).items()
+    }
+    cleaned["runtime_status"] = {
+        rt: {k: v for k, v in rdata.items() if k != "configured_at"}
+        for rt, rdata in (d.get("runtime_status") or {}).items()
+    }
+    return cleaned
 
 
 def _stage_legacy_codex_sources(root: Path) -> Tuple[Dict[str, bytes], Dict[str, bytes]]:
-    """Read legacy .codex/{agents,workflows,memory}/*.md and existing .agents/{agent,workflows,memory}/*.md.
-
-    Returns (staged_for_adapter, missing_shared_copies_to_add).
-    """
+    """Read existing .agents/* and missing legacy 0.5.0 .codex/* trees (including scripts/rules/schemas/hooks)."""
     staged: Dict[str, bytes] = {}
     to_copy_to_agents: Dict[str, bytes] = {}
 
-    # Prefer canonical .agents/* when already present
-    for sub in ("agent", "workflows", "memory"):
-        src_dir = root / ".agents" / sub
+    for _old_sub, new_sub in _LEGACY_DIR_MAP:
+        src_dir = root / Path(*new_sub.split("/"))
         if src_dir.is_dir() and not is_link_or_junction(src_dir):
-            for md_file in sorted(src_dir.glob("*.md")):
-                if is_link_or_junction(md_file):
-                    continue
-                rel = f".agents/{sub}/{md_file.name}"
-                staged[rel] = md_file.read_bytes()
+            for dirpath, dirnames, filenames in os.walk(src_dir, followlinks=False):
+                cur = Path(dirpath)
+                dirnames[:] = sorted(d for d in dirnames if not is_link_or_junction(cur / d))
+                for fname in sorted(filenames):
+                    fpath = cur / fname
+                    if is_link_or_junction(fpath) or not fpath.is_file():
+                        continue
+                    rel = f"{new_sub}/{fpath.relative_to(src_dir).as_posix()}"
+                    staged[rel] = fpath.read_bytes()
 
-    # Fill missing entries from legacy 0.5.0 .codex/* layout
-    legacy_map = (
-        (".codex/agents", ".agents/agent"),
-        (".codex/workflows", ".agents/workflows"),
-        (".codex/memory", ".agents/memory"),
-    )
-    for old_sub, new_sub in legacy_map:
+    for old_sub, new_sub in _LEGACY_DIR_MAP:
         old_dir = root / Path(*old_sub.split("/"))
         if not old_dir.is_dir() or is_link_or_junction(old_dir):
             continue
-        for md_file in sorted(old_dir.glob("*.md")):
-            if is_link_or_junction(md_file):
-                continue
-            target_rel = f"{new_sub}/{md_file.name}"
-            if target_rel in staged:
-                continue
-            raw_text = md_file.read_text(encoding="utf-8", errors="replace")
-            translated = _rewrite_legacy_refs_to_shared(raw_text).encode("utf-8")
-            staged[target_rel] = translated
-            to_copy_to_agents[target_rel] = translated
+        for dirpath, dirnames, filenames in os.walk(old_dir, followlinks=False):
+            cur = Path(dirpath)
+            dirnames[:] = sorted(d for d in dirnames if not is_link_or_junction(cur / d))
+            for fname in sorted(filenames):
+                # Never copy native generated .codex/agents/*.toml into .agents/agent/
+                if old_sub == ".codex/agents" and fname.lower().endswith(".toml"):
+                    continue
+                if old_sub in (".codex/agents", ".codex/workflows", ".codex/memory") and not fname.lower().endswith(".md"):
+                    continue
+                fpath = cur / fname
+                if is_link_or_junction(fpath) or not fpath.is_file():
+                    continue
+                target_rel = f"{new_sub}/{fpath.relative_to(old_dir).as_posix()}"
+                if target_rel in staged:
+                    continue
+                raw_bytes = fpath.read_bytes()
+                if fpath.suffix.lower() in _TEXT_SUFFIXES:
+                    try:
+                        txt = raw_bytes.decode("utf-8")
+                        translated = _rewrite_legacy_refs_to_shared(txt).encode("utf-8")
+                        staged[target_rel] = translated
+                        to_copy_to_agents[target_rel] = translated
+                        continue
+                    except UnicodeDecodeError:
+                        pass
+                staged[target_rel] = raw_bytes
+                to_copy_to_agents[target_rel] = raw_bytes
 
     return staged, to_copy_to_agents
+
+
+def _translate_moved_file_refs(
+    rel_path: str,
+    raw_bytes: bytes,
+    all_planned_files: Set[str],
+    root: Path,
+) -> bytes:
+    """Translate recognized .codex/* refs inside moved skill/doc text files when targets exist."""
+    suffix = Path(rel_path).suffix.lower()
+    if suffix not in _TEXT_SUFFIXES:
+        return raw_bytes
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw_bytes
+
+    def _replace_match(m: re.Match[str]) -> str:
+        old_ref = m.group(0)
+        new_ref = _rewrite_legacy_refs_to_shared(old_ref)
+        if new_ref != old_ref and (new_ref in all_planned_files or (root / new_ref).exists()):
+            return new_ref
+        return old_ref
+
+    updated = re.sub(
+        r"\.codex/(?:skills|scripts|agents|workflows|rules|memory|schemas|hooks)/[A-Za-z0-9_./-]+",
+        _replace_match,
+        text,
+    )
+    return updated.encode("utf-8") if updated != text else raw_bytes
 
 
 def build_migration_plan(project_dir: Path) -> ChangePlan:
@@ -172,20 +348,82 @@ def build_migration_plan(project_dir: Path) -> ChangePlan:
     root = project_dir.resolve()
     plan = ChangePlan(root=root, reason="migrate-legacy")
 
+    agents_md_path = root / "AGENTS.md"
+    existing_md = agents_md_path.read_text(encoding="utf-8") if agents_md_path.is_file() else ""
+
     existing_cfg = load_project_config(root)
-    cfg = existing_cfg if existing_cfg is not None else ProjectConfig(runtimes=detect_legacy_runtimes(root))
-    if "codex" not in cfg.runtimes and (
-        (root / ".codex").is_dir()
-        or (
-            (root / "AGENTS.md").is_file()
-            and LEGACY_CODEX_START in (root / "AGENTS.md").read_text(encoding="utf-8", errors="replace")
+    existing_state = load_project_state(root)
+    next_state = ProjectState.from_dict(existing_state.to_dict())
+
+    if existing_cfg is not None:
+        # Finding #6: Respect explicit existing runtime selection — never activate Codex from an empty .codex/ dir.
+        cfg = existing_cfg
+        codex_active = "codex" in cfg.runtimes
+    else:
+        detected = detect_legacy_runtimes(root)
+        if "codex" not in detected and (
+            _has_concrete_legacy_codex_files(root) or LEGACY_CODEX_START in existing_md
+        ):
+            detected.append("codex")
+        cfg = ProjectConfig(runtimes=detected)
+        codex_active = "codex" in cfg.runtimes
+
+    # Pre-check AGENTS.md legacy marker conflict BEFORE moving referenced Antislop skills (Finding #4)
+    agents_md_conflict: Optional[str] = None
+    legacy_block_match: Optional[re.Match[str]] = None
+    if existing_md and LEGACY_CODEX_START in existing_md:
+        pattern = re.compile(
+            rf"{re.escape(LEGACY_CODEX_START)}(.*?){re.escape(LEGACY_CODEX_END)}",
+            re.DOTALL,
         )
-    ):
-        cfg.runtimes.append("codex")
+        legacy_block_match = pattern.search(existing_md)
+        if legacy_block_match:
+            if not _is_standard_legacy_codex_block(legacy_block_match.group(1)):
+                agents_md_conflict = (
+                    "Legacy ag-kit:codex block does not match a known historical template; "
+                    "preserved byte-for-byte for manual review."
+                )
+        else:
+            agents_md_conflict = "Malformed legacy ag-kit:codex start marker without matching end marker."
 
-    planned_paths: Set[str] = set()
+    defer_antislop_skills: Set[str] = set()
+    if agents_md_conflict is not None:
+        defer_antislop_skills = _referenced_antislop_skills_in_block(existing_md)
+        if defer_antislop_skills:
+            plan.warnings.append(
+                "Deferred moving Antislop skill(s) referenced by preserved AGENTS.md until legacy marker conflict is resolved: "
+                + ", ".join(sorted(defer_antislop_skills))
+            )
 
-    # 1. Consolidate legacy .codex/skills/ -> shared .agents/skills/ (recursive & link-safe)
+    if not codex_active:
+        if existing_cfg is None:
+            extracted = extract_profile_from_agents_md(agents_md_path)
+            if extracted is not None:
+                cfg.project_profile.merge_missing_from(extracted)
+            cfg.project_profile.merge_missing_from(infer_project_profile(root))
+            plan.entries.append(
+                PlanEntry(
+                    rel_path=CONFIG_REL_PATH,
+                    action="add",
+                    reason="Create versioned .ag-init/config.yaml from detected legacy layout",
+                    owner="migrate",
+                    content=cfg.to_yaml().encode("utf-8"),
+                )
+            )
+        return plan
+
+    planned_add_bytes: Dict[str, bytes] = {}
+    planned_remove_paths: Set[str] = set()
+    moved_skill_files: List[Tuple[str, str, bytes]] = []  # (src_rel, dest_rel, raw_bytes)
+
+    # 1. Stage legacy 0.5.0 .codex/{agents,workflows,memory,rules,scripts,schemas,hooks} -> .agents/*
+    staged_sources, missing_shared_copies = _stage_legacy_codex_sources(root)
+    for rel_path, data in sorted(missing_shared_copies.items()):
+        dest = resolve_safe_path(root, rel_path)
+        if not dest.exists():
+            planned_add_bytes[rel_path] = data
+
+    # 2. Collect legacy .codex/skills/ -> shared .agents/skills/ moves (recursive, link-safe)
     legacy_codex_skills = root / ".codex" / "skills"
     if legacy_codex_skills.is_dir() and not is_link_or_junction(legacy_codex_skills):
         for dirpath, dirnames, filenames in os.walk(legacy_codex_skills, followlinks=False):
@@ -196,34 +434,22 @@ def build_migration_plan(project_dir: Path) -> ChangePlan:
                 if is_link_or_junction(src_file) or not src_file.is_file():
                     continue
                 rel_inside = src_file.relative_to(legacy_codex_skills).as_posix()
+                top_skill = rel_inside.split("/")[0]
+                if top_skill in defer_antislop_skills:
+                    continue
                 src_rel = f".codex/skills/{rel_inside}"
                 dest_rel = f".agents/skills/{rel_inside}"
                 src_bytes = src_file.read_bytes()
                 dest_file = resolve_safe_path(root, dest_rel)
 
                 if not dest_file.exists():
-                    plan.entries.append(
-                        PlanEntry(
-                            rel_path=dest_rel,
-                            action="add",
-                            reason=f"Move legacy skill file from {src_rel} to shared .agents/skills/",
-                            owner="migrate",
-                            content=src_bytes,
-                        )
-                    )
-                    planned_paths.add(dest_rel)
-                    plan.entries.append(
-                        PlanEntry(
-                            rel_path=src_rel,
-                            action="remove",
-                            reason=f"Deduplicated after moving to {dest_rel}",
-                            owner="migrate",
-                        )
-                    )
+                    moved_skill_files.append((src_rel, dest_rel, src_bytes))
+                    planned_add_bytes[dest_rel] = src_bytes
+                    planned_remove_paths.add(src_rel)
                 else:
                     dest_bytes = dest_file.read_bytes()
                     if sha256_bytes(src_bytes) == sha256_bytes(dest_bytes):
-                        planned_paths.add(dest_rel)
+                        planned_remove_paths.add(src_rel)
                         plan.entries.append(
                             PlanEntry(
                                 rel_path=src_rel,
@@ -242,8 +468,38 @@ def build_migration_plan(project_dir: Path) -> ChangePlan:
                             )
                         )
 
-    # 2. Stage legacy 0.5.0 .codex/{agents,workflows,memory} sources -> canonical .agents/*
-    staged_sources, missing_shared_copies = _stage_legacy_codex_sources(root)
+    # Translate recognized .codex/* script/skill references inside moved skill files using full planned filesystem
+    all_planned_files = set(planned_add_bytes.keys())
+    if (root / ".agents").is_dir():
+        for dirpath, dirnames, filenames in os.walk(root / ".agents", followlinks=False):
+            cur = Path(dirpath)
+            dirnames[:] = [d for d in dirnames if not is_link_or_junction(cur / d)]
+            for fname in filenames:
+                fp = cur / fname
+                if not is_link_or_junction(fp) and fp.is_file():
+                    all_planned_files.add(fp.relative_to(root).as_posix())
+
+    for src_rel, dest_rel, raw_bytes in moved_skill_files:
+        translated = _translate_moved_file_refs(dest_rel, raw_bytes, all_planned_files, root)
+        planned_add_bytes[dest_rel] = translated
+        plan.entries.append(
+            PlanEntry(
+                rel_path=dest_rel,
+                action="add",
+                reason=f"Move legacy skill file from {src_rel} to shared .agents/skills/",
+                owner="migrate",
+                content=translated,
+            )
+        )
+        plan.entries.append(
+            PlanEntry(
+                rel_path=src_rel,
+                action="remove",
+                reason=f"Deduplicated after moving to {dest_rel}",
+                owner="migrate",
+            )
+        )
+
     for rel_path, data in sorted(missing_shared_copies.items()):
         dest = resolve_safe_path(root, rel_path)
         if not dest.exists():
@@ -251,122 +507,131 @@ def build_migration_plan(project_dir: Path) -> ChangePlan:
                 PlanEntry(
                     rel_path=rel_path,
                     action="add",
-                    reason="Stage legacy 0.5.0 role/workflow/memory into shared .agents/ layout",
+                    reason="Stage legacy 0.5.0 resource into shared .agents/ layout",
                     owner="migrate",
                     content=data,
                 )
             )
-            planned_paths.add(rel_path)
 
-    # Track already-existing shared skill files so Antislop link rewriting sees them accurately
-    if (root / ".agents" / "skills").is_dir():
-        for item in scan_skill_inventory({".agents/skills": root / ".agents" / "skills"})["entries"]:
-            planned_paths.add(item["skill_md"])
+    # 3. Build prospective skill inventory BEFORE invoking CodexAdapter (Findings #1 & #5)
+    prospective_skill_locs: Dict[str, List[str]] = {}
+    skill_roots = {
+        label: root / label
+        for label in (".agents/skills", ".codex/skills", ".gemini/skills")
+        if (root / label).is_dir()
+    }
+    if skill_roots:
+        for item in scan_skill_inventory(skill_roots)["entries"]:
+            if item["skill_md"] in planned_remove_paths:
+                continue
+            prospective_skill_locs.setdefault(item["name"], []).append(item["location"])
 
-    # 3. Generate native Codex TOMLs & explicit workflow skills from staged sources
-    agents_md_path = root / "AGENTS.md"
-    existing_md = agents_md_path.read_text(encoding="utf-8") if agents_md_path.is_file() else ""
+    for dest_rel, data in sorted(planned_add_bytes.items()):
+        if dest_rel.startswith(".agents/skills/") and dest_rel.endswith("/SKILL.md"):
+            loc = dest_rel[: -len("/SKILL.md")]
+            name = _parse_skill_name_bytes(data, Path(loc).name)
+            locs = prospective_skill_locs.setdefault(name, [])
+            if loc not in locs:
+                locs.append(loc)
+
+    # 4. Generate native Codex TOMLs & explicit workflow skills respecting reserved paths & prospective inventory
     if existing_cfg is None:
         extracted = extract_profile_from_agents_md(agents_md_path)
         if extracted is not None:
             cfg.project_profile.merge_missing_from(extracted)
         cfg.project_profile.merge_missing_from(infer_project_profile(root))
 
-    state = load_project_state(root)
-    codex_block: Optional[str] = None
-    if "codex" in cfg.runtimes:
-        adapter = CodexAdapter()
-        proj = adapter.project(
-            root,
-            staged_agents_files=staged_sources,
-            selected_workflows=cfg.effective_workflows(),
-            known_workflows=state.known_workflows,
-            antislop_enabled="antislop-ai" not in cfg.excluded_packages,
-            ag_kit_enabled="ag-kit" not in cfg.excluded_packages,
-            codex_hooks=cfg.codex_hooks,
-            codex_mcp=cfg.codex_mcp,
-        )
-        plan.warnings.extend(proj.warnings)
-        for rel_path, data in sorted(proj.files.items()):
-            dest = resolve_safe_path(root, rel_path)
-            if dest.is_file():
-                if sha256_bytes(dest.read_bytes()) == sha256_bytes(data):
-                    plan.entries.append(PlanEntry(rel_path=rel_path, action="noop", reason="Up to date"))
-                else:
+    adapter = CodexAdapter()
+    proj = adapter.project(
+        root,
+        staged_agents_files=staged_sources,
+        selected_workflows=cfg.effective_workflows(),
+        known_workflows=existing_state.known_workflows,
+        antislop_enabled="antislop-ai" not in cfg.excluded_packages,
+        ag_kit_enabled="ag-kit" not in cfg.excluded_packages,
+        codex_hooks=cfg.codex_hooks,
+        codex_mcp=cfg.codex_mcp,
+        reserved_skill_locations=prospective_skill_locs,
+        reserved_paths=set(planned_add_bytes.keys()),
+    )
+    plan.warnings.extend(proj.warnings)
+
+    # Finding #1: If a custom/moved skill reserved an ag-<workflow> slot so the default wrapper was skipped,
+    # flag an explicit conflict when ownership cannot be resolved automatically.
+    moved_skill_mds = {d for _, d, _ in moved_skill_files if d.endswith("/SKILL.md")}
+    for wf_warning in proj.warnings:
+        if wf_warning.startswith("Skipped generating `.agents/skills/ag-"):
+            m_wf = re.search(r"Skipped generating `(\.agents/skills/ag-[^/`]+)/?`", wf_warning)
+            if m_wf:
+                target_skill_md = f"{m_wf.group(1)}/SKILL.md"
+                if target_skill_md in moved_skill_mds or (root / target_skill_md).is_file():
                     plan.entries.append(
                         PlanEntry(
-                            rel_path=rel_path,
-                            action="preserve_legacy",
-                            reason="Existing file differs; preserved during migration",
+                            rel_path=target_skill_md,
+                            action="conflict",
+                            reason=wf_warning,
+                            owner="migrate",
                         )
                     )
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    generated_workflow_names: List[str] = []
+    for rel_path, data in sorted(proj.files.items()):
+        if rel_path.startswith(".agents/skills/ag-") and rel_path.endswith("/SKILL.md"):
+            skill_name = rel_path.split("/")[2]
+            loc = f".agents/skills/{skill_name}"
+            locs = prospective_skill_locs.setdefault(skill_name, [])
+            if loc not in locs:
+                locs.append(loc)
+            generated_workflow_names.append(skill_name.removeprefix("ag-"))
+
+        dest = resolve_safe_path(root, rel_path)
+        owner = proj.owners.get(rel_path, "codex-adapter")
+        if dest.is_file():
+            if sha256_bytes(dest.read_bytes()) == sha256_bytes(data):
+                plan.entries.append(PlanEntry(rel_path=rel_path, action="noop", reason="Up to date"))
+                # Safe to record baseline for exact generated artifact match
+                next_state.record_file(rel_path, sha256_bytes(data), owner=owner, source_package="runtime:codex", managed=True)
             else:
                 plan.entries.append(
                     PlanEntry(
                         rel_path=rel_path,
-                        action="add",
-                        reason="Generated native Codex artifact",
-                        owner="codex-adapter",
-                        content=data,
+                        action="preserve_legacy",
+                        reason="Existing file differs; preserved during migration",
                     )
                 )
-                planned_paths.add(rel_path)
-        if "AGENTS.md" in proj.instruction_blocks:
-            _, _, codex_block = proj.instruction_blocks["AGENTS.md"]
+        elif rel_path not in planned_add_bytes:
+            plan.entries.append(
+                PlanEntry(
+                    rel_path=rel_path,
+                    action="add",
+                    reason="Generated native Codex artifact",
+                    owner=owner,
+                    content=data,
+                )
+            )
+            planned_add_bytes[rel_path] = data
+            all_planned_files.add(rel_path)
+            next_state.record_file(rel_path, sha256_bytes(data), owner=owner, source_package="runtime:codex", managed=True)
 
-    # 4. Update AGENTS.md safely: strict historical legacy marker check + Antislop path rewrite
+    codex_block: Optional[str] = None
+    if "AGENTS.md" in proj.instruction_blocks:
+        _, _, codex_block = proj.instruction_blocks["AGENTS.md"]
+
+    # 5. Update AGENTS.md safely (strict historical marker check + Antislop path rewrite)
     if existing_md:
         working_md = existing_md
         agents_md_reasons: List[str] = []
-        agents_md_conflict: Optional[str] = None
 
-        if LEGACY_CODEX_START in working_md:
-            pattern = re.compile(
-                rf"{re.escape(LEGACY_CODEX_START)}(.*?){re.escape(LEGACY_CODEX_END)}",
-                re.DOTALL,
-            )
-            match = pattern.search(working_md)
-            if match:
-                legacy_body = match.group(1)
-                if _is_standard_legacy_codex_block(legacy_body) and codex_block is not None:
-                    if CODEX_RUNTIME_START in working_md:
-                        working_md = (working_md[:match.start()] + working_md[match.end():]).strip() + "\n"
-                        agents_md_reasons.append("Removed duplicate historical ag-kit:codex block")
-                    else:
-                        working_md = (
-                            working_md[:match.start()] + codex_block + working_md[match.end():]
-                        ).strip() + "\n"
-                        agents_md_reasons.append(
-                            "Migrated historical ag-kit:codex block to ag-init:runtime:codex"
-                        )
-                else:
-                    agents_md_conflict = (
-                        "Legacy ag-kit:codex block does not match a known historical template; "
-                        "preserved byte-for-byte for manual review."
-                    )
+        if legacy_block_match is not None and agents_md_conflict is None and codex_block is not None:
+            if CODEX_RUNTIME_START in working_md:
+                working_md = (working_md[:legacy_block_match.start()] + working_md[legacy_block_match.end():]).strip() + "\n"
+                agents_md_reasons.append("Removed duplicate historical ag-kit:codex block")
             else:
-                agents_md_conflict = "Malformed legacy ag-kit:codex start marker without matching end marker."
-
-        # Rewrite stale Antislop .codex/skills/antislop* links inside <!-- antislop:start/end -->
-        working_md, rewritten_as, unresolved_as = _rewrite_antislop_pointer_paths(
-            working_md, planned_paths, root
-        )
-        if rewritten_as:
-            agents_md_reasons.append(
-                f"Updated {len(rewritten_as)} Antislop pointer path(s) to .agents/skills/"
-            )
-        if unresolved_as:
-            plan.entries.append(
-                PlanEntry(
-                    rel_path="AGENTS.md",
-                    action="conflict",
-                    reason=(
-                        "Unresolved Antislop pointer reference(s) after migration: "
-                        + ", ".join(unresolved_as)
-                    ),
-                    owner="migrate",
-                )
-            )
+                working_md = (
+                    working_md[:legacy_block_match.start()] + codex_block + working_md[legacy_block_match.end():]
+                ).strip() + "\n"
+                agents_md_reasons.append("Migrated historical ag-kit:codex block to ag-init:runtime:codex")
 
         if agents_md_conflict is not None:
             plan.entries.append(
@@ -377,50 +642,107 @@ def build_migration_plan(project_dir: Path) -> ChangePlan:
                     owner="migrate",
                 )
             )
-        elif working_md != existing_md:
-            plan.entries.append(
-                PlanEntry(
-                    rel_path="AGENTS.md",
-                    action="update",
-                    reason="; ".join(agents_md_reasons) or "Updated managed references",
-                    owner="migrate",
-                    content=working_md.encode("utf-8"),
-                )
+        else:
+            working_md, rewritten_as, unresolved_as = _rewrite_antislop_pointer_paths(
+                working_md, all_planned_files, root
             )
-
-    # 5. Surface any remaining recursive duplicate skills in the workspace as conflicts
-    skill_roots = {
-        label: root / label
-        for label in (".agents/skills", ".codex/skills", ".gemini/skills")
-        if (root / label).is_dir()
-    }
-    if skill_roots:
-        removed_paths = {e.rel_path for e in plan.entries if e.action == "remove"}
-        inv = scan_skill_inventory(skill_roots)
-        remaining_by_name: Dict[str, List[str]] = {}
-        for item in inv["entries"]:
-            if item["skill_md"] in removed_paths:
-                continue
-            remaining_by_name.setdefault(item["name"], []).append(item["location"])
-        for skill_name, locs in sorted(remaining_by_name.items()):
-            if len(locs) > 1:
-                already_flagged = any(
-                    e.is_conflict and any(e.rel_path.startswith(loc + "/") for loc in locs)
-                    for e in plan.entries
-                )
-                if not already_flagged:
-                    plan.entries.append(
-                        PlanEntry(
-                            rel_path=f"{locs[0]}/SKILL.md",
-                            action="conflict",
-                            reason=(
-                                f"Duplicate skill '{skill_name}' remains across: {', '.join(sorted(locs))}."
-                            ),
-                            owner="migrate",
-                        )
+            if rewritten_as:
+                agents_md_reasons.append(f"Updated {len(rewritten_as)} Antislop pointer path(s) to .agents/skills/")
+            if unresolved_as:
+                plan.entries.append(
+                    PlanEntry(
+                        rel_path="AGENTS.md",
+                        action="conflict",
+                        reason="Unresolved Antislop pointer reference(s) after migration: " + ", ".join(unresolved_as),
+                        owner="migrate",
                     )
+                )
+            elif working_md != existing_md:
+                plan.entries.append(
+                    PlanEntry(
+                        rel_path="AGENTS.md",
+                        action="update",
+                        reason="; ".join(agents_md_reasons) or "Updated managed references",
+                        owner="migrate",
+                        content=working_md.encode("utf-8"),
+                    )
+                )
 
-    # 6. Ensure .ag-init/config.yaml exists with migrated metadata
+    # 6. Validate final prospective inventory for duplicate frontmatter skill names (Finding #5)
+    for skill_name, locs in sorted(prospective_skill_locs.items()):
+        unique_locs = sorted(set(locs))
+        if len(unique_locs) > 1:
+            already_flagged = any(
+                e.is_conflict and any(e.rel_path.startswith(loc + "/") for loc in unique_locs)
+                for e in plan.entries
+            )
+            if not already_flagged:
+                plan.entries.append(
+                    PlanEntry(
+                        rel_path=f"{unique_locs[0]}/SKILL.md",
+                        action="conflict",
+                        reason=f"Duplicate skill '{skill_name}' in prospective layout: {', '.join(unique_locs)}.",
+                        owner="migrate",
+                    )
+                )
+
+    # 7. Record verified historical 0.5.0 baselines in state.json (Finding #3 — never adopt unknown edits)
+    ag_kit_known, antislop_known = _load_known_historical_hashes()
+    ag_kit_version = "unknown"
+    antislop_version = "unknown"
+    ag_kit_recorded = 0
+    antislop_recorded = 0
+
+    for rel_path in sorted(all_planned_files):
+        if rel_path in next_state.managed_files:
+            continue
+        if rel_path in planned_add_bytes:
+            raw = planned_add_bytes[rel_path]
+        else:
+            fp = root / rel_path
+            if not fp.is_file():
+                continue
+            raw = fp.read_bytes()
+        digest = sha256_bytes(raw)
+        digest_lf = sha256_bytes(raw.replace(b"\r\n", b"\n"))
+        if rel_path in ag_kit_known and (digest in ag_kit_known[rel_path] or digest_lf in ag_kit_known[rel_path]):
+            next_state.record_file(rel_path, digest, owner="ag-kit", source_package="ag-kit", managed=True)
+            ag_kit_recorded += 1
+        elif rel_path in antislop_known and (digest in antislop_known[rel_path] or digest_lf in antislop_known[rel_path]):
+            next_state.record_file(rel_path, digest, owner="antislop-ai", source_package="antislop-ai", managed=True)
+            antislop_recorded += 1
+        if rel_path == ".agents/VERSION":
+            ag_kit_version = raw.decode("utf-8", errors="replace").strip() or ag_kit_version
+        elif rel_path == ".agents/skills/antislop/VERSION":
+            antislop_version = raw.decode("utf-8", errors="replace").strip() or antislop_version
+
+    if ag_kit_recorded > 0 and "ag-kit" not in next_state.packages:
+        next_state.packages["ag-kit"] = InstalledPackageState(
+            id="ag-kit",
+            version=ag_kit_version,
+            source="migrated-legacy",
+            installed_at=now_iso,
+            destination=".agents",
+            skills=[],
+        )
+    if antislop_recorded > 0 and "antislop-ai" not in next_state.packages:
+        next_state.packages["antislop-ai"] = InstalledPackageState(
+            id="antislop-ai",
+            version=antislop_version,
+            source="migrated-legacy",
+            installed_at=now_iso,
+            destination=".agents/skills",
+            skills=["antislop", "antislop-ui", "antislop-copywriting", "antislop-human", "antislop-layoutmobile", "antislop-code"],
+        )
+    if generated_workflow_names:
+        next_state.known_workflows = sorted(set(next_state.known_workflows) | set(generated_workflow_names))
+    next_state.runtime_status["codex"] = {
+        "configured_at": now_iso,
+        "agents_generated": len(proj.generated_agents),
+        "workflow_skills_generated": len(proj.generated_workflow_skills),
+    }
+
+    # 8. Persist .ag-init/config.yaml (when missing) & .ag-init/state.json (when changed)
     if existing_cfg is None:
         plan.entries.append(
             PlanEntry(
@@ -429,6 +751,19 @@ def build_migration_plan(project_dir: Path) -> ChangePlan:
                 reason="Create versioned .ag-init/config.yaml from detected legacy layout",
                 owner="migrate",
                 content=cfg.to_yaml().encode("utf-8"),
+            )
+        )
+
+    state_path = resolve_safe_path(root, STATE_REL_PATH)
+    if not state_path.is_file() or _strip_state_timestamps(existing_state.to_dict()) != _strip_state_timestamps(next_state.to_dict()):
+        next_state.touch()
+        plan.entries.append(
+            PlanEntry(
+                rel_path=STATE_REL_PATH,
+                action="update" if state_path.is_file() else "add",
+                reason="Persist verified migration baseline and generated artifact ownership",
+                owner="migrate",
+                content=next_state.to_json().encode("utf-8"),
             )
         )
 

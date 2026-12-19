@@ -602,7 +602,7 @@ def apply_plan(
     """Validate, back up, atomically apply, and roll back on partial failure."""
     write_fn = writer or atomic_write_bytes
 
-    # 1. Validate every path in the plan BEFORE touching disk.
+    # 1. Validate every path in the plan and enforce at most one final mutation per normalized path.
     validated_entries: List[Tuple[PlanEntry, Path]] = []
     for entry in plan.entries:
         normalized = normalize_rel_path(entry.rel_path)
@@ -610,7 +610,46 @@ def apply_plan(
         target = resolve_safe_path(plan.root, normalized)
         validated_entries.append((entry, target))
 
-    mutations = [(entry, target) for entry, target in validated_entries if entry.is_mutation]
+    deduped_mutations: List[Tuple[PlanEntry, Path]] = []
+    seen_mutations: Dict[str, Tuple[PlanEntry, Path]] = {}
+    collision_errors: List[str] = []
+    for entry, target in validated_entries:
+        if not entry.is_mutation:
+            continue
+        prev = seen_mutations.get(entry.rel_path)
+        if prev is None:
+            seen_mutations[entry.rel_path] = (entry, target)
+            deduped_mutations.append((entry, target))
+            continue
+        prev_entry, _ = prev
+        if prev_entry.action == "remove" and entry.action == "remove":
+            continue
+        if (
+            prev_entry.action in ("add", "update", "replace")
+            and entry.action in ("add", "update", "replace")
+            and prev_entry.content is not None
+            and entry.content is not None
+            and sha256_bytes(prev_entry.content) == sha256_bytes(entry.content)
+        ):
+            continue
+        collision_errors.append(
+            (
+                entry.rel_path,
+                f"Conflicting mutations planned for '{entry.rel_path}' ({prev_entry.action} vs {entry.action})",
+            )
+        )
+
+    if collision_errors:
+        for rel_err, msg in collision_errors:
+            plan.entries.append(PlanEntry(rel_path=rel_err, action="conflict", reason=msg))
+        return ApplyReport(
+            plan=plan,
+            dry_run=dry_run,
+            rolled_back=False,
+            error=None,
+        )
+
+    mutations = deduped_mutations
 
     if dry_run:
         return ApplyReport(plan=plan, dry_run=True)

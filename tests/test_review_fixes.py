@@ -280,15 +280,18 @@ def test_finding8_recursive_inventory_and_mixed_fork_dedup(tmp_path: Path):
     assert lite_m["skills"]["discovered_entries"] == 70
     assert lite_m["skills"]["unique_names"] == 70
 
-    # Mixed-fork nested workflow wrapper .agents/skills/codex/ag-plan/SKILL.md must be detected and not duplicated
+    # Mixed-fork nested workflow wrapper .agents/skills/codex/custom-dir-name/SKILL.md must be detected and not duplicated
     proj_mf = tmp_path / "f8_mf"
-    assert runner.invoke(app, ["--path", str(proj_mf), "--skip-upstream", "--runtime", "antigravity"]).exit_code == EXIT_OK
+    assert runner.invoke(app, ["--path", str(proj_mf), "--skip-upstream", "--runtime", "antigravity,codex"]).exit_code == EXIT_OK
+    # Remove generated top-level ag-plan to simulate a mixed-fork nested wrapper instead
+    import shutil as _shutil
+
+    _shutil.rmtree(proj_mf / ".agents" / "skills" / "ag-plan")
     nested = proj_mf / ".agents" / "skills" / "codex" / "custom-dir-name" / "SKILL.md"
     nested.parent.mkdir(parents=True)
     nested.write_text("---\nname: ag-plan\ndescription: Nested fork workflow\n---\n# Nested\n", encoding="utf-8")
 
-    # Add codex runtime via migrate -> must skip generating duplicate top-level ag-plan wrapper!
-    (proj_mf / ".codex").mkdir()
+    # Migrate with codex configured -> must skip generating duplicate top-level ag-plan wrapper!
     mig_res = runner.invoke(app, ["migrate", "-p", str(proj_mf)])
     assert not (proj_mf / ".agents" / "skills" / "ag-plan" / "SKILL.md").exists()
     assert "ag-plan" in mig_res.stdout

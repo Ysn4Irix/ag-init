@@ -442,6 +442,55 @@ def execute_workspace_operation(
 
     # Reconcile previously owned runtime/adapter/hook files that are no longer desired
     # (e.g. switching profile full -> lite or passing --no-codex-hooks).
+    preserve_guard_script = False
+    if not config.codex_hooks:
+        hooks_path = resolve_safe_path(root, ".codex/hooks.json")
+        if hooks_path.is_file():
+            from ag_init.adapters.codex import remove_ag_init_hook_entry
+
+            prev_hooks_meta = existing_state.managed_files.get(".codex/hooks.json")
+            raw_hooks = hooks_path.read_text(encoding="utf-8", errors="replace")
+            cleaned_hooks, hooks_changed, hook_warnings = remove_ag_init_hook_entry(raw_hooks)
+            if hook_warnings:
+                preserve_guard_script = True
+                for hw in hook_warnings:
+                    plan.entries.append(
+                        PlanEntry(
+                            rel_path=".codex/hooks.json",
+                            action="conflict",
+                            reason=hw,
+                            owner="codex-hooks",
+                        )
+                    )
+            if cleaned_hooks is not None and hooks_changed:
+                parsed_after = json.loads(cleaned_hooks)
+                if not parsed_after and prev_hooks_meta and prev_hooks_meta.managed and not hook_warnings:
+                    plan.entries.append(
+                        PlanEntry(
+                            rel_path=".codex/hooks.json",
+                            action="remove",
+                            reason="Codex hooks disabled; removed ag-init-only hooks.json",
+                            owner=prev_hooks_meta.owner,
+                            base_hash=prev_hooks_meta.sha256,
+                        )
+                    )
+                    next_state.remove_file(".codex/hooks.json")
+                else:
+                    plan.entries.append(
+                        PlanEntry(
+                            rel_path=".codex/hooks.json",
+                            action="update",
+                            reason="Codex hooks disabled; removed only exact ag-init hook object",
+                            owner="codex-hooks",
+                            content=cleaned_hooks.encode("utf-8"),
+                            base_hash=prev_hooks_meta.sha256 if prev_hooks_meta else None,
+                        )
+                    )
+                    if not hook_warnings:
+                        next_state.remove_file(".codex/hooks.json")
+            elif not hooks_changed and not hook_warnings and prev_hooks_meta:
+                next_state.remove_file(".codex/hooks.json")
+
     for prev_rel, prev_meta in sorted(existing_state.managed_files.items()):
         is_runtime_owned = (
             (prev_meta.source_package or "").startswith("runtime:")
@@ -449,45 +498,19 @@ def execute_workspace_operation(
         )
         if not is_runtime_owned or prev_rel in projected_rel_paths:
             continue
-        if prev_rel == ".codex/hooks.json" and not config.codex_hooks:
-            hooks_path = resolve_safe_path(root, prev_rel)
-            if hooks_path.is_file():
-                from ag_init.adapters.codex import remove_ag_init_hook_entry
-
-                raw_hooks = hooks_path.read_text(encoding="utf-8", errors="replace")
-                cleaned_hooks, hooks_changed = remove_ag_init_hook_entry(raw_hooks)
-                if cleaned_hooks is not None and hooks_changed:
-                    parsed_after = json.loads(cleaned_hooks)
-                    if not parsed_after and prev_meta.managed:
-                        plan.entries.append(
-                            PlanEntry(
-                                rel_path=prev_rel,
-                                action="remove",
-                                reason="Codex hooks disabled; removed ag-init-only hooks.json",
-                                owner=prev_meta.owner,
-                                base_hash=prev_meta.sha256,
-                            )
-                        )
-                        next_state.remove_file(prev_rel)
-                    else:
-                        plan.entries.append(
-                            PlanEntry(
-                                rel_path=prev_rel,
-                                action="update",
-                                reason="Codex hooks disabled; removed only ag-init hook entry",
-                                owner=prev_meta.owner,
-                                content=cleaned_hooks.encode("utf-8"),
-                                base_hash=prev_meta.sha256,
-                            )
-                        )
-                        next_state.remove_file(prev_rel)
-                elif not hooks_changed:
-                    next_state.remove_file(prev_rel)
-            else:
-                next_state.remove_file(prev_rel)
+        if prev_rel in (".codex/hooks.json", ".codex/config.toml"):
+            # hooks.json handled above; never auto-delete shared user MCP config.toml
             continue
-        if prev_rel == ".codex/config.toml":
-            # Never auto-delete shared user MCP config.toml
+        if prev_rel == ".codex/hooks/ag_init_guard.py" and preserve_guard_script:
+            plan.entries.append(
+                PlanEntry(
+                    rel_path=prev_rel,
+                    action="preserve_local",
+                    reason="Guard script retained because modified hook entry in .codex/hooks.json still references it",
+                    owner=prev_meta.owner,
+                    base_hash=prev_meta.sha256,
+                )
+            )
             continue
 
         target = resolve_safe_path(root, prev_rel)
