@@ -409,6 +409,55 @@ def create_backup_snapshot(
     return BackupSnapshot(id=snap_id, path=snap_dir, created_at=created_at, reason=reason, entries=entries)
 
 
+def _parse_manifest_entries(data: object, *, backup_id: str) -> List[BackupManifestEntry]:
+    """Validate a backup manifest object and every entry before restore or provenance use."""
+    if not isinstance(data, dict) or "entries" not in data or not isinstance(data["entries"], list):
+        raise BackupError(
+            f"Backup snapshot '{backup_id}' manifest must be a JSON object with an 'entries' list."
+        )
+    entries: List[BackupManifestEntry] = []
+    for idx, item in enumerate(data["entries"]):
+        if not isinstance(item, dict):
+            raise BackupError(
+                f"Backup snapshot '{backup_id}' entry #{idx} must be a JSON object."
+            )
+        rel_raw = item.get("rel_path")
+        if not isinstance(rel_raw, str) or not rel_raw.strip():
+            raise BackupError(
+                f"Backup snapshot '{backup_id}' entry #{idx} is missing a valid string 'rel_path'."
+            )
+        try:
+            rel_path = normalize_rel_path(rel_raw)
+        except PathSafetyError as exc:
+            raise BackupError(
+                f"Backup snapshot '{backup_id}' entry #{idx} has unsafe 'rel_path' ({rel_raw!r}): {exc}"
+            ) from exc
+        existed = item.get("existed")
+        if not isinstance(existed, bool):
+            raise BackupError(
+                f"Backup snapshot '{backup_id}' entry #{idx} ({rel_path}) must have a boolean 'existed' field."
+            )
+        sha = item.get("sha256")
+        if sha is not None and not isinstance(sha, str):
+            raise BackupError(
+                f"Backup snapshot '{backup_id}' entry #{idx} ({rel_path}) has non-string 'sha256'."
+            )
+        backup_file = item.get("backup_file")
+        if backup_file is not None and not isinstance(backup_file, str):
+            raise BackupError(
+                f"Backup snapshot '{backup_id}' entry #{idx} ({rel_path}) has non-string 'backup_file'."
+            )
+        entries.append(
+            BackupManifestEntry(
+                rel_path=rel_path,
+                existed=existed,
+                sha256=sha,
+                backup_file=backup_file,
+            )
+        )
+    return entries
+
+
 def _load_snapshot(root: Path, backup_id: str) -> BackupSnapshot:
     if "/" in backup_id or "\\" in backup_id or ".." in backup_id or not backup_id.strip():
         raise BackupError(f"Invalid backup ID: {backup_id!r}")
@@ -420,18 +469,7 @@ def _load_snapshot(root: Path, backup_id: str) -> BackupSnapshot:
         data = json.loads(manifest_path.read_text(encoding="utf-8"))
     except Exception as exc:
         raise BackupError(f"Backup snapshot '{backup_id}' has an invalid manifest: {exc}") from exc
-    if not isinstance(data, dict) or not isinstance(data.get("entries", []), list):
-        raise BackupError(f"Backup snapshot '{backup_id}' manifest must be a JSON object with an 'entries' list.")
-
-    entries = [
-        BackupManifestEntry(
-            rel_path=normalize_rel_path(item["rel_path"]),
-            existed=bool(item.get("existed", True)),
-            sha256=item.get("sha256"),
-            backup_file=item.get("backup_file"),
-        )
-        for item in data.get("entries", [])
-    ]
+    entries = _parse_manifest_entries(data, backup_id=backup_id)
     return BackupSnapshot(
         id=str(data.get("id", backup_id)),
         path=snap_dir,
@@ -470,29 +508,24 @@ def load_backup_created_paths(
             if warnings is not None:
                 warnings.append(f"Ignored unreadable backup manifest '{BACKUP_DIR_NAME}/{child.name}/{BACKUP_MANIFEST_NAME}': {exc}")
             continue
-        if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
+        try:
+            entries = _parse_manifest_entries(data, backup_id=child.name)
+        except BackupError as exc:
             if warnings is not None:
                 warnings.append(
-                    f"Ignored malformed backup manifest '{BACKUP_DIR_NAME}/{child.name}/{BACKUP_MANIFEST_NAME}': "
-                    "expected a JSON object with an 'entries' list."
+                    f"Ignored malformed backup manifest '{BACKUP_DIR_NAME}/{child.name}/{BACKUP_MANIFEST_NAME}': {exc}"
                 )
             continue
         reason = str(data.get("reason", ""))
         is_removal_op = reason.startswith("packages-remove:")
         is_allowed_create = allowed_reasons is None or reason in allowed_reasons
 
-        for entry in data["entries"]:
-            if not isinstance(entry, dict) or not entry.get("rel_path"):
-                continue
-            try:
-                rel = normalize_rel_path(str(entry["rel_path"]))
-            except PathSafetyError:
-                continue
-            if is_removal_op and entry.get("existed") is True:
+        for entry in entries:
+            if is_removal_op and entry.existed is True:
                 # Package removal touched/deleted this path after any prior migration snapshot.
-                active_created.discard(rel)
-            elif is_allowed_create and entry.get("existed") is False:
-                active_created.add(rel)
+                active_created.discard(entry.rel_path)
+            elif is_allowed_create and entry.existed is False:
+                active_created.add(entry.rel_path)
     return active_created
 
 

@@ -867,7 +867,17 @@ def packages_remove(
     _print_plan_summary(report.plan, title="Package Removal Plan")
     if report.error:
         console.print(f"[bold red]Removal failed:[/bold red] {report.error}")
-        raise typer.Exit(code=EXIT_ERROR)
+        raise typer.Exit(code=report.exit_code)
+    if report.has_conflicts:
+        retained = [e.rel_path for e in report.plan.entries if e.is_conflict]
+        console.print(
+            "[yellow][!] Package removal completed with conflicts; retained: "
+            + ", ".join(retained)
+            + "[/yellow]"
+        )
+        if dry_run:
+            console.print("[dim]Dry run — no files removed.[/dim]")
+        raise typer.Exit(code=report.exit_code)
     if dry_run:
         console.print("[dim]Dry run — no files removed.[/dim]")
     elif report.backup_id:

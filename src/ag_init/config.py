@@ -7,11 +7,11 @@ import re
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import yaml
 
-from ag_init.fs_ops import atomic_write_text, normalize_rel_path, resolve_safe_path
+from ag_init.fs_ops import atomic_write_text, load_backup_created_paths, normalize_rel_path, resolve_safe_path
 
 CONFIG_SCHEMA_VERSION = 1
 STATE_SCHEMA_VERSION = 1
@@ -358,6 +358,44 @@ class ProjectState:
             runtime_status=dict(data.get("runtime_status") or {}),
             last_sync_at=str(data.get("last_sync_at", "")),
         )
+
+
+def recover_codex_hook_ownership(
+    project_dir: Path,
+    state: ProjectState,
+    *,
+    warnings: Optional[List[str]] = None,
+) -> Tuple[bool, bool, bool]:
+    """Recover pre-0.6.4 Codex hook registration ownership before persisting state.json.
+
+    Returns `(hook_reg_owned, hook_flag_explicit, hook_ownership_ambiguous)`.
+    Preserves an explicit `codex_hook_registration_owned` value recorded in `state.json`
+    (including explicit `False`), and otherwise consults validated chronological backup
+    history across `init`, `update`, and `migrate-legacy` snapshots.
+    """
+    state_json_path = project_dir / STATE_REL_PATH
+    hook_flag_explicit = False
+    if state_json_path.is_file():
+        try:
+            raw_state_obj = json.loads(state_json_path.read_text(encoding="utf-8"))
+            hook_flag_explicit = (
+                isinstance(raw_state_obj, dict) and "codex_hook_registration_owned" in raw_state_obj
+            )
+        except Exception:
+            pass
+    if state.codex_hook_registration_owned:
+        return True, hook_flag_explicit, False
+    if not hook_flag_explicit and state_json_path.is_file():
+        manifest_created = load_backup_created_paths(
+            project_dir,
+            reasons=("init", "update", "migrate-legacy"),
+            warnings=warnings,
+        )
+        if ".codex/hooks.json" in manifest_created:
+            return True, False, False
+        if ".codex/hooks/ag_init_guard.py" in state.managed_files:
+            return False, False, True
+    return False, hook_flag_explicit, False
 
 
 def load_project_config(project_dir: Path) -> Optional[ProjectConfig]:

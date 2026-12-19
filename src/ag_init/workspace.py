@@ -16,6 +16,7 @@ from ag_init.config import (
     ProjectConfig,
     ProjectState,
     load_project_state,
+    recover_codex_hook_ownership,
 )
 from ag_init.fs_ops import (
     ApplyReport,
@@ -29,7 +30,6 @@ from ag_init.fs_ops import (
     PlanEntry,
     apply_plan,
     classify_three_way,
-    load_backup_created_paths,
     resolve_safe_path,
     sha256_bytes,
 )
@@ -39,6 +39,7 @@ from ag_init.rules_merger import RuleRegistry, build_merged_markdown, remove_mar
 from ag_init.runner import (
     ANTISLOP_POINTER_END,
     ANTISLOP_POINTER_START,
+    SKILL_LINES,
     StagedPackage,
     check_prerequisites,
     stage_ag_kit,
@@ -59,17 +60,20 @@ _KNOWN_ANTISLOP_POINTER_LINES = {
 }
 
 
-def _is_known_antislop_pointer_line(line: str) -> bool:
-    import re
+_KNOWN_ANTISLOP_SKILL_LINES = {
+    f"- {label}: `{prefix}/skills/{skill_name}/SKILL.md`"
+    for skill_name, label in SKILL_LINES.items()
+    for prefix in (".agents", ".codex")
+}
 
+
+def _is_known_antislop_pointer_line(line: str) -> bool:
     stripped = line.strip()
     if not stripped:
         return True
     if stripped in _KNOWN_ANTISLOP_POINTER_LINES:
         return True
-    if re.match(r"^-\s+.*:\s+`\.(?:agents|codex)/skills/antislop[a-zA-Z0-9_.-]*/SKILL\.md`$", stripped):
-        return True
-    return False
+    return stripped in _KNOWN_ANTISLOP_SKILL_LINES
 
 
 def _reconcile_antislop_pointer_block(
@@ -489,28 +493,14 @@ def execute_workspace_operation(
     projected_rel_paths: set[str] = set()
 
     # Recover pre-0.6.4 hook registration ownership UP FRONT before rendering/persisting state.json
-    # so unrelated updates (e.g. `update --profile lite`) never wipe recovered ownership (Finding #2).
-    state_json_path = root / STATE_REL_PATH
-    hook_flag_explicit = False
-    if state_json_path.is_file():
-        try:
-            raw_state_obj = json.loads(state_json_path.read_text(encoding="utf-8"))
-            hook_flag_explicit = isinstance(raw_state_obj, dict) and "codex_hook_registration_owned" in raw_state_obj
-        except Exception:
-            pass
-    hook_reg_owned = existing_state.codex_hook_registration_owned
-    hook_ownership_ambiguous = False
-    if not hook_flag_explicit and not hook_reg_owned and state_json_path.is_file():
-        manifest_created = load_backup_created_paths(
-            root,
-            reasons=("init", "update", "migrate-legacy"),
-            warnings=warnings,
-        )
-        if ".codex/hooks.json" in manifest_created:
-            hook_reg_owned = True
-            next_state.codex_hook_registration_owned = True
-        elif ".codex/hooks/ag_init_guard.py" in existing_state.managed_files:
-            hook_ownership_ambiguous = True
+    # so unrelated updates (e.g. `update --profile lite`) never wipe recovered ownership (Finding #2/#3).
+    hook_reg_owned, _hook_flag_explicit, hook_ownership_ambiguous = recover_codex_hook_ownership(
+        root,
+        existing_state,
+        warnings=warnings,
+    )
+    if hook_reg_owned and not existing_state.codex_hook_registration_owned:
+        next_state.codex_hook_registration_owned = True
 
     selected_wfs = config.effective_workflows()
     for rt in config.runtimes:
@@ -918,6 +908,15 @@ def remove_packages_from_workspace(
     targets = {normalize_package_id(pid) for pid in package_ids}
 
     plan = ChangePlan(root=root, reason=f"packages-remove:{','.join(sorted(targets))}")
+
+    # Recover pre-0.6.4 hook registration ownership before persisting state.json on removal (Finding #3).
+    recovered_hook_owned, _hook_flag_explicit, _hook_ambiguous = recover_codex_hook_ownership(
+        root,
+        state,
+        warnings=plan.warnings,
+    )
+    if recovered_hook_owned and not next_state.codex_hook_registration_owned:
+        next_state.codex_hook_registration_owned = True
 
     for pid in sorted(targets):
         next_state.packages.pop(pid, None)

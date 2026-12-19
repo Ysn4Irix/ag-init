@@ -40,6 +40,7 @@ from ag_init.config import (
     infer_project_profile,
     load_project_config,
     load_project_state,
+    recover_codex_hook_ownership,
 )
 from ag_init.fs_ops import (
     ApplyReport,
@@ -701,25 +702,20 @@ def build_migration_plan(project_dir: Path) -> ChangePlan:
             all_planned_files.add(rel_path)
             next_state.record_file(rel_path, sha256_bytes(data), owner=owner, source_package="runtime:codex", managed=True)
 
-    # Finding #2 & #1B: Persist hook registration ownership ONLY when migration actually inserts a hook
-    # (or when state.json did not explicitly record False and manifest provenance proves creation).
-    state_json_path = root / STATE_REL_PATH
-    hook_flag_explicit = False
-    if state_json_path.is_file():
-        try:
-            raw_state_obj = json.loads(state_json_path.read_text(encoding="utf-8"))
-            hook_flag_explicit = isinstance(raw_state_obj, dict) and "codex_hook_registration_owned" in raw_state_obj
-        except Exception:
-            pass
-    if proj.hook_registration_inserted:
+    # Finding #2 & #3: Persist hook registration ownership ONLY when migration actually inserts a hook
+    # (or when state.json did not explicitly record False and shared backup-manifest provenance proves creation).
+    recovered_hook_owned, _hook_flag_explicit, hook_ownership_ambiguous = recover_codex_hook_ownership(
+        root,
+        existing_state,
+        warnings=plan.warnings,
+    )
+    if proj.hook_registration_inserted or (recovered_hook_owned and not existing_state.codex_hook_registration_owned):
         next_state.codex_hook_registration_owned = True
-    elif (
-        not hook_flag_explicit
-        and not existing_state.codex_hook_registration_owned
-        and cfg.codex_hooks
-        and ".codex/hooks.json" in manifest_migrated_paths
-    ):
-        next_state.codex_hook_registration_owned = True
+    elif hook_ownership_ambiguous and not cfg.codex_hooks:
+        plan.warnings.append(
+            "Hook registration in .codex/hooks.json could not be proven ag-init-owned; "
+            "it was left unchanged for manual review."
+        )
 
     codex_block: Optional[str] = None
     if "AGENTS.md" in proj.instruction_blocks:
@@ -838,16 +834,19 @@ def build_migration_plan(project_dir: Path) -> ChangePlan:
             )
 
     # Finding #5: When backup history is absent on a workspace that already looks migrated/configured for codex,
-    # warn loudly about stale `.codex/*` refs without silently adopting files!
-    if not is_manifest_recovery and existing_cfg is not None and not (root / STATE_REL_PATH).is_file():
+    # warn loudly about stale `.codex/*` refs even when partial state.json exists, without silently adopting files.
+    if not is_manifest_recovery and existing_cfg is not None:
         stale_refs: List[str] = []
         for rel_path in sorted(all_planned_files):
             if not rel_path.endswith(".md"):
                 continue
-            fp = root / rel_path
-            if not fp.is_file():
-                continue
-            raw_cur = fp.read_bytes()
+            if rel_path in planned_add_bytes:
+                raw_cur = planned_add_bytes[rel_path]
+            else:
+                fp = root / rel_path
+                if not fp.is_file():
+                    continue
+                raw_cur = fp.read_bytes()
             translated_cur = _translate_moved_file_refs(rel_path, raw_cur, all_planned_files, root)
             if translated_cur != raw_cur:
                 stale_refs.append(rel_path)
