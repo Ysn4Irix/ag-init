@@ -386,7 +386,7 @@ def run_doctor(project_dir: Path) -> Dict[str, Any]:
         except OSError:
             raw_hooks_text = ""
         if raw_hooks_text:
-            hooks_refs = find_guard_script_references(raw_hooks_text)
+            hooks_refs = find_guard_script_references(raw_hooks_text, project_dir=root)
             if hooks_refs["valid"] and hooks_refs["guard_refs"]:
                 if not guard_exists:
                     findings.append(
@@ -435,18 +435,18 @@ def run_doctor(project_dir: Path) -> Dict[str, Any]:
                     ),
                 )
             )
-        elif hooks_refs is not None and hooks_refs["valid"] and not hooks_refs["guard_refs"]:
+        elif hooks_refs is not None and hooks_refs["valid"] and not hooks_refs["has_managed_pre_tool_use"]:
             findings.append(
                 DoctorFinding(
                     severity="warning",
                     code="missing_codex_hook_registration",
                     message=(
                         "Codex hooks are enabled in config, but `.codex/hooks.json` "
-                        f"does not register `{CODEX_HOOK_SCRIPT_REL}`."
+                        f"is missing the managed PreToolUse registration for `{CODEX_HOOK_SCRIPT_REL}`."
                     ),
                     path=".codex/hooks.json",
                     fix=(
-                        "Restore the managed hook registration in `.codex/hooks.json` from `.ag-init-backups/` "
+                        "Restore the managed PreToolUse hook registration in `.codex/hooks.json` from `.ag-init-backups/` "
                         "(or disable hooks with `ag-init update --no-codex-hooks`)."
                     ),
                 )

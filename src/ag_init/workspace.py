@@ -195,6 +195,9 @@ def _add_file_entry(
     # Never infer ownership for untracked existing files from incoming package owner.
     is_managed = bool(meta and meta.managed)
 
+    import os
+    import stat
+
     action, reason = classify_three_way(
         base_hash,
         current_bytes,
@@ -202,6 +205,20 @@ def _add_file_entry(
         strategy=strategy,
         is_managed=is_managed,
     )
+    # Under explicit --strategy replace on POSIX, repair owner execute bit mismatch on managed files
+    # even when bytes are identical (Finding #5). Normal merge preserves local mode when baseline is unknown.
+    if (
+        action == "noop"
+        and os.name == "posix"
+        and strategy == "replace"
+        and is_managed
+        and file_mode is not None
+        and current_bytes is not None
+    ):
+        cur_mode = stat.S_IMODE(target.stat().st_mode)
+        if bool(cur_mode & 0o100) != bool(file_mode & 0o100):
+            action = "replace"
+            reason = "Updated executable mode for managed file"
     # Opt-in additive JSON/TOML merges (.codex/hooks.json, .codex/config.toml) already
     # preserve every existing user entry inside the adapter; apply cleanly with backup.
     is_additive_shared = (
@@ -581,7 +598,7 @@ def execute_workspace_operation(
             raw_hooks = hooks_path.read_text(encoding="utf-8", errors="replace")
             if hook_reg_owned:
                 prev_hooks_meta = existing_state.managed_files.get(".codex/hooks.json")
-                cleaned_hooks, hooks_changed, hook_warnings = remove_ag_init_hook_entry(raw_hooks)
+                cleaned_hooks, hooks_changed, hook_warnings = remove_ag_init_hook_entry(raw_hooks, project_dir=root)
                 if hook_warnings:
                     preserve_guard_script = True
                     for hw in hook_warnings:
@@ -628,7 +645,7 @@ def execute_workspace_operation(
             else:
                 # Registration was pre-existing or ambiguous: preserve hooks.json untouched,
                 # keep ag_init_guard.py on disk if referenced, and warn loudly if ambiguous.
-                if find_guard_script_references(raw_hooks)["guard_refs"]:
+                if find_guard_script_references(raw_hooks, project_dir=root)["guard_refs"]:
                     preserve_guard_script = True
                     guard_exists = (root / ".codex" / "hooks" / "ag_init_guard.py").is_file()
                     if hook_ownership_ambiguous:
@@ -1243,6 +1260,7 @@ def remove_packages_from_workspace(
         if scan_dir_errors:
             blocked_packages |= targets
 
+        all_wrapper_rels: set[str] = {p.relative_to(root).as_posix() for p in all_wrapper_paths}
         wrapper_text_cache: Dict[str, str] = {}
         wrapper_read_errors: Dict[str, str] = {}
         wrapper_refs_cache: Dict[str, set[str]] = {}
@@ -1275,16 +1293,13 @@ def remove_packages_from_workspace(
             if changed:
                 continue
 
-            current_retained = [
-                p for p in all_wrapper_paths if p.relative_to(root).as_posix() not in current_removed
-            ]
+            current_retained_rels = sorted(all_wrapper_rels - current_removed)
 
-            # B. File-level references from every retained skill/agent (fail closed on read errors)
-            for wrapper in current_retained:
-                w_rel = wrapper.relative_to(root).as_posix()
+            # B. File-level references from every retained skill/agent and reachable local Markdown guide
+            for w_rel in current_retained_rels:
                 if w_rel not in wrapper_text_cache and w_rel not in wrapper_read_errors:
                     try:
-                        w_text = wrapper.read_text(encoding="utf-8", errors="replace")
+                        w_text = (root / Path(*w_rel.split("/"))).read_text(encoding="utf-8", errors="replace")
                         wrapper_text_cache[w_rel] = w_text
                         wrapper_refs_cache[w_rel] = _resolve_local_markdown_refs(w_rel, w_text)
                     except OSError as exc:
@@ -1297,6 +1312,17 @@ def remove_packages_from_workspace(
                     continue
                 w_text = wrapper_text_cache[w_rel]
                 local_refs = wrapper_refs_cache[w_rel]
+                # Follow reachable project-local Markdown guides (e.g. sibling guide.md) safely (Finding #4).
+                for target_rel in sorted(local_refs):
+                    if not target_rel.endswith(".md") or target_rel in all_wrapper_rels or target_rel in current_removed:
+                        continue
+                    try:
+                        resolved_guide = resolve_safe_path(root, target_rel)
+                    except PathSafetyError:
+                        continue
+                    if resolved_guide.is_file():
+                        all_wrapper_rels.add(target_rel)
+                        changed = True
                 for cand in current_removed:
                     if cand in w_text or cand in local_refs:
                         _add_ref(cand, w_rel)
@@ -1307,17 +1333,16 @@ def remove_packages_from_workspace(
 
             # C. Antislop core requirement by canonical skill name across all active discovery roots
             retained_cores = [
-                p.relative_to(root).as_posix()
-                for p in current_retained
-                if skill_name_by_path.get(p.relative_to(root).as_posix()) == "antislop"
+                rel
+                for rel in current_retained_rels
+                if skill_name_by_path.get(rel) == "antislop"
             ]
             if not retained_cores:
                 removed_cores = [
                     cand for cand in current_removed if skill_name_by_path.get(cand) == "antislop"
                 ]
                 if removed_cores:
-                    for wrapper in current_retained:
-                        ret_rel = wrapper.relative_to(root).as_posix()
+                    for ret_rel in current_retained_rels:
                         if skill_name_by_path.get(ret_rel, "").startswith("antislop-"):
                             for core_rel in removed_cores:
                                 _add_ref(core_rel, ret_rel)

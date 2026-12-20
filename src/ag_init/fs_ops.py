@@ -764,9 +764,24 @@ def build_restore_plan(root: Path, backup_id: str) -> ChangePlan:
             if entry.sha256 and sha256_bytes(restored_bytes) != entry.sha256:
                 raise BackupError(f"Snapshot '{backup_id}' integrity check failed for {entry.rel_path}")
             if current_bytes is not None and sha256_bytes(current_bytes) == sha256_bytes(restored_bytes):
-                plan.entries.append(
-                    PlanEntry(rel_path=entry.rel_path, action="noop", reason="Matches snapshot bytes")
-                )
+                mode_mismatch = False
+                if os.name == "posix" and entry.mode is not None:
+                    cur_mode = stat.S_IMODE(target.stat().st_mode)
+                    mode_mismatch = bool(cur_mode & 0o100) != bool(entry.mode & 0o100)
+                if mode_mismatch:
+                    plan.entries.append(
+                        PlanEntry(
+                            rel_path=entry.rel_path,
+                            action="update",
+                            reason=f"Restore executable mode from {backup_id}",
+                            content=restored_bytes,
+                            file_mode=entry.mode,
+                        )
+                    )
+                else:
+                    plan.entries.append(
+                        PlanEntry(rel_path=entry.rel_path, action="noop", reason="Matches snapshot bytes")
+                    )
             elif current_bytes is None:
                 plan.entries.append(
                     PlanEntry(

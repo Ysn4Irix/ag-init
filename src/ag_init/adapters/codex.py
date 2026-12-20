@@ -355,18 +355,38 @@ def _build_workflow_skill(
     return "\n".join(skill_md_lines), openai_yaml
 
 
-def _token_targets_managed_guard(token: str) -> bool:
-    """Return True if a command argument token resolves to `.codex/hooks/ag_init_guard.py`."""
-    norm = token.strip().strip("\"'").replace("\\", "/")
-    while norm.startswith("./"):
-        norm = norm[2:]
-    return norm == CODEX_HOOK_SCRIPT_REL or norm.endswith(f"/{CODEX_HOOK_SCRIPT_REL}")
+def _token_targets_managed_guard(token: str, *, project_dir: Optional[Path] = None) -> bool:
+    """Return True if a command argument token resolves to this project's `.codex/hooks/ag_init_guard.py`.
+
+    Normalizes internal dot segments (e.g. `.codex/hooks/./ag_init_guard.py`) and rejects
+    unrelated paths such as `tools/ag_init_guard.py` or `vendor/.codex/hooks/ag_init_guard.py`.
+    """
+    import posixpath
+
+    cleaned = token.strip().strip("\"'").replace("\\", "/")
+    if not cleaned or cleaned.startswith("-"):
+        return False
+    is_abs = cleaned.startswith("/") or (len(cleaned) >= 2 and cleaned[1] == ":")
+    if is_abs:
+        if project_dir is None:
+            return False
+        try:
+            rel = Path(cleaned).resolve().relative_to(project_dir.resolve()).as_posix()
+        except (ValueError, OSError):
+            return False
+        return posixpath.normpath(rel) == CODEX_HOOK_SCRIPT_REL
+    return posixpath.normpath(cleaned) == CODEX_HOOK_SCRIPT_REL
 
 
-def find_guard_script_references(existing_text: str) -> Dict[str, Any]:
+def find_guard_script_references(
+    existing_text: str,
+    *,
+    project_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
     """Parse `.codex/hooks.json` and inspect actual command targets across ALL hook events.
 
-    Ignores unrelated scripts sharing the same filename (e.g. `tools/ag_init_guard.py`).
+    Normalizes relative paths against `project_dir` so internal dot segments match while
+    unrelated scripts (`tools/ag_init_guard.py`, `vendor/.codex/hooks/ag_init_guard.py`) do not.
     """
     import shlex
 
@@ -405,7 +425,7 @@ def find_guard_script_references(existing_text: str) -> Dict[str, Any]:
                     tokens = shlex.split(cmd, posix=True)
                 except ValueError:
                     tokens = cmd.split()
-                if any(_token_targets_managed_guard(tok) for tok in tokens):
+                if any(_token_targets_managed_guard(tok, project_dir=project_dir) for tok in tokens):
                     guard_refs.append((str(event_name), matcher, cmd))
     return {
         "valid": True,
@@ -414,12 +434,16 @@ def find_guard_script_references(existing_text: str) -> Dict[str, Any]:
     }
 
 
-def remove_ag_init_hook_entry(existing_text: str) -> Tuple[Optional[str], bool, List[str]]:
+def remove_ag_init_hook_entry(
+    existing_text: str,
+    *,
+    project_dir: Optional[Path] = None,
+) -> Tuple[Optional[str], bool, List[str]]:
     """Remove only the exact managed ag-init hook command object from .codex/hooks.json.
 
     Preserves sibling commands in shared matchers, unrelated events/matchers, metadata keys,
     and similar filenames (e.g. tools/ag_init_guard.py). Warns when ANY surviving event
-    command still targets `.codex/hooks/ag_init_guard.py`.
+    command still targets this project's `.codex/hooks/ag_init_guard.py`.
     Returns (updated_json_or_none_if_invalid, changed, warnings).
     """
     try:
@@ -481,8 +505,8 @@ def remove_ag_init_hook_entry(existing_text: str) -> Tuple[Optional[str], bool, 
         result_text = existing_text
 
     # Inspect ALL surviving hook events (including PostToolUse, Stop, etc.) for references
-    # targeting `.codex/hooks/ag_init_guard.py` before allowing script deletion (Finding #1).
-    remaining = find_guard_script_references(result_text)
+    # targeting this project's `.codex/hooks/ag_init_guard.py` before allowing script deletion.
+    remaining = find_guard_script_references(result_text, project_dir=project_dir)
     for event_name, matcher, _cmd in remaining["guard_refs"]:
         label = f"{event_name} ({matcher})" if matcher else event_name
         if not any(label in w for w in warnings):
@@ -494,7 +518,11 @@ def remove_ag_init_hook_entry(existing_text: str) -> Tuple[Optional[str], bool, 
     return result_text, changed, warnings
 
 
-def _merge_codex_hooks_json(existing_text: Optional[str]) -> Tuple[str, Optional[str], bool]:
+def _merge_codex_hooks_json(
+    existing_text: Optional[str],
+    *,
+    project_dir: Optional[Path] = None,
+) -> Tuple[str, Optional[str], bool]:
     """Merge ag-init PreToolUse safety guard into .codex/hooks.json without losing existing hooks.
 
     Returns (merged_json, warning, inserted_new_entry). `inserted_new_entry` is True only when
@@ -520,15 +548,24 @@ def _merge_codex_hooks_json(existing_text: Optional[str]) -> Tuple[str, Optional
     if not isinstance(pre_list, list):
         return existing_text or "", "Existing 'hooks.PreToolUse' is not a list; preserved untouched.", False
 
+    import shlex
+
     already_present = False
     for group in pre_list:
         if isinstance(group, dict) and isinstance(group.get("hooks"), list):
             for hook_obj in group["hooks"]:
-                if hook_obj == MANAGED_HOOK_OBJECT or (
-                    isinstance(hook_obj, dict) and _GUARD_SCRIPT_REF_RE.search(str(hook_obj.get("command", "")))
-                ):
+                if hook_obj == MANAGED_HOOK_OBJECT:
                     already_present = True
                     break
+                if isinstance(hook_obj, dict):
+                    cmd = str(hook_obj.get("command") or "")
+                    try:
+                        tokens = shlex.split(cmd, posix=True)
+                    except ValueError:
+                        tokens = cmd.split()
+                    if any(_token_targets_managed_guard(tok, project_dir=project_dir) for tok in tokens):
+                        already_present = True
+                        break
         if already_present:
             break
     inserted = False
@@ -735,7 +772,7 @@ class CodexAdapter:
         if codex_hooks:
             hooks_path = project_dir / ".codex" / "hooks.json"
             existing_hooks = hooks_path.read_text(encoding="utf-8") if hooks_path.is_file() else None
-            merged_hooks, hook_warn, inserted_new = _merge_codex_hooks_json(existing_hooks)
+            merged_hooks, hook_warn, inserted_new = _merge_codex_hooks_json(existing_hooks, project_dir=project_dir)
             if hook_warn:
                 proj.warnings.append(hook_warn)
             else:

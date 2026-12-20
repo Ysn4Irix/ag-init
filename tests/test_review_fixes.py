@@ -122,10 +122,13 @@ def test_finding3_double_failure_reports_incomplete_rollback(tmp_path: Path):
 
     import ag_init.fs_ops as fs_ops_mod
 
-    def fail_restore(path: Path, data: bytes) -> None:
+    def fail_restore(path: Path, data: bytes, *, mode: int | None = None) -> None:
         if path.name == "a.txt":
             raise OSError("permission denied restoring a.txt")
-        real_replace(path, data)
+        if mode is not None:
+            real_replace(path, data, mode=mode)
+        else:
+            real_replace(path, data)
 
     orig_atomic = fs_ops_mod.atomic_write_bytes
     try:
