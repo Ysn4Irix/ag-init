@@ -376,6 +376,35 @@ def run_doctor(project_dir: Path) -> Dict[str, Any]:
     codex_hooks = root / ".codex" / "hooks.json"
     if codex_hooks.is_file():
         _check_json_file(codex_hooks, ".codex/hooks.json", findings)
+        try:
+            raw_hooks_text = codex_hooks.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            raw_hooks_text = ""
+        if raw_hooks_text:
+            from ag_init.adapters.codex import _GUARD_SCRIPT_REF_RE
+
+            if _GUARD_SCRIPT_REF_RE.search(raw_hooks_text):
+                guard_script = root / ".codex" / "hooks" / "ag_init_guard.py"
+                if not guard_script.is_file():
+                    findings.append(
+                        DoctorFinding(
+                            severity="error",
+                            code="dangling_codex_hook",
+                            message="Codex `.codex/hooks.json` registers `ag_init_guard.py`, but `.codex/hooks/ag_init_guard.py` is missing.",
+                            path=".codex/hooks.json",
+                            fix="Remove the stale `ag_init_guard.py` hook entry from `.codex/hooks.json` or re-enable `--codex-hooks`.",
+                        )
+                    )
+                elif cfg and not cfg.codex_hooks:
+                    findings.append(
+                        DoctorFinding(
+                            severity="warning",
+                            code="codex_hook_still_registered",
+                            message="Codex hooks are disabled in config, but `.codex/hooks.json` still registers `ag_init_guard.py`.",
+                            path=".codex/hooks.json",
+                            fix="Verify ownership and remove the `ag_init_guard.py` hook entry from `.codex/hooks.json` if unintended.",
+                        )
+                    )
 
     for openai_yaml in sorted((root / ".agents" / "skills").glob("*/agents/openai.yaml")) if (root / ".agents" / "skills").is_dir() else []:
         rel = openai_yaml.relative_to(root).as_posix()

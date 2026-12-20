@@ -627,10 +627,26 @@ def execute_workspace_operation(
                 # keep ag_init_guard.py on disk if referenced, and warn loudly if ambiguous.
                 if _GUARD_SCRIPT_REF_RE.search(raw_hooks):
                     preserve_guard_script = True
+                    guard_exists = (root / ".codex" / "hooks" / "ag_init_guard.py").is_file()
                     if hook_ownership_ambiguous:
                         plan.warnings.append(
                             "Hook registration in .codex/hooks.json could not be proven ag-init-owned; "
-                            "it remains registered and .codex/hooks/ag_init_guard.py was preserved."
+                            "it remains registered"
+                            + (
+                                " and .codex/hooks/ag_init_guard.py was preserved."
+                                if guard_exists
+                                else " (referenced script .codex/hooks/ag_init_guard.py is missing)."
+                            )
+                        )
+                    elif not guard_exists:
+                        plan.warnings.append(
+                            "Hook registration referencing .codex/hooks/ag_init_guard.py in .codex/hooks.json "
+                            "remains registered, but the referenced script is missing; verify ownership and remove it manually if unintended."
+                        )
+                    else:
+                        plan.warnings.append(
+                            "Hook registration referencing .codex/hooks/ag_init_guard.py in .codex/hooks.json "
+                            "remains registered because codex_hook_registration_owned is false; verify ownership before removing."
                         )
         elif hook_reg_owned:
             next_state.codex_hook_registration_owned = False
@@ -685,17 +701,11 @@ def execute_workspace_operation(
                 )
             )
 
-    # Protect runtime/workflow removals still referenced by post-apply skills/agents (e.g. --profile lite),
+    # Protect runtime/workflow removals still referenced by post-apply skills/agents (transitive fixed point),
     # keep sibling invocation policy files for any retained workflow (including local edits), and keep
-    # Codex hook registration/script/ownership/config coupled as one atomic lifecycle operation.
+    # Codex hook registration/script/ownership/config coupled without blocking safe in-place edits of shared hooks.json.
     planned_runtime_removals = {e.rel_path for e in plan.entries if e.action == "remove"}
-    hook_mutation_planned = disabling_codex_hooks and any(
-        e.rel_path == ".codex/hooks.json" and e.action in ("remove", "update") for e in plan.entries
-    )
-    rt_check_targets = set(planned_runtime_removals)
-    if hook_mutation_planned:
-        rt_check_targets.add(".codex/hooks.json")
-    if rt_check_targets:
+    if planned_runtime_removals:
         from ag_init.registry import scan_skill_inventory
 
         planned_text_overrides: Dict[str, bytes] = {
@@ -719,7 +729,7 @@ def execute_workspace_operation(
             for item in rt_inv["entries"]:
                 rt_wrapper_rels.add(item["skill_md"])
 
-        # Include incoming/updated skills and agents from the current plan (Finding #2).
+        # Include incoming/updated skills and agents from the current plan.
         for rel_ov in planned_text_overrides:
             if rel_ov.startswith(".codex/agents/") and rel_ov.endswith(".toml"):
                 rt_wrapper_rels.add(rel_ov)
@@ -728,10 +738,13 @@ def execute_workspace_operation(
             ):
                 rt_wrapper_rels.add(rel_ov)
 
-        rt_retained_rels = sorted(rt_wrapper_rels - planned_runtime_removals)
         rt_refs: Dict[str, List[str]] = {}
+        rt_keep_paths: set[str] = set()
         rt_block_all = False
         rt_scan_conflicts: List[Tuple[str, str]] = []
+        rt_text_cache: Dict[str, str] = {}
+        rt_refs_cache: Dict[str, set[str]] = {}
+        rt_read_errors: Dict[str, str] = {}
 
         for err in rt_scan_errors:
             err_path = Path(err["path"])
@@ -744,29 +757,52 @@ def execute_workspace_operation(
             )
             rt_block_all = True
 
-        for w_rel in rt_retained_rels:
-            if w_rel in planned_text_overrides:
-                w_text = planned_text_overrides[w_rel].decode("utf-8", errors="replace")
-            else:
-                try:
-                    w_text = (root / Path(*w_rel.split("/"))).read_text(encoding="utf-8", errors="replace")
-                except OSError as exc:
-                    rt_scan_conflicts.append(
-                        (w_rel, f"Cannot inspect retained skill/agent '{w_rel}' ({exc}); runtime removal cancelled safely.")
-                    )
-                    rt_block_all = True
-                    continue
-            local_refs = _resolve_local_markdown_refs(w_rel, w_text)
-            for cand in rt_check_targets:
-                if cand in w_text or cand in local_refs:
-                    lst = rt_refs.setdefault(cand, [])
-                    if w_rel not in lst:
-                        lst.append(w_rel)
+        if rt_block_all:
+            rt_keep_paths |= planned_runtime_removals
 
-        rt_keep_paths: set[str] = set(planned_runtime_removals) if rt_block_all else set(rt_refs.keys())
+        # Transitive fixed-point scan over retained wrappers (Finding #3).
+        while True:
+            changed = False
+            current_removed = planned_runtime_removals - rt_keep_paths
+            if not current_removed:
+                break
+            current_retained_rels = sorted(rt_wrapper_rels - current_removed)
+            for w_rel in current_retained_rels:
+                if w_rel not in rt_text_cache and w_rel not in rt_read_errors:
+                    if w_rel in planned_text_overrides:
+                        w_text = planned_text_overrides[w_rel].decode("utf-8", errors="replace")
+                        rt_text_cache[w_rel] = w_text
+                        rt_refs_cache[w_rel] = _resolve_local_markdown_refs(w_rel, w_text)
+                    else:
+                        try:
+                            w_text = (root / Path(*w_rel.split("/"))).read_text(encoding="utf-8", errors="replace")
+                            rt_text_cache[w_rel] = w_text
+                            rt_refs_cache[w_rel] = _resolve_local_markdown_refs(w_rel, w_text)
+                        except OSError as exc:
+                            rt_read_errors[w_rel] = str(exc)
+                            rt_scan_conflicts.append(
+                                (w_rel, f"Cannot inspect retained skill/agent '{w_rel}' ({exc}); runtime removal cancelled safely.")
+                            )
+                            rt_block_all = True
+                            rt_keep_paths |= planned_runtime_removals
+                            changed = True
+                if w_rel in rt_read_errors:
+                    continue
+                w_text = rt_text_cache[w_rel]
+                local_refs = rt_refs_cache[w_rel]
+                for cand in current_removed:
+                    if cand in w_text or cand in local_refs:
+                        lst = rt_refs.setdefault(cand, [])
+                        if w_rel not in lst:
+                            lst.append(w_rel)
+                        if cand not in rt_keep_paths:
+                            rt_keep_paths.add(cand)
+                            changed = True
+            if not changed:
+                break
 
         # Keep sibling invocation policy files (e.g. agents/openai.yaml) whenever a workflow SKILL.md
-        # is retained for ANY reason — reference conflict OR local edit (Finding #3).
+        # is retained for ANY reason — reference conflict OR local edit.
         retained_skill_mds = {
             e.rel_path for e in plan.entries if e.action == "preserve_local" and e.rel_path.endswith("/SKILL.md")
         } | {rel for rel in rt_refs.keys() if rel.endswith("/SKILL.md")}
@@ -776,7 +812,9 @@ def execute_workspace_operation(
                 if cand.startswith(skill_dir_prefix):
                     rt_keep_paths.add(cand)
 
-        # Keep Codex hook registration, guard script, ownership flag, and config flag coupled (Finding #1).
+        # Keep Codex hook registration, guard script, ownership flag, and config flag coupled
+        # ONLY when the hook deletion itself or scan is blocked — never block a safe in-place
+        # edit of a shared `.codex/hooks.json` that keeps user commands intact (Finding #2).
         hook_files = {".codex/hooks.json", ".codex/hooks/ag_init_guard.py"}
         hook_blocked = disabling_codex_hooks and hook_reg_owned and (
             rt_block_all or bool(hook_files & set(rt_refs.keys()))
