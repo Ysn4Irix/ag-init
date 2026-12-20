@@ -673,6 +673,7 @@ class StagedPackage:
     version: str = "unknown"
     integrity: Optional[str] = None
     files: Dict[str, bytes] = field(default_factory=dict)  # rel_path under target root -> bytes
+    file_modes: Dict[str, int] = field(default_factory=dict)  # rel_path -> POSIX mode bits (optional)
     skills: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
     error: Optional[str] = None
@@ -713,16 +714,26 @@ def read_safe_tar_members(
     return extracted
 
 
-def _read_dir_files(root: Path, dest_prefix: str) -> Dict[str, bytes]:
+def _read_dir_files_with_modes(root: Path, dest_prefix: str) -> Tuple[Dict[str, bytes], Dict[str, int]]:
+    import stat
+
     collected: Dict[str, bytes] = {}
+    modes: Dict[str, int] = {}
     if not root.is_dir():
-        return collected
+        return collected, modes
     for dirpath, _dirnames, filenames in os.walk(root):
         for fname in sorted(filenames):
             src = Path(dirpath) / fname
             rel = src.relative_to(root).as_posix()
             norm = normalize_rel_path(f"{dest_prefix}/{rel}" if dest_prefix else rel)
             collected[norm] = src.read_bytes()
+            if os.name == "posix":
+                modes[norm] = stat.S_IMODE(src.stat().st_mode)
+    return collected, modes
+
+
+def _read_dir_files(root: Path, dest_prefix: str) -> Dict[str, bytes]:
+    collected, _modes = _read_dir_files_with_modes(root, dest_prefix)
     return collected
 
 
@@ -1112,7 +1123,7 @@ def stage_builtin_or_local_skill(spec_id: str, source: str, destination: str, pr
             error=f"Skill package source directory not found: {source}",
         )
     norm_dest = normalize_rel_path(destination)
-    files = _read_dir_files(src_dir, norm_dest)
+    files, modes = _read_dir_files_with_modes(src_dir, norm_dest)
     if not files:
         return StagedPackage(
             package_id=spec_id,
@@ -1126,6 +1137,7 @@ def stage_builtin_or_local_skill(spec_id: str, source: str, destination: str, pr
         source="bundled" if source.startswith("builtin:") else "local",
         version="1.0.0",
         files=files,
+        file_modes=modes,
         skills=[Path(norm_dest).name],
     )
 

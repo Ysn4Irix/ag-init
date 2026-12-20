@@ -374,6 +374,11 @@ def run_doctor(project_dir: Path) -> Dict[str, Any]:
         _check_toml_file(codex_cfg, ".codex/config.toml", findings)
 
     codex_hooks = root / ".codex" / "hooks.json"
+    from ag_init.adapters.codex import CODEX_HOOK_SCRIPT_REL, find_guard_script_references
+
+    guard_script = root / Path(*CODEX_HOOK_SCRIPT_REL.split("/"))
+    guard_exists = guard_script.is_file()
+    hooks_refs: Optional[Dict[str, Any]] = None
     if codex_hooks.is_file():
         _check_json_file(codex_hooks, ".codex/hooks.json", findings)
         try:
@@ -381,18 +386,22 @@ def run_doctor(project_dir: Path) -> Dict[str, Any]:
         except OSError:
             raw_hooks_text = ""
         if raw_hooks_text:
-            from ag_init.adapters.codex import _GUARD_SCRIPT_REF_RE
-
-            if _GUARD_SCRIPT_REF_RE.search(raw_hooks_text):
-                guard_script = root / ".codex" / "hooks" / "ag_init_guard.py"
-                if not guard_script.is_file():
+            hooks_refs = find_guard_script_references(raw_hooks_text)
+            if hooks_refs["valid"] and hooks_refs["guard_refs"]:
+                if not guard_exists:
                     findings.append(
                         DoctorFinding(
                             severity="error",
                             code="dangling_codex_hook",
-                            message="Codex `.codex/hooks.json` registers `ag_init_guard.py`, but `.codex/hooks/ag_init_guard.py` is missing.",
+                            message=(
+                                f"Codex `.codex/hooks.json` registers `{CODEX_HOOK_SCRIPT_REL}`, "
+                                f"but `{CODEX_HOOK_SCRIPT_REL}` is missing."
+                            ),
                             path=".codex/hooks.json",
-                            fix="Remove the stale `ag_init_guard.py` hook entry from `.codex/hooks.json` or re-enable `--codex-hooks`.",
+                            fix=(
+                                f"Restore `{CODEX_HOOK_SCRIPT_REL}` from `.ag-init-backups/` "
+                                "or remove the stale hook entry from `.codex/hooks.json`."
+                            ),
                         )
                     )
                 elif cfg and not cfg.codex_hooks:
@@ -400,11 +409,48 @@ def run_doctor(project_dir: Path) -> Dict[str, Any]:
                         DoctorFinding(
                             severity="warning",
                             code="codex_hook_still_registered",
-                            message="Codex hooks are disabled in config, but `.codex/hooks.json` still registers `ag_init_guard.py`.",
+                            message=(
+                                "Codex hooks are disabled in config, but `.codex/hooks.json` "
+                                f"still registers `{CODEX_HOOK_SCRIPT_REL}`."
+                            ),
                             path=".codex/hooks.json",
-                            fix="Verify ownership and remove the `ag_init_guard.py` hook entry from `.codex/hooks.json` if unintended.",
+                            fix=(
+                                f"Verify ownership and remove the `{CODEX_HOOK_SCRIPT_REL}` "
+                                "hook entry from `.codex/hooks.json` if unintended."
+                            ),
                         )
                     )
+
+    if cfg and "codex" in cfg.runtimes and cfg.codex_hooks:
+        if not codex_hooks.is_file():
+            findings.append(
+                DoctorFinding(
+                    severity="warning",
+                    code="missing_codex_hook_registration",
+                    message="Codex hooks are enabled in config, but `.codex/hooks.json` is missing.",
+                    path=".codex/hooks.json",
+                    fix=(
+                        "Restore `.codex/hooks.json` from `.ag-init-backups/` "
+                        "(or disable hooks with `ag-init update --no-codex-hooks`)."
+                    ),
+                )
+            )
+        elif hooks_refs is not None and hooks_refs["valid"] and not hooks_refs["guard_refs"]:
+            findings.append(
+                DoctorFinding(
+                    severity="warning",
+                    code="missing_codex_hook_registration",
+                    message=(
+                        "Codex hooks are enabled in config, but `.codex/hooks.json` "
+                        f"does not register `{CODEX_HOOK_SCRIPT_REL}`."
+                    ),
+                    path=".codex/hooks.json",
+                    fix=(
+                        "Restore the managed hook registration in `.codex/hooks.json` from `.ag-init-backups/` "
+                        "(or disable hooks with `ag-init update --no-codex-hooks`)."
+                    ),
+                )
+            )
 
     for openai_yaml in sorted((root / ".agents" / "skills").glob("*/agents/openai.yaml")) if (root / ".agents" / "skills").is_dir() else []:
         rel = openai_yaml.relative_to(root).as_posix()

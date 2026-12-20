@@ -131,7 +131,7 @@ def resolve_safe_path(root: Path, rel_path: str | Path, *, allow_root: bool = Fa
     return candidate
 
 
-def atomic_write_bytes(target_path: Path, data: bytes) -> None:
+def atomic_write_bytes(target_path: Path, data: bytes, *, mode: Optional[int] = None) -> None:
     """Write bytes to target_path atomically via a temporary file in the same directory."""
     target_path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
@@ -147,6 +147,8 @@ def atomic_write_bytes(target_path: Path, data: bytes) -> None:
                 os.fsync(handle.fileno())
             except OSError:
                 pass
+        if os.name == "posix" and mode is not None:
+            os.chmod(tmp_path, stat.S_IMODE(mode))
         os.replace(tmp_path, target_path)
     except Exception:
         if tmp_path.exists():
@@ -228,6 +230,7 @@ class BackupManifestEntry:
     existed: bool
     sha256: Optional[str] = None
     backup_file: Optional[str] = None
+    mode: Optional[int] = None
 
 
 @dataclass
@@ -260,6 +263,7 @@ class PlanEntry:
     base_hash: Optional[str] = None
     is_managed: bool = True
     current_hash: Optional[str] = None
+    file_mode: Optional[int] = None
 
     @property
     def is_mutation(self) -> bool:
@@ -370,6 +374,7 @@ def _write_snapshot_manifest(
                 "existed": e.existed,
                 "sha256": e.sha256,
                 "backup_file": e.backup_file,
+                **({"mode": e.mode} if e.mode is not None else {}),
             }
             for e in entries
         ],
@@ -408,12 +413,14 @@ def create_backup_snapshot(
             dest = files_dir / Path(*rel.split("/"))
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(raw_bytes)
+            raw_mode = stat.S_IMODE(target.stat().st_mode) if os.name == "posix" else None
             entries.append(
                 BackupManifestEntry(
                     rel_path=rel,
                     existed=True,
                     sha256=digest,
                     backup_file=f"files/{rel}",
+                    mode=raw_mode,
                 )
             )
         else:
@@ -540,12 +547,19 @@ def _parse_manifest_entries(
                     raise BackupError(
                         f"Backup snapshot '{backup_id}' integrity check failed for {rel_path}."
                     )
+        mode_val = item.get("mode")
+        if mode_val is not None:
+            if not isinstance(mode_val, int) or isinstance(mode_val, bool) or not (0 <= mode_val <= 0o7777):
+                raise BackupError(
+                    f"Backup snapshot '{backup_id}' entry #{idx} ({rel_path}) has invalid 'mode'."
+                )
         entries.append(
             BackupManifestEntry(
                 rel_path=rel_path,
                 existed=existed,
                 sha256=norm_sha,
                 backup_file=norm_backup_file,
+                mode=mode_val,
             )
         )
     return entries
@@ -760,6 +774,7 @@ def build_restore_plan(root: Path, backup_id: str) -> ChangePlan:
                         action="add",
                         reason=f"Restore deleted file from {backup_id}",
                         content=restored_bytes,
+                        file_mode=entry.mode,
                     )
                 )
             else:
@@ -769,6 +784,7 @@ def build_restore_plan(root: Path, backup_id: str) -> ChangePlan:
                         action="update",
                         reason=f"Restore bytes from {backup_id}",
                         content=restored_bytes,
+                        file_mode=entry.mode,
                     )
                 )
         else:
@@ -899,7 +915,13 @@ def apply_plan(
                     raise PlanApplyError(f"Plan entry '{entry.rel_path}' missing content for {entry.action}")
                 # Re-check parent chain right before writing
                 resolve_safe_path(plan.root, entry.rel_path)
-                write_fn(target, entry.content)
+                if writer is None:
+                    if entry.file_mode is not None:
+                        atomic_write_bytes(target, entry.content, mode=entry.file_mode)
+                    else:
+                        atomic_write_bytes(target, entry.content)
+                else:
+                    write_fn(target, entry.content)
                 applied_entries.append((entry, target))
                 applied_paths.append(entry.rel_path)
             elif entry.action == "remove":
@@ -938,7 +960,10 @@ def apply_plan(
                         )
                         continue
                     original_bytes = backup_src.read_bytes()
-                    atomic_write_bytes(target, original_bytes)
+                    if meta.mode is not None:
+                        atomic_write_bytes(target, original_bytes, mode=meta.mode)
+                    else:
+                        atomic_write_bytes(target, original_bytes)
                     if not target.is_file() or sha256_bytes(target.read_bytes()) != sha256_bytes(original_bytes):
                         rollback_failures.append(
                             {"path": entry.rel_path, "reason": "Restored file bytes did not match snapshot"}

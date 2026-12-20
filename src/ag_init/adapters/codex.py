@@ -355,11 +355,71 @@ def _build_workflow_skill(
     return "\n".join(skill_md_lines), openai_yaml
 
 
+def _token_targets_managed_guard(token: str) -> bool:
+    """Return True if a command argument token resolves to `.codex/hooks/ag_init_guard.py`."""
+    norm = token.strip().strip("\"'").replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm == CODEX_HOOK_SCRIPT_REL or norm.endswith(f"/{CODEX_HOOK_SCRIPT_REL}")
+
+
+def find_guard_script_references(existing_text: str) -> Dict[str, Any]:
+    """Parse `.codex/hooks.json` and inspect actual command targets across ALL hook events.
+
+    Ignores unrelated scripts sharing the same filename (e.g. `tools/ag_init_guard.py`).
+    """
+    import shlex
+
+    try:
+        data = json.loads(existing_text)
+    except (json.JSONDecodeError, TypeError):
+        return {"valid": False, "has_managed_pre_tool_use": False, "guard_refs": []}
+    if not isinstance(data, dict):
+        return {"valid": False, "has_managed_pre_tool_use": False, "guard_refs": []}
+    hooks_map = data.get("hooks")
+    if not isinstance(hooks_map, dict):
+        return {"valid": True, "has_managed_pre_tool_use": False, "guard_refs": []}
+
+    guard_refs: List[Tuple[str, Any, str]] = []
+    has_managed_pre_tool_use = False
+    for event_name, groups in hooks_map.items():
+        if not isinstance(groups, list):
+            continue
+        for group in groups:
+            if not isinstance(group, dict) or not isinstance(group.get("hooks"), list):
+                continue
+            matcher = group.get("matcher")
+            for hook_obj in group["hooks"]:
+                if not isinstance(hook_obj, dict):
+                    continue
+                if (
+                    event_name == "PreToolUse"
+                    and matcher == MANAGED_HOOK_MATCHER
+                    and hook_obj == MANAGED_HOOK_OBJECT
+                ):
+                    has_managed_pre_tool_use = True
+                cmd = str(hook_obj.get("command") or "")
+                if not cmd:
+                    continue
+                try:
+                    tokens = shlex.split(cmd, posix=True)
+                except ValueError:
+                    tokens = cmd.split()
+                if any(_token_targets_managed_guard(tok) for tok in tokens):
+                    guard_refs.append((str(event_name), matcher, cmd))
+    return {
+        "valid": True,
+        "has_managed_pre_tool_use": has_managed_pre_tool_use,
+        "guard_refs": guard_refs,
+    }
+
+
 def remove_ag_init_hook_entry(existing_text: str) -> Tuple[Optional[str], bool, List[str]]:
     """Remove only the exact managed ag-init hook command object from .codex/hooks.json.
 
-    Preserves sibling commands in shared matchers, unrelated matchers, metadata keys,
-    and similar filenames (e.g. my_ag_init_guard.py). Flags modified guards as warnings.
+    Preserves sibling commands in shared matchers, unrelated events/matchers, metadata keys,
+    and similar filenames (e.g. tools/ag_init_guard.py). Warns when ANY surviving event
+    command still targets `.codex/hooks/ag_init_guard.py`.
     Returns (updated_json_or_none_if_invalid, changed, warnings).
     """
     try:
@@ -372,61 +432,66 @@ def remove_ag_init_hook_entry(existing_text: str) -> Tuple[Optional[str], bool, 
     if not isinstance(hooks_map, dict):
         return existing_text, False, []
     pre_list = hooks_map.get("PreToolUse")
-    if not isinstance(pre_list, list):
-        return existing_text, False, []
 
     warnings: List[str] = []
     changed = False
     new_pre_list: List[Any] = []
 
-    for group in pre_list:
-        if not isinstance(group, dict) or not isinstance(group.get("hooks"), list):
-            new_pre_list.append(group)
-            continue
-
-        matcher_matches = group.get("matcher") == MANAGED_HOOK_MATCHER
-        group_modified = False
-        new_cmds: List[Any] = []
-        for hook_obj in group["hooks"]:
-            is_exact_obj = hook_obj == MANAGED_HOOK_OBJECT
-            is_guard_ref = isinstance(hook_obj, dict) and bool(
-                _GUARD_SCRIPT_REF_RE.search(str(hook_obj.get("command", "")))
-            )
-            if is_exact_obj and matcher_matches:
-                group_modified = True
-                changed = True
+    if isinstance(pre_list, list):
+        for group in pre_list:
+            if not isinstance(group, dict) or not isinstance(group.get("hooks"), list):
+                new_pre_list.append(group)
                 continue
-            if is_exact_obj and not matcher_matches:
-                warnings.append(
-                    f"Hook guard entry under custom matcher '{group.get('matcher')}' in .codex/hooks.json "
-                    "preserved for manual review."
-                )
-            elif is_guard_ref:
-                warnings.append(
-                    "Modified ag-init hook guard entry in .codex/hooks.json preserved for manual review."
-                )
-            new_cmds.append(hook_obj)
 
-        if group_modified:
-            if not new_cmds and set(group.keys()).issubset({"matcher", "hooks"}):
-                # Entire group was ag-init-only and is now empty
-                continue
-            updated_group = dict(group)
-            updated_group["hooks"] = new_cmds
-            new_pre_list.append(updated_group)
+            matcher_matches = group.get("matcher") == MANAGED_HOOK_MATCHER
+            group_modified = False
+            new_cmds: List[Any] = []
+            for hook_obj in group["hooks"]:
+                is_exact_obj = hook_obj == MANAGED_HOOK_OBJECT
+                if is_exact_obj and matcher_matches:
+                    group_modified = True
+                    changed = True
+                    continue
+                if is_exact_obj and not matcher_matches:
+                    warnings.append(
+                        f"Hook guard entry under custom matcher '{group.get('matcher')}' in .codex/hooks.json "
+                        "preserved for manual review."
+                    )
+                new_cmds.append(hook_obj)
+
+            if group_modified:
+                if not new_cmds and set(group.keys()).issubset({"matcher", "hooks"}):
+                    # Entire group was ag-init-only and is now empty
+                    continue
+                updated_group = dict(group)
+                updated_group["hooks"] = new_cmds
+                new_pre_list.append(updated_group)
+            else:
+                new_pre_list.append(group)
+
+    if changed:
+        if new_pre_list:
+            hooks_map["PreToolUse"] = new_pre_list
         else:
-            new_pre_list.append(group)
-
-    if not changed:
-        return existing_text, False, warnings
-
-    if new_pre_list:
-        hooks_map["PreToolUse"] = new_pre_list
+            hooks_map.pop("PreToolUse", None)
+        if not hooks_map:
+            data.pop("hooks", None)
+        result_text = json.dumps(data, indent=2) + "\n"
     else:
-        hooks_map.pop("PreToolUse", None)
-    if not hooks_map:
-        data.pop("hooks", None)
-    return json.dumps(data, indent=2) + "\n", True, warnings
+        result_text = existing_text
+
+    # Inspect ALL surviving hook events (including PostToolUse, Stop, etc.) for references
+    # targeting `.codex/hooks/ag_init_guard.py` before allowing script deletion (Finding #1).
+    remaining = find_guard_script_references(result_text)
+    for event_name, matcher, _cmd in remaining["guard_refs"]:
+        label = f"{event_name} ({matcher})" if matcher else event_name
+        if not any(label in w for w in warnings):
+            warnings.append(
+                f"Surviving hook entry under {label} in .codex/hooks.json still targets "
+                f"`{CODEX_HOOK_SCRIPT_REL}`; guard script preserved."
+            )
+
+    return result_text, changed, warnings
 
 
 def _merge_codex_hooks_json(existing_text: Optional[str]) -> Tuple[str, Optional[str], bool]:

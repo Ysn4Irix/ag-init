@@ -185,6 +185,7 @@ def _add_file_entry(
     owner: str,
     source_package: Optional[str],
     strategy: str,
+    file_mode: Optional[int] = None,
 ) -> PlanEntry:
     target = resolve_safe_path(root, rel_path)
     current_bytes = target.read_bytes() if target.is_file() else None
@@ -219,6 +220,7 @@ def _add_file_entry(
         base_hash=base_hash,
         is_managed=is_managed,
         current_hash=sha256_bytes(current_bytes) if current_bytes is not None else None,
+        file_mode=file_mode if action in ("add", "update", "replace") else None,
     )
     plan.entries.append(entry)
 
@@ -470,6 +472,7 @@ def execute_workspace_operation(
                     owner=spec.id,
                     source_package=spec.id,
                     strategy=strategy,
+                    file_mode=staged.file_modes.get(rel_path),
                 )
             if spec.id == "ag-kit":
                 staged_agents_files = dict(staged.files)
@@ -573,7 +576,7 @@ def execute_workspace_operation(
     if codex_active_or_departing and disabling_codex_hooks:
         hooks_path = resolve_safe_path(root, ".codex/hooks.json")
         if hooks_path.is_file():
-            from ag_init.adapters.codex import _GUARD_SCRIPT_REF_RE, remove_ag_init_hook_entry
+            from ag_init.adapters.codex import find_guard_script_references, remove_ag_init_hook_entry
 
             raw_hooks = hooks_path.read_text(encoding="utf-8", errors="replace")
             if hook_reg_owned:
@@ -625,7 +628,7 @@ def execute_workspace_operation(
             else:
                 # Registration was pre-existing or ambiguous: preserve hooks.json untouched,
                 # keep ag_init_guard.py on disk if referenced, and warn loudly if ambiguous.
-                if _GUARD_SCRIPT_REF_RE.search(raw_hooks):
+                if find_guard_script_references(raw_hooks)["guard_refs"]:
                     preserve_guard_script = True
                     guard_exists = (root / ".codex" / "hooks" / "ag_init_guard.py").is_file()
                     if hook_ownership_ambiguous:
@@ -790,6 +793,21 @@ def execute_workspace_operation(
                     continue
                 w_text = rt_text_cache[w_rel]
                 local_refs = rt_refs_cache[w_rel]
+                # Follow reachable project-local Markdown guides (e.g. sibling guide.md) safely (Finding #4).
+                for target_rel in sorted(local_refs):
+                    if not target_rel.endswith(".md") or target_rel in rt_wrapper_rels or target_rel in current_removed:
+                        continue
+                    if target_rel in planned_text_overrides:
+                        rt_wrapper_rels.add(target_rel)
+                        changed = True
+                        continue
+                    try:
+                        resolved_guide = resolve_safe_path(root, target_rel)
+                    except PathSafetyError:
+                        continue
+                    if resolved_guide.is_file():
+                        rt_wrapper_rels.add(target_rel)
+                        changed = True
                 for cand in current_removed:
                     if cand in w_text or cand in local_refs:
                         lst = rt_refs.setdefault(cand, [])
