@@ -767,13 +767,13 @@ def build_restore_plan(root: Path, backup_id: str) -> ChangePlan:
                 mode_mismatch = False
                 if os.name == "posix" and entry.mode is not None:
                     cur_mode = stat.S_IMODE(target.stat().st_mode)
-                    mode_mismatch = bool(cur_mode & 0o100) != bool(entry.mode & 0o100)
+                    mode_mismatch = cur_mode != stat.S_IMODE(entry.mode)
                 if mode_mismatch:
                     plan.entries.append(
                         PlanEntry(
                             rel_path=entry.rel_path,
                             action="update",
-                            reason=f"Restore executable mode from {backup_id}",
+                            reason=f"Restore file mode from {backup_id}",
                             content=restored_bytes,
                             file_mode=entry.mode,
                         )

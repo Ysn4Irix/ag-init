@@ -358,14 +358,19 @@ def _build_workflow_skill(
 def _token_targets_managed_guard(token: str, *, project_dir: Optional[Path] = None) -> bool:
     """Return True if a command argument token resolves to this project's `.codex/hooks/ag_init_guard.py`.
 
-    Normalizes internal dot segments (e.g. `.codex/hooks/./ag_init_guard.py`) and rejects
-    unrelated paths such as `tools/ag_init_guard.py` or `vendor/.codex/hooks/ag_init_guard.py`.
+    Expands recognized project-root variable prefixes (`$PWD/`, `${PWD}/`) without executing
+    shell code, normalizes internal dot segments (e.g. `.codex/hooks/./ag_init_guard.py`), and
+    rejects unrelated paths such as `tools/ag_init_guard.py` or `vendor/.codex/hooks/ag_init_guard.py`.
     """
     import posixpath
 
     cleaned = token.strip().strip("\"'").replace("\\", "/")
     if not cleaned or cleaned.startswith("-"):
         return False
+    if cleaned.startswith("$PWD/"):
+        cleaned = cleaned[len("$PWD/"):]
+    elif cleaned.startswith("${PWD}/"):
+        cleaned = cleaned[len("${PWD}/"):]
     is_abs = cleaned.startswith("/") or (len(cleaned) >= 2 and cleaned[1] == ":")
     if is_abs:
         if project_dir is None:
@@ -378,6 +383,68 @@ def _token_targets_managed_guard(token: str, *, project_dir: Optional[Path] = No
     return posixpath.normpath(cleaned) == CODEX_HOOK_SCRIPT_REL
 
 
+def _token_is_ambiguous_guard_ref(token: str) -> bool:
+    """Return True if a token uses an unexpanded variable pointing at `ag_init_guard.py`."""
+    cleaned = token.strip().strip("\"'").replace("\\", "/")
+    if not cleaned or cleaned.startswith("-"):
+        return False
+    if cleaned.startswith(("$PWD/", "${PWD}/")):
+        return False
+    return ("$" in cleaned or "`" in cleaned) and cleaned.endswith("/ag_init_guard.py")
+
+
+def _command_invokes_managed_guard(cmd: str, *, project_dir: Optional[Path] = None) -> bool:
+    """Return True only if `cmd` invokes this project's guard as the executed script target.
+
+    Distinguishes `python .codex/hooks/ag_init_guard.py` from another script that merely
+    receives `.codex/hooks/ag_init_guard.py` as an argument (e.g. `python tools/check.py --file ...`).
+    """
+    import posixpath
+    import shlex
+
+    try:
+        tokens = shlex.split(cmd, posix=True)
+    except ValueError:
+        tokens = cmd.split()
+    i = 0
+    while i < len(tokens) and "=" in tokens[i] and not tokens[i].startswith("-"):
+        var_name = tokens[i].split("=", 1)[0]
+        if not var_name.isidentifier():
+            break
+        i += 1
+    if i >= len(tokens):
+        return False
+    head = tokens[i]
+    if _token_targets_managed_guard(head, project_dir=project_dir):
+        return True
+    exe = posixpath.basename(head.replace("\\", "/")).lower()
+    is_python = (
+        exe in ("python", "python3", "python.exe", "python3.exe", "py", "py.exe")
+        or bool(re.match(r"^python3\.\d+(?:\.exe)?$", exe))
+    )
+    if not is_python:
+        return False
+    j = i + 1
+    while j < len(tokens):
+        tok = tokens[j]
+        if tok in ("-c", "-m"):
+            return False
+        if tok == "--":
+            j += 1
+            break
+        if tok.startswith("-"):
+            # Skip simple Python flags; treat `-W`/`-X` as taking a following option argument.
+            if tok in ("-W", "-X"):
+                j += 2
+            else:
+                j += 1
+            continue
+        break
+    if j >= len(tokens):
+        return False
+    return _token_targets_managed_guard(tokens[j], project_dir=project_dir)
+
+
 def find_guard_script_references(
     existing_text: str,
     *,
@@ -385,8 +452,9 @@ def find_guard_script_references(
 ) -> Dict[str, Any]:
     """Parse `.codex/hooks.json` and inspect actual command targets across ALL hook events.
 
-    Normalizes relative paths against `project_dir` so internal dot segments match while
-    unrelated scripts (`tools/ag_init_guard.py`, `vendor/.codex/hooks/ag_init_guard.py`) do not.
+    Normalizes relative paths and `$PWD/`/`${PWD}/` expressions against `project_dir` so
+    internal dot segments and current-dir expansions match, while unrelated scripts
+    (`tools/ag_init_guard.py`, `vendor/.codex/hooks/ag_init_guard.py`) do not.
     """
     import shlex
 
@@ -425,7 +493,11 @@ def find_guard_script_references(
                     tokens = shlex.split(cmd, posix=True)
                 except ValueError:
                     tokens = cmd.split()
-                if any(_token_targets_managed_guard(tok, project_dir=project_dir) for tok in tokens):
+                if any(
+                    _token_targets_managed_guard(tok, project_dir=project_dir)
+                    or _token_is_ambiguous_guard_ref(tok)
+                    for tok in tokens
+                ):
                     guard_refs.append((str(event_name), matcher, cmd))
     return {
         "valid": True,
@@ -548,8 +620,6 @@ def _merge_codex_hooks_json(
     if not isinstance(pre_list, list):
         return existing_text or "", "Existing 'hooks.PreToolUse' is not a list; preserved untouched.", False
 
-    import shlex
-
     already_present = False
     for group in pre_list:
         if isinstance(group, dict) and isinstance(group.get("hooks"), list):
@@ -559,11 +629,7 @@ def _merge_codex_hooks_json(
                     break
                 if isinstance(hook_obj, dict):
                     cmd = str(hook_obj.get("command") or "")
-                    try:
-                        tokens = shlex.split(cmd, posix=True)
-                    except ValueError:
-                        tokens = cmd.split()
-                    if any(_token_targets_managed_guard(tok, project_dir=project_dir) for tok in tokens):
+                    if cmd and _command_invokes_managed_guard(cmd, project_dir=project_dir):
                         already_present = True
                         break
         if already_present:

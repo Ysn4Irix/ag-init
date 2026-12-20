@@ -1123,22 +1123,47 @@ def execute_workspace_operation(
 
 
 def _resolve_local_markdown_refs(wrapper_rel: str, text: str) -> set[str]:
-    """Return normalized workspace-relative targets referenced by local Markdown links in text."""
+    """Return normalized workspace-relative targets referenced by local Markdown links in text.
+
+    Uses CommonMark parsing via `markdown-it-py` so plain, anchored, titled, and reference-style
+    links resolve identically, while also supporting backticked relative `./` and `../` paths.
+    """
     import posixpath
     import re
+    from urllib.parse import urlsplit
+
+    from markdown_it import MarkdownIt
 
     refs: set[str] = set()
     wrapper_dir = posixpath.dirname(wrapper_rel)
-    for raw_target in re.findall(r"\[[^\]]*\]\(([^)#?\s]+)(?:[?#][^)]*)?\)", text):
-        if raw_target.startswith("/") or re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", raw_target):
-            continue
-        joined = posixpath.normpath(f"{wrapper_dir}/{raw_target}" if wrapper_dir else raw_target)
+
+    def _add_candidate(raw_target: str) -> None:
+        if not raw_target:
+            return
+        parsed = urlsplit(raw_target)
+        if parsed.scheme or parsed.netloc:
+            return
+        rel_part = parsed.path
+        if not rel_part or rel_part.startswith("/"):
+            return
+        joined = posixpath.normpath(f"{wrapper_dir}/{rel_part}" if wrapper_dir else rel_part)
         if joined and joined != "." and not joined.startswith("../") and joined != "..":
             refs.add(joined)
+
+    def _walk_tokens(tokens: Sequence[Any]) -> None:
+        for tok in tokens:
+            if tok.type == "link_open":
+                href = tok.attrGet("href")
+                if isinstance(href, str):
+                    _add_candidate(href)
+            if tok.children:
+                _walk_tokens(tok.children)
+
+    md = MarkdownIt("commonmark")
+    _walk_tokens(md.parse(text))
+
     for raw_bt in re.findall(r"`(\.\.?/[^`\s?#]+)`", text):
-        joined = posixpath.normpath(f"{wrapper_dir}/{raw_bt}" if wrapper_dir else raw_bt)
-        if joined and joined != "." and not joined.startswith("../") and joined != "..":
-            refs.add(joined)
+        _add_candidate(raw_bt)
     return refs
 
 
