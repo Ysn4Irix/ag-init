@@ -355,42 +355,117 @@ def _build_workflow_skill(
     return "\n".join(skill_md_lines), openai_yaml
 
 
-def _token_targets_managed_guard(token: str, *, project_dir: Optional[Path] = None) -> bool:
-    """Return True if a command argument token resolves to this project's `.codex/hooks/ag_init_guard.py`.
+def _apply_cwd_change(
+    cur_rel: str,
+    cur_ambiguous: bool,
+    cur_external: bool,
+    raw_dir: str,
+    *,
+    project_dir: Optional[Path] = None,
+) -> Tuple[str, bool, bool]:
+    """Apply a launcher directory change (`-C` / `--chdir` / `--directory`) statically."""
+    import posixpath
 
-    Expands recognized project-root variable prefixes (`$PWD/`, `${PWD}/`) without executing
-    shell code, normalizes internal dot segments (e.g. `.codex/hooks/./ag_init_guard.py`), and
-    rejects unrelated paths such as `tools/ag_init_guard.py` or `vendor/.codex/hooks/ag_init_guard.py`.
-    """
+    cleaned = raw_dir.strip().strip("\"'").replace("\\", "/")
+    if not cleaned or cleaned == ".":
+        return cur_rel, cur_ambiguous, cur_external
+    if cleaned in ("$PWD", "${PWD}"):
+        return "", False, False
+    if cleaned.startswith("$PWD/"):
+        norm = posixpath.normpath(cleaned[len("$PWD/"):])
+        if norm == ".":
+            return "", False, False
+        if norm == ".." or norm.startswith("../"):
+            return "", False, True
+        return norm, False, False
+    if cleaned.startswith("${PWD}/"):
+        norm = posixpath.normpath(cleaned[len("${PWD}/"):])
+        if norm == ".":
+            return "", False, False
+        if norm == ".." or norm.startswith("../"):
+            return "", False, True
+        return norm, False, False
+    if "$" in cleaned or "`" in cleaned:
+        return "", True, False
+    is_abs = cleaned.startswith("/") or (len(cleaned) >= 2 and cleaned[1] == ":")
+    if is_abs:
+        if project_dir is None:
+            return "", False, True
+        try:
+            rel = Path(cleaned).resolve().relative_to(project_dir.resolve()).as_posix()
+        except (ValueError, OSError):
+            return "", False, True
+        norm = posixpath.normpath(rel)
+        return ("" if norm == "." else norm), False, False
+    if cur_ambiguous:
+        return "", True, False
+    if cur_external:
+        return cur_rel, False, True
+    joined = posixpath.normpath(f"{cur_rel}/{cleaned}" if cur_rel and cur_rel != "." else cleaned)
+    if joined == ".":
+        return "", False, False
+    if joined == ".." or joined.startswith("../"):
+        return "", False, True
+    return joined, False, False
+
+
+def _resolve_guard_target(
+    token: str,
+    *,
+    project_dir: Optional[Path] = None,
+    cwd_rel: str = "",
+    cwd_ambiguous: bool = False,
+    cwd_external: bool = False,
+) -> str:
+    """Classify a token as `'managed'`, `'ambiguous'`, or `'other'` relative to effective cwd."""
     import posixpath
 
     cleaned = token.strip().strip("\"'").replace("\\", "/")
     if not cleaned or cleaned.startswith("-"):
-        return False
+        return "other"
+
+    base_rel = cwd_rel
+    base_ambiguous = cwd_ambiguous
+    base_external = cwd_external
+
     if cleaned.startswith("$PWD/"):
         cleaned = cleaned[len("$PWD/"):]
+        base_rel, base_ambiguous, base_external = "", False, False
     elif cleaned.startswith("${PWD}/"):
         cleaned = cleaned[len("${PWD}/"):]
+        base_rel, base_ambiguous, base_external = "", False, False
+
+    has_var = "$" in cleaned or "`" in cleaned
     is_abs = cleaned.startswith("/") or (len(cleaned) >= 2 and cleaned[1] == ":")
     if is_abs:
+        if has_var:
+            return "ambiguous" if (cleaned.endswith("/ag_init_guard.py") or cleaned == "ag_init_guard.py") else "other"
         if project_dir is None:
-            return False
+            return "other"
         try:
             rel = Path(cleaned).resolve().relative_to(project_dir.resolve()).as_posix()
         except (ValueError, OSError):
-            return False
-        return posixpath.normpath(rel) == CODEX_HOOK_SCRIPT_REL
-    return posixpath.normpath(cleaned) == CODEX_HOOK_SCRIPT_REL
+            return "other"
+        return "managed" if posixpath.normpath(rel) == CODEX_HOOK_SCRIPT_REL else "other"
+
+    if has_var:
+        return "ambiguous" if (cleaned.endswith("/ag_init_guard.py") or cleaned == "ag_init_guard.py") else "other"
+    if base_ambiguous:
+        return "ambiguous" if posixpath.basename(cleaned) == "ag_init_guard.py" else "other"
+    if base_external:
+        return "other"
+    joined = posixpath.normpath(f"{base_rel}/{cleaned}" if base_rel and base_rel != "." else cleaned)
+    return "managed" if joined == CODEX_HOOK_SCRIPT_REL else "other"
+
+
+def _token_targets_managed_guard(token: str, *, project_dir: Optional[Path] = None) -> bool:
+    """Return True if a command argument token resolves to this project's `.codex/hooks/ag_init_guard.py`."""
+    return _resolve_guard_target(token, project_dir=project_dir) == "managed"
 
 
 def _token_is_ambiguous_guard_ref(token: str) -> bool:
     """Return True if a token uses an unexpanded variable pointing at `ag_init_guard.py`."""
-    cleaned = token.strip().strip("\"'").replace("\\", "/")
-    if not cleaned or cleaned.startswith("-"):
-        return False
-    if cleaned.startswith(("$PWD/", "${PWD}/")):
-        return False
-    return ("$" in cleaned or "`" in cleaned) and cleaned.endswith("/ag_init_guard.py")
+    return _resolve_guard_target(token) == "ambiguous"
 
 
 def _extract_token_path_candidates(token: str) -> List[str]:
@@ -405,12 +480,11 @@ def _extract_token_path_candidates(token: str) -> List[str]:
     return [token]
 
 
-def _command_invokes_managed_guard(cmd: str, *, project_dir: Optional[Path] = None) -> bool:
-    """Return True only if `cmd` invokes this project's guard as the executed script target.
+def _parse_hook_command(cmd: str, *, project_dir: Optional[Path] = None) -> Dict[str, Any]:
+    """Parse one hook command once, tracking launcher working-directory changes statically.
 
-    Unwraps common launchers (`env`, `uv run`) without executing them, and distinguishes
-    `python .codex/hooks/ag_init_guard.py` from another script that merely receives
-    `.codex/hooks/ag_init_guard.py` as an argument (e.g. `python tools/check.py --file ...`).
+    Handles `env -C/--chdir` and `uv --directory` / `uv run --directory` (keeping `uv --project`
+    distinct from `--directory`), both separated and attached `=` forms, without executing commands.
     """
     import posixpath
     import shlex
@@ -420,16 +494,18 @@ def _command_invokes_managed_guard(cmd: str, *, project_dir: Optional[Path] = No
     except ValueError:
         tokens = cmd.split()
 
+    cwd_rel = ""
+    cwd_ambiguous = False
+    cwd_external = False
     i = 0
     while i < len(tokens):
-        # Skip leading environment assignments (e.g. FOO=bar)
         while i < len(tokens) and "=" in tokens[i] and not tokens[i].startswith("-"):
             var_name = tokens[i].split("=", 1)[0]
             if not var_name.isidentifier():
                 break
             i += 1
         if i >= len(tokens):
-            return False
+            break
         head = tokens[i]
         exe = posixpath.basename(head.replace("\\", "/")).lower()
         if exe in ("env", "env.exe"):
@@ -439,7 +515,25 @@ def _command_invokes_managed_guard(cmd: str, *, project_dir: Optional[Path] = No
                 if tok == "--":
                     i += 1
                     break
-                if tok in ("-u", "-C", "--unset", "--chdir"):
+                if tok in ("-C", "--chdir") and i + 1 < len(tokens):
+                    cwd_rel, cwd_ambiguous, cwd_external = _apply_cwd_change(
+                        cwd_rel, cwd_ambiguous, cwd_external, tokens[i + 1], project_dir=project_dir
+                    )
+                    i += 2
+                    continue
+                if tok.startswith("--chdir="):
+                    cwd_rel, cwd_ambiguous, cwd_external = _apply_cwd_change(
+                        cwd_rel, cwd_ambiguous, cwd_external, tok.split("=", 1)[1], project_dir=project_dir
+                    )
+                    i += 1
+                    continue
+                if tok.startswith("-C") and len(tok) > 2:
+                    cwd_rel, cwd_ambiguous, cwd_external = _apply_cwd_change(
+                        cwd_rel, cwd_ambiguous, cwd_external, tok[2:], project_dir=project_dir
+                    )
+                    i += 1
+                    continue
+                if tok in ("-u", "--unset") and i + 1 < len(tokens):
                     i += 2
                     continue
                 if tok.startswith("-"):
@@ -449,29 +543,54 @@ def _command_invokes_managed_guard(cmd: str, *, project_dir: Optional[Path] = No
             continue
         if exe in ("uv", "uv.exe"):
             j = i + 1
+            pending_cwd = (cwd_rel, cwd_ambiguous, cwd_external)
             while j < len(tokens) and tokens[j].startswith("-"):
-                if tokens[j] in ("--directory", "--project", "--cache-dir", "--config-file"):
+                tok = tokens[j]
+                if tok == "--directory" and j + 1 < len(tokens):
+                    pending_cwd = _apply_cwd_change(*pending_cwd, tokens[j + 1], project_dir=project_dir)
                     j += 2
-                else:
+                    continue
+                if tok.startswith("--directory="):
+                    pending_cwd = _apply_cwd_change(*pending_cwd, tok.split("=", 1)[1], project_dir=project_dir)
                     j += 1
+                    continue
+                if tok in ("--project", "--cache-dir", "--config-file") and j + 1 < len(tokens):
+                    j += 2
+                    continue
+                j += 1
             if j < len(tokens) and tokens[j] == "run":
+                cwd_rel, cwd_ambiguous, cwd_external = pending_cwd
                 j += 1
                 while j < len(tokens):
                     tok = tokens[j]
                     if tok == "--":
                         j += 1
                         break
-                    if tok in (
-                        "--with",
-                        "--with-editable",
-                        "--with-requirements",
-                        "--project",
-                        "--directory",
-                        "--python",
-                        "--extra",
-                        "--group",
-                        "--package",
-                        "--env-file",
+                    if tok == "--directory" and j + 1 < len(tokens):
+                        cwd_rel, cwd_ambiguous, cwd_external = _apply_cwd_change(
+                            cwd_rel, cwd_ambiguous, cwd_external, tokens[j + 1], project_dir=project_dir
+                        )
+                        j += 2
+                        continue
+                    if tok.startswith("--directory="):
+                        cwd_rel, cwd_ambiguous, cwd_external = _apply_cwd_change(
+                            cwd_rel, cwd_ambiguous, cwd_external, tok.split("=", 1)[1], project_dir=project_dir
+                        )
+                        j += 1
+                        continue
+                    if (
+                        tok in (
+                            "--with",
+                            "--with-editable",
+                            "--with-requirements",
+                            "--project",
+                            "--python",
+                            "--extra",
+                            "--group",
+                            "--package",
+                            "--env-file",
+                        )
+                        and j + 1 < len(tokens)
                     ):
                         j += 2
                         continue
@@ -483,37 +602,75 @@ def _command_invokes_managed_guard(cmd: str, *, project_dir: Optional[Path] = No
                 continue
         break
 
-    if i >= len(tokens):
-        return False
-    head = tokens[i]
-    if _token_targets_managed_guard(head, project_dir=project_dir):
-        return True
-    exe = posixpath.basename(head.replace("\\", "/")).lower()
-    is_python = (
-        exe in ("python", "python3", "python.exe", "python3.exe", "py", "py.exe")
-        or bool(re.match(r"^python3\.\d+(?:\.exe)?$", exe))
-    )
-    if not is_python:
-        return False
-    j = i + 1
-    while j < len(tokens):
-        tok = tokens[j]
-        if tok in ("-c", "-m"):
-            return False
-        if tok == "--":
-            j += 1
-            break
-        if tok.startswith("-"):
-            # Skip simple Python flags; treat `-W`/`-X` as taking a following option argument.
-            if tok in ("-W", "-X"):
-                j += 2
-            else:
-                j += 1
-            continue
-        break
-    if j >= len(tokens):
-        return False
-    return _token_targets_managed_guard(tokens[j], project_dir=project_dir)
+    remaining_tokens = tokens[i:]
+    references_managed = False
+    references_ambiguous = False
+    for tok in remaining_tokens:
+        for cand in _extract_token_path_candidates(tok):
+            status = _resolve_guard_target(
+                cand,
+                project_dir=project_dir,
+                cwd_rel=cwd_rel,
+                cwd_ambiguous=cwd_ambiguous,
+                cwd_external=cwd_external,
+            )
+            if status == "managed":
+                references_managed = True
+            elif status == "ambiguous":
+                references_ambiguous = True
+
+    invokes_status = "other"
+    if remaining_tokens:
+        head = remaining_tokens[0]
+        direct_status = _resolve_guard_target(
+            head,
+            project_dir=project_dir,
+            cwd_rel=cwd_rel,
+            cwd_ambiguous=cwd_ambiguous,
+            cwd_external=cwd_external,
+        )
+        if direct_status in ("managed", "ambiguous"):
+            invokes_status = direct_status
+        else:
+            exe = posixpath.basename(head.replace("\\", "/")).lower()
+            is_python = (
+                exe in ("python", "python3", "python.exe", "python3.exe", "py", "py.exe")
+                or bool(re.match(r"^python3\.\d+(?:\.exe)?$", exe))
+            )
+            if is_python:
+                j = 1
+                while j < len(remaining_tokens):
+                    tok = remaining_tokens[j]
+                    if tok in ("-c", "-m"):
+                        j = len(remaining_tokens)
+                        break
+                    if tok == "--":
+                        j += 1
+                        break
+                    if tok.startswith("-"):
+                        j += 2 if tok in ("-W", "-X") else 1
+                        continue
+                    break
+                if j < len(remaining_tokens):
+                    invokes_status = _resolve_guard_target(
+                        remaining_tokens[j],
+                        project_dir=project_dir,
+                        cwd_rel=cwd_rel,
+                        cwd_ambiguous=cwd_ambiguous,
+                        cwd_external=cwd_external,
+                    )
+
+    return {
+        "invokes_managed": invokes_status == "managed",
+        "invokes_ambiguous": invokes_status == "ambiguous",
+        "references_managed": references_managed,
+        "references_ambiguous": references_ambiguous and not references_managed,
+    }
+
+
+def _command_invokes_managed_guard(cmd: str, *, project_dir: Optional[Path] = None) -> bool:
+    """Return True only if `cmd` invokes this project's guard as the executed script target."""
+    return bool(_parse_hook_command(cmd, project_dir=project_dir)["invokes_managed"])
 
 
 def find_guard_script_references(
@@ -523,12 +680,10 @@ def find_guard_script_references(
 ) -> Dict[str, Any]:
     """Parse `.codex/hooks.json` and inspect actual command targets across ALL hook events.
 
-    Normalizes relative paths and `$PWD/`/`${PWD}/` expressions against `project_dir`,
-    inspects attached `--opt=value` option values as dependencies, and separates confirmed
-    local targets (`guard_refs`) from unresolved variable references (`ambiguous_refs`).
+    Applies launcher working-directory changes (`env -C`, `uv run --directory`), inspects
+    attached `--opt=value` option values as dependencies, and separates confirmed local
+    targets (`guard_refs`) from unresolved variable references (`ambiguous_refs`).
     """
-    import shlex
-
     try:
         data = json.loads(existing_text)
     except (json.JSONDecodeError, TypeError):
@@ -576,16 +731,10 @@ def find_guard_script_references(
                 cmd = str(hook_obj.get("command") or "")
                 if not cmd:
                     continue
-                try:
-                    tokens = shlex.split(cmd, posix=True)
-                except ValueError:
-                    tokens = cmd.split()
-                candidates: List[str] = []
-                for tok in tokens:
-                    candidates.extend(_extract_token_path_candidates(tok))
-                if any(_token_targets_managed_guard(cand, project_dir=project_dir) for cand in candidates):
+                parsed = _parse_hook_command(cmd, project_dir=project_dir)
+                if parsed["references_managed"]:
                     guard_refs.append((str(event_name), matcher, cmd))
-                elif any(_token_is_ambiguous_guard_ref(cand) for cand in candidates):
+                elif parsed["references_ambiguous"]:
                     ambiguous_refs.append((str(event_name), matcher, cmd))
     return {
         "valid": True,
