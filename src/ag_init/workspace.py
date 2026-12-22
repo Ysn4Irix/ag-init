@@ -645,7 +645,8 @@ def execute_workspace_operation(
             else:
                 # Registration was pre-existing or ambiguous: preserve hooks.json untouched,
                 # keep ag_init_guard.py on disk if referenced, and warn loudly if ambiguous.
-                if find_guard_script_references(raw_hooks, project_dir=root)["guard_refs"]:
+                _ref_info = find_guard_script_references(raw_hooks, project_dir=root)
+                if _ref_info["guard_refs"] or _ref_info["ambiguous_refs"]:
                     preserve_guard_script = True
                     guard_exists = (root / ".codex" / "hooks" / "ag_init_guard.py").is_file()
                     if hook_ownership_ambiguous:
@@ -1122,48 +1123,59 @@ def execute_workspace_operation(
     )
 
 
+_MARKDOWN_PARSER: Any = None
+
+
+def _get_markdown_parser() -> Any:
+    global _MARKDOWN_PARSER
+    if _MARKDOWN_PARSER is None:
+        from markdown_it import MarkdownIt
+
+        _MARKDOWN_PARSER = MarkdownIt("commonmark")
+    return _MARKDOWN_PARSER
+
+
 def _resolve_local_markdown_refs(wrapper_rel: str, text: str) -> set[str]:
     """Return normalized workspace-relative targets referenced by local Markdown links in text.
 
-    Uses CommonMark parsing via `markdown-it-py` so plain, anchored, titled, and reference-style
-    links resolve identically, while also supporting backticked relative `./` and `../` paths.
+    Reuses a cached CommonMark `markdown-it-py` parser with a fast-skip guard, decodes
+    percent-encoded URL paths exactly once for Markdown links (preserving literal backticked
+    filesystem paths), and enforces workspace containment.
     """
     import posixpath
     import re
-    from urllib.parse import urlsplit
-
-    from markdown_it import MarkdownIt
+    from urllib.parse import unquote, urlsplit
 
     refs: set[str] = set()
     wrapper_dir = posixpath.dirname(wrapper_rel)
 
-    def _add_candidate(raw_target: str) -> None:
+    def _add_candidate(raw_target: str, *, decode_percent: bool = False) -> None:
         if not raw_target:
             return
         parsed = urlsplit(raw_target)
         if parsed.scheme or parsed.netloc:
             return
-        rel_part = parsed.path
-        if not rel_part or rel_part.startswith("/"):
+        rel_part = unquote(parsed.path) if decode_percent else parsed.path
+        if "\x00" in rel_part or not rel_part or rel_part.startswith("/"):
             return
         joined = posixpath.normpath(f"{wrapper_dir}/{rel_part}" if wrapper_dir else rel_part)
         if joined and joined != "." and not joined.startswith("../") and joined != "..":
             refs.add(joined)
 
-    def _walk_tokens(tokens: Sequence[Any]) -> None:
-        for tok in tokens:
-            if tok.type == "link_open":
-                href = tok.attrGet("href")
-                if isinstance(href, str):
-                    _add_candidate(href)
-            if tok.children:
-                _walk_tokens(tok.children)
+    if "](" in text or "][" in text or "]:" in text:
+        def _walk_tokens(tokens: Sequence[Any]) -> None:
+            for tok in tokens:
+                if tok.type == "link_open":
+                    href = tok.attrGet("href")
+                    if isinstance(href, str):
+                        _add_candidate(href, decode_percent=True)
+                if tok.children:
+                    _walk_tokens(tok.children)
 
-    md = MarkdownIt("commonmark")
-    _walk_tokens(md.parse(text))
+        _walk_tokens(_get_markdown_parser().parse(text))
 
     for raw_bt in re.findall(r"`(\.\.?/[^`\s?#]+)`", text):
-        _add_candidate(raw_bt)
+        _add_candidate(raw_bt, decode_percent=False)
     return refs
 
 

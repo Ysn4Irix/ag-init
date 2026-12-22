@@ -393,11 +393,24 @@ def _token_is_ambiguous_guard_ref(token: str) -> bool:
     return ("$" in cleaned or "`" in cleaned) and cleaned.endswith("/ag_init_guard.py")
 
 
+def _extract_token_path_candidates(token: str) -> List[str]:
+    """Return path-like candidates from a CLI token, including attached `--opt=value` values."""
+    if not token:
+        return []
+    if token.startswith("-"):
+        if "=" in token:
+            val = token.split("=", 1)[1]
+            return [val] if val else []
+        return []
+    return [token]
+
+
 def _command_invokes_managed_guard(cmd: str, *, project_dir: Optional[Path] = None) -> bool:
     """Return True only if `cmd` invokes this project's guard as the executed script target.
 
-    Distinguishes `python .codex/hooks/ag_init_guard.py` from another script that merely
-    receives `.codex/hooks/ag_init_guard.py` as an argument (e.g. `python tools/check.py --file ...`).
+    Unwraps common launchers (`env`, `uv run`) without executing them, and distinguishes
+    `python .codex/hooks/ag_init_guard.py` from another script that merely receives
+    `.codex/hooks/ag_init_guard.py` as an argument (e.g. `python tools/check.py --file ...`).
     """
     import posixpath
     import shlex
@@ -406,12 +419,70 @@ def _command_invokes_managed_guard(cmd: str, *, project_dir: Optional[Path] = No
         tokens = shlex.split(cmd, posix=True)
     except ValueError:
         tokens = cmd.split()
+
     i = 0
-    while i < len(tokens) and "=" in tokens[i] and not tokens[i].startswith("-"):
-        var_name = tokens[i].split("=", 1)[0]
-        if not var_name.isidentifier():
-            break
-        i += 1
+    while i < len(tokens):
+        # Skip leading environment assignments (e.g. FOO=bar)
+        while i < len(tokens) and "=" in tokens[i] and not tokens[i].startswith("-"):
+            var_name = tokens[i].split("=", 1)[0]
+            if not var_name.isidentifier():
+                break
+            i += 1
+        if i >= len(tokens):
+            return False
+        head = tokens[i]
+        exe = posixpath.basename(head.replace("\\", "/")).lower()
+        if exe in ("env", "env.exe"):
+            i += 1
+            while i < len(tokens):
+                tok = tokens[i]
+                if tok == "--":
+                    i += 1
+                    break
+                if tok in ("-u", "-C", "--unset", "--chdir"):
+                    i += 2
+                    continue
+                if tok.startswith("-"):
+                    i += 1
+                    continue
+                break
+            continue
+        if exe in ("uv", "uv.exe"):
+            j = i + 1
+            while j < len(tokens) and tokens[j].startswith("-"):
+                if tokens[j] in ("--directory", "--project", "--cache-dir", "--config-file"):
+                    j += 2
+                else:
+                    j += 1
+            if j < len(tokens) and tokens[j] == "run":
+                j += 1
+                while j < len(tokens):
+                    tok = tokens[j]
+                    if tok == "--":
+                        j += 1
+                        break
+                    if tok in (
+                        "--with",
+                        "--with-editable",
+                        "--with-requirements",
+                        "--project",
+                        "--directory",
+                        "--python",
+                        "--extra",
+                        "--group",
+                        "--package",
+                        "--env-file",
+                    ):
+                        j += 2
+                        continue
+                    if tok.startswith("-"):
+                        j += 1
+                        continue
+                    break
+                i = j
+                continue
+        break
+
     if i >= len(tokens):
         return False
     head = tokens[i]
@@ -452,23 +523,39 @@ def find_guard_script_references(
 ) -> Dict[str, Any]:
     """Parse `.codex/hooks.json` and inspect actual command targets across ALL hook events.
 
-    Normalizes relative paths and `$PWD/`/`${PWD}/` expressions against `project_dir` so
-    internal dot segments and current-dir expansions match, while unrelated scripts
-    (`tools/ag_init_guard.py`, `vendor/.codex/hooks/ag_init_guard.py`) do not.
+    Normalizes relative paths and `$PWD/`/`${PWD}/` expressions against `project_dir`,
+    inspects attached `--opt=value` option values as dependencies, and separates confirmed
+    local targets (`guard_refs`) from unresolved variable references (`ambiguous_refs`).
     """
     import shlex
 
     try:
         data = json.loads(existing_text)
     except (json.JSONDecodeError, TypeError):
-        return {"valid": False, "has_managed_pre_tool_use": False, "guard_refs": []}
+        return {
+            "valid": False,
+            "has_managed_pre_tool_use": False,
+            "guard_refs": [],
+            "ambiguous_refs": [],
+        }
     if not isinstance(data, dict):
-        return {"valid": False, "has_managed_pre_tool_use": False, "guard_refs": []}
+        return {
+            "valid": False,
+            "has_managed_pre_tool_use": False,
+            "guard_refs": [],
+            "ambiguous_refs": [],
+        }
     hooks_map = data.get("hooks")
     if not isinstance(hooks_map, dict):
-        return {"valid": True, "has_managed_pre_tool_use": False, "guard_refs": []}
+        return {
+            "valid": True,
+            "has_managed_pre_tool_use": False,
+            "guard_refs": [],
+            "ambiguous_refs": [],
+        }
 
     guard_refs: List[Tuple[str, Any, str]] = []
+    ambiguous_refs: List[Tuple[str, Any, str]] = []
     has_managed_pre_tool_use = False
     for event_name, groups in hooks_map.items():
         if not isinstance(groups, list):
@@ -493,16 +580,18 @@ def find_guard_script_references(
                     tokens = shlex.split(cmd, posix=True)
                 except ValueError:
                     tokens = cmd.split()
-                if any(
-                    _token_targets_managed_guard(tok, project_dir=project_dir)
-                    or _token_is_ambiguous_guard_ref(tok)
-                    for tok in tokens
-                ):
+                candidates: List[str] = []
+                for tok in tokens:
+                    candidates.extend(_extract_token_path_candidates(tok))
+                if any(_token_targets_managed_guard(cand, project_dir=project_dir) for cand in candidates):
                     guard_refs.append((str(event_name), matcher, cmd))
+                elif any(_token_is_ambiguous_guard_ref(cand) for cand in candidates):
+                    ambiguous_refs.append((str(event_name), matcher, cmd))
     return {
         "valid": True,
         "has_managed_pre_tool_use": has_managed_pre_tool_use,
         "guard_refs": guard_refs,
+        "ambiguous_refs": ambiguous_refs,
     }
 
 
@@ -585,6 +674,13 @@ def remove_ag_init_hook_entry(
             warnings.append(
                 f"Surviving hook entry under {label} in .codex/hooks.json still targets "
                 f"`{CODEX_HOOK_SCRIPT_REL}`; guard script preserved."
+            )
+    for event_name, matcher, _cmd in remaining["ambiguous_refs"]:
+        label = f"{event_name} ({matcher})" if matcher else event_name
+        if not any(label in w for w in warnings):
+            warnings.append(
+                f"Surviving hook entry under {label} in .codex/hooks.json has an unresolved variable "
+                "reference to `ag_init_guard.py`; guard script preserved conservatively."
             )
 
     return result_text, changed, warnings

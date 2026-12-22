@@ -420,6 +420,19 @@ def run_doctor(project_dir: Path) -> Dict[str, Any]:
                             ),
                         )
                     )
+            elif hooks_refs["valid"] and hooks_refs.get("ambiguous_refs"):
+                findings.append(
+                    DoctorFinding(
+                        severity="info",
+                        code="ambiguous_codex_hook_ref",
+                        message=(
+                            "Codex `.codex/hooks.json` contains an unresolved variable reference to "
+                            "`ag_init_guard.py`; target could not be verified statically."
+                        ),
+                        path=".codex/hooks.json",
+                        fix="Confirm the referenced script path exists if you rely on that hook.",
+                    )
+                )
 
     if cfg and "codex" in cfg.runtimes and cfg.codex_hooks:
         if not codex_hooks.is_file():
