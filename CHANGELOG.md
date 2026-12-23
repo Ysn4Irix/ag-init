@@ -2,7 +2,7 @@
 
 All notable changes to `ag-init` are documented in this file.
 
-## Unreleased
+## 0.7.0 - 2026-12-23
 
 ### Added
 - Opt-in T3 Code project integration (`--t3code` / `--no-t3code`) with additive, collision-safe root `t3.json` action merges (`Doctor`, plus `Review status` and `Review history` when reviews are enabled).
