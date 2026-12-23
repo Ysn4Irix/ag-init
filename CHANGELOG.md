@@ -2,6 +2,11 @@
 
 All notable changes to `ag-init` are documented in this file.
 
+## 0.7.1 - 2026-12-23
+
+### Changed
+- Updated `README.md` with installation instructions, T3 Code and review engine documentation, personal defaults precedence, and the complete `0.7.x` command/option/exit-code reference.
+
 ## 0.7.0 - 2026-12-23
 
 ### Added
