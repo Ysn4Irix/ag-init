@@ -1,0 +1,1415 @@
+"""Shared offline-safe review engine for T3 Code and native Antigravity/Codex modes.
+
+All review artifacts live locally inside Git-ignored `.ag-review/`.
+Status is derived strictly in code from bound, validated reviewer output and current Git state.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import time
+import uuid
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
+
+from ag_init.config import ProjectConfig, ReviewConfig, load_project_config
+from ag_init.fs_ops import (
+    EXIT_CONFLICT,
+    EXIT_ERROR,
+    EXIT_OK,
+    EXIT_VALIDATION,
+    PathSafetyError,
+    atomic_write_text,
+    resolve_safe_path,
+    sha256_bytes,
+)
+
+REVIEW_DIR_NAME = ".ag-review"
+REVIEW_STATE_REL = f"{REVIEW_DIR_NAME}/state.json"
+REVIEW_LOCKS_DIR_REL = f"{REVIEW_DIR_NAME}/locks"
+EXCLUDED_STATUS_PREFIXES = (".ag-review/", ".ag-init-backups/", ".ag-kit-backups/")
+
+VALID_VERDICTS = ("APPROVED", "CHANGES_REQUESTED", "BLOCKED")
+VALID_DERIVED_STATUSES = ("APPROVED", "CHANGES_REQUESTED", "BLOCKED", "UNREVIEWED")
+VALID_SEVERITIES = ("critical", "high", "medium", "low", "info")
+VALID_CATEGORIES = ("regression", "pre_existing")
+VALID_FINDING_STATUSES = ("open", "fixed", "regressed", "unverified")
+VALID_FOLLOWUP_STATUSES = ("fixed", "still_open", "regressed", "unverified")
+VALID_SOURCE_MODES = ("t3code", "native")
+
+DEFAULT_LOCK_STALE_SECONDS = 300.0
+DEFAULT_PENDING_EXPIRY_SECONDS = 1800.0
+DEFAULT_CODEX_TIMEOUT_SECONDS = 300.0
+
+_REDACT_PATTERNS = [
+    (re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----)", re.DOTALL), "[REDACTED_PRIVATE_KEY]"),
+    (re.compile(r"\b(sk-[A-Za-z0-9_-]{12,})\b"), "[REDACTED_TOKEN]"),
+    (re.compile(r"\b(gh[pousr]_[A-Za-z0-9]{20,})\b"), "[REDACTED_TOKEN]"),
+    (re.compile(r"\b(github_pat_[A-Za-z0-9_]{20,})\b"), "[REDACTED_TOKEN]"),
+    (re.compile(r"\b(AKIA[0-9A-Z]{16})\b"), "[REDACTED_AWS_KEY]"),
+    (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)((?:api[_-]?key|secret|password|passwd|access[_-]?token)\s*[:=]\s*['\"]?)([^\s'\",;]{6,})"), r"\1[REDACTED]"),
+]
+
+
+class ReviewError(ValueError):
+    """Raised when review state, paths, schema, or locks are invalid."""
+
+
+def redact_secrets(text: str) -> str:
+    """Redact common credential/token patterns before persisting review artifacts."""
+    cleaned = text
+    for pattern, repl in _REDACT_PATTERNS:
+        cleaned = pattern.sub(repl, cleaned)
+    return cleaned
+
+
+def _redact_obj(value: Any) -> Any:
+    if isinstance(value, str):
+        return redact_secrets(value)
+    if isinstance(value, list):
+        return [_redact_obj(v) for v in value]
+    if isinstance(value, dict):
+        return {str(k): _redact_obj(v) for k, v in value.items()}
+    return value
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _parse_iso(ts: Optional[str]) -> Optional[float]:
+    if not ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def _run_git(project_dir: Path, args: Sequence[str], *, text: bool = False) -> Tuple[int, Any, str]:
+    try:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=str(project_dir),
+            capture_output=True,
+            text=text,
+            encoding="utf-8" if text else None,
+            errors="replace" if text else None,
+            timeout=30,
+        )
+        stderr = proc.stderr if text else proc.stderr.decode("utf-8", errors="replace")
+        return proc.returncode, proc.stdout, stderr
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 1, "" if text else b"", str(exc)
+
+
+def get_review_template_path(rel_name: str) -> Path:
+    return Path(__file__).resolve().parent / "templates" / "review" / rel_name
+
+
+def _validate_safe_rel_artifact_path(raw_path: str) -> str:
+    """Validate untrusted relative paths proposed by a reviewer (reject traversal/abs/NUL)."""
+    if not raw_path or "\x00" in raw_path:
+        raise ReviewError(f"Unsafe proposed artifact path: {raw_path!r}")
+    normalized = raw_path.replace("\\", "/")
+    if normalized.startswith("/") or (len(normalized) >= 2 and normalized[1] == ":" and normalized[0].isalpha()):
+        raise ReviewError(f"Absolute proposed artifact path rejected: {raw_path!r}")
+    parts = normalized.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        raise ReviewError(f"Invalid or traversing proposed artifact path rejected: {raw_path!r}")
+    return "/".join(parts)
+
+
+@dataclass
+class WorkspaceSnapshot:
+    repo_root: str
+    worktree_dir: str
+    worktree_id: str
+    branch: str
+    head_commit: str
+    base_ref: str
+    unborn: bool
+    dirty: bool
+    changed_files: List[str]
+    staged_files: List[str]
+    unstaged_files: List[str]
+    untracked_files: List[str]
+    fingerprint: str
+    diff_summary: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+def _is_excluded_rel(rel_path: str) -> bool:
+    norm = rel_path.replace("\\", "/")
+    return any(norm == p.rstrip("/") or norm.startswith(p) for p in EXCLUDED_STATUS_PREFIXES)
+
+
+def compute_workspace_snapshot(
+    project_dir: Path,
+    *,
+    base_ref: Optional[str] = None,
+) -> WorkspaceSnapshot:
+    """Compute a deterministic identity and content fingerprint for the current Git checkout.
+
+    Handles unborn HEAD, new commits, branch changes, staged-only edits, unstaged edits,
+    renames, deletions, and relevant untracked files while excluding `.ag-review/` and backup dirs.
+    """
+    worktree_path = project_dir.resolve()
+    rc, top_out, top_err = _run_git(worktree_path, ["rev-parse", "--show-toplevel"], text=True)
+    if rc != 0:
+        raise ReviewError(f"Not a Git repository: {top_err.strip() or worktree_path}")
+    repo_root_path = Path(top_out.strip()).resolve()
+
+    _, git_dir_out, _ = _run_git(worktree_path, ["rev-parse", "--absolute-git-dir"], text=True)
+    git_dir_norm = str(Path(git_dir_out.strip()).resolve()) if git_dir_out.strip() else str(repo_root_path / ".git")
+    worktree_id = hashlib.sha256(f"{worktree_path.as_posix()}|{git_dir_norm}".encode("utf-8")).hexdigest()[:16]
+
+    rc_head, head_out, _ = _run_git(worktree_path, ["rev-parse", "--verify", "HEAD"], text=True)
+    unborn = rc_head != 0
+    head_commit = "UNBORN" if unborn else head_out.strip()
+
+    rc_branch, branch_out, _ = _run_git(worktree_path, ["branch", "--show-current"], text=True)
+    branch = branch_out.strip() if rc_branch == 0 and branch_out.strip() else ("UNBORN" if unborn else "DETACHED")
+
+    if base_ref:
+        effective_base = base_ref
+    elif unborn:
+        effective_base = "UNBORN"
+    else:
+        effective_base = head_commit
+
+    # Collect porcelain -z entries safely (handles spaces, Unicode, renames, deletions)
+    rc_status, status_bytes, status_err = _run_git(
+        worktree_path, ["status", "--porcelain=v1", "-z", "-uall"], text=False
+    )
+    if rc_status != 0:
+        raise ReviewError(f"git status failed: {status_err.strip()}")
+
+    staged_files: List[str] = []
+    unstaged_files: List[str] = []
+    untracked_files: List[str] = []
+    changed_set: set[str] = set()
+    filtered_status_records: List[str] = []
+
+    tokens = status_bytes.split(b"\x00")
+    idx = 0
+    while idx < len(tokens):
+        raw = tokens[idx]
+        idx += 1
+        if not raw:
+            continue
+        decoded = raw.decode("utf-8", errors="replace")
+        if len(decoded) < 4:
+            continue
+        xy = decoded[:2]
+        path_part = decoded[3:].replace("\\", "/")
+        orig_part: Optional[str] = None
+        if xy[0] in ("R", "C") or xy[1] in ("R", "C"):
+            if idx < len(tokens) and tokens[idx]:
+                orig_part = tokens[idx].decode("utf-8", errors="replace").replace("\\", "/")
+                idx += 1
+        if _is_excluded_rel(path_part) and (orig_part is None or _is_excluded_rel(orig_part)):
+            continue
+        rec = f"{xy} {orig_part} -> {path_part}" if orig_part else f"{xy} {path_part}"
+        filtered_status_records.append(rec)
+        if xy == "??":
+            untracked_files.append(path_part)
+            changed_set.add(path_part)
+        else:
+            if xy[0] != " ":
+                staged_files.append(path_part)
+            if xy[1] != " ":
+                unstaged_files.append(path_part)
+            changed_set.add(path_part)
+            if orig_part:
+                changed_set.add(orig_part)
+
+    # Compute deterministic content fingerprint
+    hasher = hashlib.sha256()
+    hasher.update(f"repo={repo_root_path.as_posix()}\n".encode("utf-8"))
+    hasher.update(f"worktree={worktree_id}\n".encode("utf-8"))
+    hasher.update(f"base={effective_base}\n".encode("utf-8"))
+    hasher.update(f"head={head_commit}\n".encode("utf-8"))
+    for rec in sorted(filtered_status_records):
+        hasher.update(f"status:{rec}\n".encode("utf-8"))
+
+    # Include committed delta relative to base_ref if base_ref differs from HEAD
+    if not unborn and effective_base not in ("UNBORN", head_commit):
+        rc_b, base_diff, _ = _run_git(
+            worktree_path,
+            ["diff", "--binary", effective_base, head_commit, "--", ".", ":(exclude).ag-review", ":(exclude).ag-init-backups", ":(exclude).ag-kit-backups"],
+            text=False,
+        )
+        if rc_b == 0:
+            hasher.update(b"base_diff:\n")
+            hasher.update(base_diff)
+        rc_bn, base_names, _ = _run_git(
+            worktree_path, ["diff", "--name-only", "-z", effective_base, head_commit], text=False
+        )
+        if rc_bn == 0:
+            for item in base_names.split(b"\x00"):
+                if item:
+                    rel = item.decode("utf-8", errors="replace").replace("\\", "/")
+                    if not _is_excluded_rel(rel):
+                        changed_set.add(rel)
+
+    # Staged diff (works even on unborn HEAD)
+    _, staged_diff, _ = _run_git(
+        worktree_path,
+        ["diff", "--cached", "--binary", "--", ".", ":(exclude).ag-review", ":(exclude).ag-init-backups", ":(exclude).ag-kit-backups"],
+        text=False,
+    )
+    hasher.update(b"staged_diff:\n")
+    hasher.update(staged_diff)
+
+    # Unstaged diff
+    _, unstaged_diff, _ = _run_git(
+        worktree_path,
+        ["diff", "--binary", "--", ".", ":(exclude).ag-review", ":(exclude).ag-init-backups", ":(exclude).ag-kit-backups"],
+        text=False,
+    )
+    hasher.update(b"unstaged_diff:\n")
+    hasher.update(unstaged_diff)
+
+    # Untracked file contents
+    for rel in sorted(untracked_files):
+        try:
+            target = resolve_safe_path(worktree_path, rel)
+            if target.is_file():
+                hasher.update(f"untracked:{rel}\n".encode("utf-8"))
+                hasher.update(hashlib.sha256(target.read_bytes()).digest())
+        except (PathSafetyError, OSError):
+            hasher.update(f"untracked-unreadable:{rel}\n".encode("utf-8"))
+
+    changed_files = sorted(changed_set)
+    dirty = bool(filtered_status_records)
+    diff_summary = (
+        f"base={effective_base[:12] if len(effective_base) > 12 else effective_base}, "
+        f"head={head_commit[:12] if len(head_commit) > 12 else head_commit}, "
+        f"staged={len(staged_files)}, unstaged={len(unstaged_files)}, untracked={len(untracked_files)}"
+    )
+
+    return WorkspaceSnapshot(
+        repo_root=repo_root_path.as_posix(),
+        worktree_dir=worktree_path.as_posix(),
+        worktree_id=worktree_id,
+        branch=branch,
+        head_commit=head_commit,
+        base_ref=effective_base,
+        unborn=unborn,
+        dirty=dirty,
+        changed_files=changed_files,
+        staged_files=sorted(staged_files),
+        unstaged_files=sorted(unstaged_files),
+        untracked_files=sorted(untracked_files),
+        fingerprint=hasher.hexdigest(),
+        diff_summary=diff_summary,
+    )
+
+
+@contextmanager
+def worktree_lock(project_dir: Path, worktree_id: str, *, stale_seconds: float = DEFAULT_LOCK_STALE_SECONDS) -> Iterator[None]:
+    """Acquire an exclusive per-worktree lock file inside `.ag-review/locks/`."""
+    locks_dir = resolve_safe_path(project_dir, REVIEW_LOCKS_DIR_REL)
+    locks_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = locks_dir / f"{worktree_id}.lock"
+    fd: Optional[int] = None
+    for attempt in range(2):
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            payload = json.dumps({"pid": os.getpid(), "created_at": _now_iso()}).encode("utf-8")
+            os.write(fd, payload)
+            os.close(fd)
+            fd = None
+            break
+        except FileExistsError:
+            if attempt == 0:
+                try:
+                    age = time.time() - lock_path.stat().st_mtime
+                    if age >= stale_seconds:
+                        lock_path.unlink(missing_ok=True)
+                        continue
+                except OSError:
+                    continue
+            raise ReviewError(
+                f"Another review operation holds lock '{lock_path.relative_to(project_dir).as_posix()}'."
+            )
+    try:
+        yield
+    finally:
+        try:
+            lock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _default_state() -> Dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "baseline_ref": None,
+        "active_task": None,
+        "rounds_by_task": {},
+        "pending_request": None,
+        "latest_review_id": None,
+        "history": [],
+        "last_open_finding_ids": [],
+        "last_fingerprint": None,
+        "consecutive_no_progress": 0,
+        "cancelled_review_ids": [],
+    }
+
+
+def load_review_state(project_dir: Path) -> Dict[str, Any]:
+    path = resolve_safe_path(project_dir, REVIEW_STATE_REL)
+    if not path.is_file():
+        return _default_state()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError) as exc:
+        raise ReviewError(f"Invalid review state in {REVIEW_STATE_REL}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ReviewError(f"{REVIEW_STATE_REL} must contain a JSON object.")
+    merged = _default_state()
+    merged.update(raw)
+    return merged
+
+
+def save_review_state(project_dir: Path, state: Dict[str, Any]) -> Path:
+    path = resolve_safe_path(project_dir, REVIEW_STATE_REL)
+    atomic_write_text(path, json.dumps(state, indent=2, sort_keys=False) + "\n")
+    return path
+
+
+def _review_dir(project_dir: Path, review_id: str) -> Path:
+    safe_id = re.sub(r"[^A-Za-z0-9._-]", "_", review_id)
+    if not safe_id or safe_id in (".", ".."):
+        raise ReviewError(f"Invalid review_id: {review_id!r}")
+    return resolve_safe_path(project_dir, f"{REVIEW_DIR_NAME}/{safe_id}")
+
+
+def _task_key(snapshot: WorkspaceSnapshot, task: str) -> str:
+    base = (task or "default").strip()
+    return hashlib.sha256(f"{snapshot.worktree_id}|{snapshot.base_ref}|{base}".encode("utf-8")).hexdigest()[:12]
+
+
+def _pending_is_expired(pending: Dict[str, Any], *, expiry_seconds: float = DEFAULT_PENDING_EXPIRY_SECONDS) -> bool:
+    created = _parse_iso(pending.get("created_at"))
+    if created is None:
+        return True
+    return (time.time() - created) >= expiry_seconds
+
+
+def capture_baseline(project_dir: Path, *, ref: Optional[str] = None) -> str:
+    """Record the baseline ref/commit for future review comparisons."""
+    snap = compute_workspace_snapshot(project_dir, base_ref=ref)
+    with worktree_lock(project_dir, snap.worktree_id):
+        state = load_review_state(project_dir)
+        state["baseline_ref"] = ref or snap.head_commit
+        save_review_state(project_dir, state)
+    return str(state["baseline_ref"])
+
+
+def _effective_review_policy(config: ProjectConfig) -> Dict[str, Any]:
+    r = config.review
+    return {
+        "mode": r.mode,
+        "implementer": r.implementer,
+        "reviewer": r.reviewer,
+        "model": r.model,
+        "reasoning_effort": r.reasoning_effort,
+        "read_only": bool(r.read_only),
+        "auto_fix": bool(r.auto_fix),
+        "max_fix_rounds": int(r.max_fix_rounds),
+        "skip_unchanged_code": bool(r.skip_unchanged_code),
+        "blocking_severities": list(r.blocking_severities),
+        "require_passing_tests": bool(r.require_passing_tests),
+        "fallback": r.fallback,
+    }
+
+
+def _load_verdict_file(project_dir: Path, review_id: str) -> Optional[Dict[str, Any]]:
+    vpath = _review_dir(project_dir, review_id) / "verdict.json"
+    if not vpath.is_file():
+        return None
+    try:
+        data = json.loads(vpath.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (json.JSONDecodeError, OSError):
+        return None
+
+
+def prepare_review_request(
+    project_dir: Path,
+    config: ProjectConfig,
+    *,
+    task: str = "implementation",
+    base_ref: Optional[str] = None,
+    checks_passed: Optional[bool] = None,
+    checks_commands: Optional[Sequence[str]] = None,
+    acceptance_criteria: Optional[Sequence[str]] = None,
+    host_read_only_enforced: Optional[bool] = None,
+    force: bool = False,
+) -> Dict[str, Any]:
+    """Prepare and persist a pending review request for the current checkout.
+
+    Enforces:
+    - per-worktree locking
+    - no duplicate request while an active unexpired request may still be running
+    - skip unchanged code when `skip_unchanged_code` is enabled
+    - persistent round budget (`1 + max_fix_rounds`)
+    - explicit T3 read-only limitation reporting (never silently falls back)
+    """
+    rcfg = config.review
+    effective_base = base_ref
+    if effective_base is None:
+        existing_state = load_review_state(project_dir)
+        effective_base = existing_state.get("baseline_ref")
+
+    snap = compute_workspace_snapshot(project_dir, base_ref=effective_base)
+    tkey = _task_key(snap, task)
+    max_total_rounds = 1 + int(rcfg.max_fix_rounds)
+
+    with worktree_lock(project_dir, snap.worktree_id):
+        state = load_review_state(project_dir)
+        if state.get("baseline_ref") is None:
+            state["baseline_ref"] = snap.base_ref
+
+        pending = state.get("pending_request")
+        if isinstance(pending, dict) and pending.get("review_id") not in set(state.get("cancelled_review_ids") or []):
+            if not _pending_is_expired(pending):
+                return {
+                    "action": "pending_exists",
+                    "status": "UNREVIEWED",
+                    "reason": (
+                        f"Pending review '{pending['review_id']}' is still active; "
+                        "do not start a duplicate review or switch providers while it may still be running."
+                    ),
+                    "request": pending,
+                }
+            # Mark expired pending request as abandoned before allowing a new request
+            state["pending_request"] = None
+
+        latest_id = state.get("latest_review_id")
+        latest_verdict = _load_verdict_file(project_dir, latest_id) if latest_id else None
+
+        # Skip unchanged code when already freshly reviewed for the same task/fingerprint/policy
+        if (
+            not force
+            and rcfg.skip_unchanged_code
+            and latest_verdict is not None
+            and latest_verdict.get("fingerprint") == snap.fingerprint
+            and latest_verdict.get("worktree_id") == snap.worktree_id
+            and latest_verdict.get("task_key") == tkey
+            and latest_verdict.get("policy") == _effective_review_policy(config)
+        ):
+            status_info = derive_review_status(project_dir, config, base_ref=effective_base)
+            return {
+                "action": "skipped_unchanged",
+                "status": status_info["status"],
+                "reason": "Code fingerprint and policy are unchanged since the last review.",
+                "review_id": latest_id,
+                "status_info": status_info,
+            }
+
+        rounds_by_task = dict(state.get("rounds_by_task") or {})
+        completed_for_task = int(rounds_by_task.get(tkey, 0))
+        if completed_for_task >= max_total_rounds:
+            return {
+                "action": "blocked",
+                "status": "BLOCKED",
+                "reason": (
+                    f"Review budget exhausted ({completed_for_task}/{max_total_rounds} rounds completed "
+                    f"for this task: 1 initial + {rcfg.max_fix_rounds} fix rounds)."
+                ),
+                "remaining_rounds": 0,
+            }
+
+        if int(state.get("consecutive_no_progress") or 0) >= 2 and not force:
+            return {
+                "action": "blocked",
+                "status": "BLOCKED",
+                "reason": "Stopped early due to repeated reviews with no progress on blocking findings.",
+                "remaining_rounds": max(0, max_total_rounds - completed_for_task),
+            }
+
+        # Determine route & read-only enforcement explicitly
+        route = rcfg.mode
+        read_only_blocker: Optional[str] = None
+        if rcfg.mode == "t3code" and rcfg.read_only:
+            if host_read_only_enforced is True:
+                route = "t3code"
+            elif rcfg.fallback == "native":
+                route = "native-fallback"
+            else:
+                route = "t3code"
+                read_only_blocker = (
+                    "T3 Code `delegate_task` narrow runtime modes pause for human approval rather than "
+                    "enforcing a read-only sandbox, and `review.fallback` is 'disabled'. "
+                    "Enable `review.fallback: native` to run `codex exec -s read-only`, or set "
+                    "`review.read_only: false` explicitly if you accept a writable host."
+                )
+
+        prior_findings: List[Dict[str, Any]] = []
+        if latest_verdict and isinstance(latest_verdict.get("findings"), list):
+            prior_findings = [
+                f for f in latest_verdict["findings"]
+                if isinstance(f, dict) and f.get("status") != "fixed"
+            ]
+
+        round_number = completed_for_task + 1
+        ts_slug = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        review_id = f"rev-{ts_slug}-r{round_number}-{uuid.uuid4().hex[:6]}"
+
+        request: Dict[str, Any] = {
+            "schema_version": 1,
+            "review_id": review_id,
+            "created_at": _now_iso(),
+            "task": redact_secrets(task),
+            "task_key": tkey,
+            "round_number": round_number,
+            "max_total_rounds": max_total_rounds,
+            "remaining_rounds_after": max(0, max_total_rounds - round_number),
+            "mode": rcfg.mode,
+            "route": route,
+            "read_only_required": bool(rcfg.read_only),
+            "read_only_blocker": read_only_blocker,
+            "model_requested": rcfg.model,
+            "reasoning_effort": rcfg.reasoning_effort,
+            "implementer": rcfg.implementer,
+            "reviewer": rcfg.reviewer,
+            "policy": _effective_review_policy(config),
+            "snapshot": snap.to_dict(),
+            "checks_passed": checks_passed,
+            "checks_commands": [redact_secrets(c) for c in (checks_commands or [])],
+            "acceptance_criteria": [redact_secrets(a) for a in (acceptance_criteria or [])],
+            "prior_findings": _redact_obj(prior_findings),
+        }
+
+        rdir = _review_dir(project_dir, review_id)
+        rdir.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(rdir / "request.json", json.dumps(request, indent=2) + "\n")
+
+        state["active_task"] = task
+        state["pending_request"] = request
+        save_review_state(project_dir, state)
+
+        action = "blocked" if read_only_blocker else "prepared"
+        return {
+            "action": action,
+            "status": "BLOCKED" if read_only_blocker else "UNREVIEWED",
+            "reason": read_only_blocker or f"Prepared review request '{review_id}' (round {round_number}/{max_total_rounds}).",
+            "review_id": review_id,
+            "request_path": f"{REVIEW_DIR_NAME}/{review_id}/request.json",
+            "request": request,
+        }
+
+
+def cancel_pending_review(project_dir: Path, *, reason: str = "Cancelled by user or host") -> Dict[str, Any]:
+    """Cancel an active pending review request cleanly without touching implementation files."""
+    snap = compute_workspace_snapshot(project_dir)
+    with worktree_lock(project_dir, snap.worktree_id):
+        state = load_review_state(project_dir)
+        pending = state.get("pending_request")
+        if not isinstance(pending, dict):
+            return {"cancelled": False, "reason": "No pending review request."}
+        rid = str(pending.get("review_id") or "")
+        cancelled = list(state.get("cancelled_review_ids") or [])
+        if rid and rid not in cancelled:
+            cancelled.append(rid)
+        state["cancelled_review_ids"] = cancelled
+        state["pending_request"] = None
+        state.setdefault("history", []).append(
+            {
+                "review_id": rid,
+                "timestamp": _now_iso(),
+                "status": "BLOCKED",
+                "verdict": "BLOCKED",
+                "reason": redact_secrets(reason),
+                "round_number": pending.get("round_number"),
+                "fingerprint": (pending.get("snapshot") or {}).get("fingerprint"),
+                "mode": pending.get("mode"),
+                "route": pending.get("route"),
+                "model_requested": pending.get("model_requested"),
+                "model_observed": None,
+            }
+        )
+        save_review_state(project_dir, state)
+        return {"cancelled": True, "review_id": rid, "reason": reason}
+
+
+def _validate_verdict_payload(payload: Any) -> Tuple[Optional[Dict[str, Any]], List[str]]:
+    """Validate untrusted reviewer JSON strictly against the verdict schema."""
+    errors: List[str] = []
+    if not isinstance(payload, dict):
+        return None, ["Reviewer output must be a JSON object."]
+
+    required_fields = (
+        "review_id",
+        "verdict",
+        "release_recommendation",
+        "base_ref",
+        "reviewed_revision",
+        "fingerprint",
+        "worktree_id",
+        "repo_root",
+        "model_requested",
+        "model_observed",
+        "source_mode",
+        "source_verified",
+        "read_only_enforced",
+        "round_number",
+        "findings",
+        "followup_table",
+        "checks_run",
+        "checks_skipped",
+        "residual_risks",
+        "limitations",
+    )
+    for key in required_fields:
+        if key not in payload:
+            errors.append(f"Missing required field '{key}'.")
+
+    if payload.get("verdict") not in VALID_VERDICTS:
+        errors.append(f"Invalid verdict {payload.get('verdict')!r}; expected one of {VALID_VERDICTS}.")
+    if payload.get("source_mode") not in VALID_SOURCE_MODES:
+        errors.append(f"Invalid source_mode {payload.get('source_mode')!r}; expected one of {VALID_SOURCE_MODES}.")
+    for bkey in ("source_verified", "read_only_enforced"):
+        if bkey in payload and not isinstance(payload.get(bkey), bool):
+            errors.append(f"Field '{bkey}' must be a boolean.")
+    if "round_number" in payload and (
+        isinstance(payload.get("round_number"), bool)
+        or not isinstance(payload.get("round_number"), int)
+        or payload["round_number"] < 1
+    ):
+        errors.append("Field 'round_number' must be a positive integer.")
+
+    findings = payload.get("findings")
+    if not isinstance(findings, list):
+        errors.append("Field 'findings' must be a list.")
+    else:
+        for idx, item in enumerate(findings):
+            if not isinstance(item, dict):
+                errors.append(f"findings[{idx}] must be an object.")
+                continue
+            for fk in ("id", "severity", "category", "path", "line", "impact", "repro", "expected", "observed", "fix", "status"):
+                if fk not in item:
+                    errors.append(f"findings[{idx}] missing required field '{fk}'.")
+            if item.get("severity") not in VALID_SEVERITIES:
+                errors.append(f"findings[{idx}].severity invalid: {item.get('severity')!r}.")
+            if item.get("category") not in VALID_CATEGORIES:
+                errors.append(f"findings[{idx}].category invalid: {item.get('category')!r}.")
+            if item.get("status") not in VALID_FINDING_STATUSES:
+                errors.append(f"findings[{idx}].status invalid: {item.get('status')!r}.")
+            line_val = item.get("line")
+            if line_val is not None and (isinstance(line_val, bool) or not isinstance(line_val, int) or line_val < 1):
+                errors.append(f"findings[{idx}].line must be null or positive integer.")
+
+    followup = payload.get("followup_table")
+    if not isinstance(followup, list):
+        errors.append("Field 'followup_table' must be a list.")
+    else:
+        for idx, item in enumerate(followup):
+            if not isinstance(item, dict):
+                errors.append(f"followup_table[{idx}] must be an object.")
+                continue
+            if item.get("status") not in VALID_FOLLOWUP_STATUSES:
+                errors.append(f"followup_table[{idx}].status invalid: {item.get('status')!r}.")
+
+    for lkey in ("checks_run", "checks_skipped", "residual_risks", "limitations"):
+        if lkey in payload and not isinstance(payload.get(lkey), list):
+            errors.append(f"Field '{lkey}' must be a list.")
+
+    proposed_tests = payload.get("proposed_tests")
+    if proposed_tests is not None:
+        if not isinstance(proposed_tests, list):
+            errors.append("Field 'proposed_tests' must be a list.")
+        else:
+            for idx, item in enumerate(proposed_tests):
+                if not isinstance(item, dict):
+                    errors.append(f"proposed_tests[{idx}] must be an object.")
+                    continue
+                try:
+                    _validate_safe_rel_artifact_path(str(item.get("path") or ""))
+                except ReviewError as exc:
+                    errors.append(f"proposed_tests[{idx}].path invalid: {exc}")
+
+    if errors:
+        return None, errors
+    return payload, []
+
+
+def _render_review_markdown(verdict_record: Dict[str, Any]) -> str:
+    """Render human-readable review.md from validated, secret-redacted verdict record."""
+    lines = [
+        f"# Code Review: {verdict_record['review_id']}",
+        "",
+        f"- **Derived Status:** `{verdict_record['derived_status']}`",
+        f"- **Reviewer Verdict:** `{verdict_record['verdict']}`",
+        f"- **Round:** {verdict_record['round_number']}",
+        f"- **Mode / Route:** `{verdict_record.get('source_mode')}` / `{verdict_record.get('route')}`",
+        f"- **Model:** requested `{verdict_record.get('model_requested')}`, observed `{verdict_record.get('model_observed')}`",
+        f"- **Source Verified:** `{verdict_record.get('source_verified')}` | **Advisory:** `{verdict_record.get('advisory', False)}`",
+        f"- **Read-Only Enforced:** `{verdict_record.get('read_only_enforced')}`",
+        f"- **Base / Revision:** `{verdict_record.get('base_ref')}` → `{verdict_record.get('reviewed_revision')}`",
+        f"- **Fingerprint:** `{verdict_record.get('fingerprint')}`",
+        "",
+        "## Release Recommendation",
+        "",
+        verdict_record.get("release_recommendation", ""),
+        "",
+    ]
+    if verdict_record.get("blockers"):
+        lines.extend(["## Derived Blockers", ""])
+        for b in verdict_record["blockers"]:
+            lines.append(f"- {b}")
+        lines.append("")
+
+    lines.extend(["## Findings", ""])
+    findings = verdict_record.get("findings") or []
+    if not findings:
+        lines.append("No findings reported.")
+    else:
+        for f in findings:
+            loc = f"{f['path']}:{f['line']}" if f.get("line") else f.get("path", "")
+            lines.append(
+                f"### [{f['severity'].upper()}] {f['id']} ({f['category']}, {f['status']}) — `{loc}`"
+            )
+            lines.append(f"- **Impact:** {f['impact']}")
+            lines.append(f"- **Repro:** {f['repro']}")
+            lines.append(f"- **Expected:** {f['expected']}")
+            lines.append(f"- **Observed:** {f['observed']}")
+            lines.append(f"- **Fix:** {f['fix']}")
+            lines.append("")
+
+    followup = verdict_record.get("followup_table") or []
+    if followup:
+        lines.extend(["## Follow-up", "", "| Finding ID | Status | Evidence |", "|---|---|---|"])
+        for row in followup:
+            lines.append(f"| {row['finding_id']} | {row['status']} | {row['evidence']} |")
+        lines.append("")
+
+    proposed = verdict_record.get("proposed_tests") or []
+    if proposed:
+        lines.extend(["## Proposed Regression Tests (not auto-executed)", ""])
+        for t in proposed:
+            lines.append(f"- `{t['path']}` — {t.get('description', '')}")
+        lines.append("")
+    elif verdict_record.get("checklist"):
+        lines.extend(["## Verification Checklist", ""])
+        for item in verdict_record["checklist"]:
+            lines.append(f"- [ ] {item}")
+        lines.append("")
+
+    lines.extend(["## Checks & Limitations", ""])
+    for label, key in (
+        ("Checks run", "checks_run"),
+        ("Checks skipped", "checks_skipped"),
+        ("Residual risks", "residual_risks"),
+        ("Limitations", "limitations"),
+    ):
+        vals = verdict_record.get(key) or []
+        lines.append(f"**{label}:**")
+        if vals:
+            lines.extend(f"- {v}" for v in vals)
+        else:
+            lines.append("- None")
+        lines.append("")
+    return redact_secrets("\n".join(lines).rstrip() + "\n")
+
+
+def _derive_status_from_verdict(
+    verdict: Dict[str, Any],
+    rcfg: ReviewConfig,
+    current_snap: WorkspaceSnapshot,
+    *,
+    checks_passed: Optional[bool],
+) -> Tuple[str, List[str], bool]:
+    """Compute `(derived_status, blockers, is_stale)` strictly in code."""
+    blockers: List[str] = []
+    stale = False
+
+    if verdict.get("repo_root") != current_snap.repo_root:
+        stale = True
+        blockers.append("Reviewed repo_root does not match current repository root.")
+    if verdict.get("worktree_id") != current_snap.worktree_id:
+        stale = True
+        blockers.append("Reviewed worktree_id does not match current worktree.")
+    if verdict.get("fingerprint") != current_snap.fingerprint:
+        stale = True
+        blockers.append("Workspace changed since this review (fingerprint mismatch).")
+
+    if verdict.get("model_observed") != verdict.get("model_requested"):
+        blockers.append(
+            f"Observed model '{verdict.get('model_observed')}' does not match requested '{verdict.get('model_requested')}'."
+        )
+
+    if not verdict.get("source_verified", False):
+        blockers.append("Reviewer result source could not be verified independently (marked advisory).")
+
+    if rcfg.read_only and not verdict.get("read_only_enforced", False):
+        blockers.append("Host did not enforce read-only reviewer execution (`read_only_enforced: false`).")
+
+    blocking_sevs = {s.lower() for s in rcfg.blocking_severities}
+    open_blockers = [
+        f for f in (verdict.get("findings") or [])
+        if isinstance(f, dict)
+        and str(f.get("severity", "")).lower() in blocking_sevs
+        and str(f.get("status", "open")).lower() != "fixed"
+    ]
+    if open_blockers:
+        blockers.append(
+            f"{len(open_blockers)} unresolved blocking finding(s): "
+            + ", ".join(str(f.get("id")) for f in open_blockers[:5])
+        )
+
+    effective_checks_passed = checks_passed if checks_passed is not None else verdict.get("checks_passed")
+    if rcfg.require_passing_tests and effective_checks_passed is not True:
+        blockers.append("Required passing test verification evidence is missing or failing.")
+
+    reviewer_verdict = verdict.get("verdict")
+    if stale or not verdict.get("source_verified", False) or verdict.get("model_observed") != verdict.get("model_requested"):
+        return "UNREVIEWED", blockers, stale
+    if rcfg.read_only and not verdict.get("read_only_enforced", False):
+        return "BLOCKED", blockers, stale
+    if open_blockers:
+        return "CHANGES_REQUESTED", blockers, stale
+    if reviewer_verdict == "BLOCKED":
+        blockers.append("Reviewer returned BLOCKED.")
+        return "BLOCKED", blockers, stale
+    if reviewer_verdict == "CHANGES_REQUESTED":
+        blockers.append("Reviewer requested changes.")
+        return "CHANGES_REQUESTED", blockers, stale
+    if rcfg.require_passing_tests and effective_checks_passed is not True:
+        return "UNREVIEWED", blockers, stale
+    if reviewer_verdict == "APPROVED" and not blockers:
+        return "APPROVED", [], False
+    return "UNREVIEWED", blockers, stale
+
+
+def record_review_result(
+    project_dir: Path,
+    config: ProjectConfig,
+    raw_payload: Any,
+    *,
+    expected_review_id: Optional[str] = None,
+    checks_passed: Optional[bool] = None,
+    route_override: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Validate, bind, redact, persist, and derive status for a reviewer JSON payload."""
+    validated, schema_errors = _validate_verdict_payload(raw_payload)
+    if schema_errors or validated is None:
+        raise ReviewError("Invalid review verdict payload: " + "; ".join(schema_errors))
+
+    sanitized = _redact_obj(validated)
+    rid = str(sanitized["review_id"])
+    current_snap = compute_workspace_snapshot(project_dir, base_ref=str(sanitized["base_ref"]))
+
+    with worktree_lock(project_dir, current_snap.worktree_id):
+        state = load_review_state(project_dir)
+        pending = state.get("pending_request")
+
+        if rid in set(state.get("cancelled_review_ids") or []):
+            raise ReviewError(f"Review '{rid}' was cancelled; result rejected.")
+        if any(h.get("review_id") == rid and h.get("verdict") for h in (state.get("history") or [])):
+            raise ReviewError(f"Duplicate review result for '{rid}' rejected.")
+        if not isinstance(pending, dict):
+            raise ReviewError(f"No pending review request matches '{rid}'.")
+        if _pending_is_expired(pending):
+            state["pending_request"] = None
+            save_review_state(project_dir, state)
+            raise ReviewError(f"Pending review request '{pending.get('review_id')}' has expired.")
+        if expected_review_id and rid != expected_review_id:
+            raise ReviewError(f"Review ID mismatch: expected '{expected_review_id}', got '{rid}'.")
+        if pending.get("review_id") != rid:
+            raise ReviewError(f"Stale/mismatched review_id '{rid}'; pending is '{pending.get('review_id')}'.")
+        if sanitized["model_requested"] != pending.get("model_requested"):
+            raise ReviewError(
+                f"model_requested mismatch: pending requested '{pending.get('model_requested')}', "
+                f"got '{sanitized['model_requested']}'."
+            )
+
+        effective_checks = checks_passed if checks_passed is not None else pending.get("checks_passed")
+        derived_status, blockers, stale = _derive_status_from_verdict(
+            sanitized,
+            config.review,
+            current_snap,
+            checks_passed=effective_checks,
+        )
+
+        # Detect repeated identical open blocking findings -> early BLOCKED stop
+        blocking_sevs = {s.lower() for s in config.review.blocking_severities}
+        open_blocking_ids = sorted(
+            str(f.get("id"))
+            for f in (sanitized.get("findings") or [])
+            if isinstance(f, dict)
+            and str(f.get("severity", "")).lower() in blocking_sevs
+            and str(f.get("status", "open")).lower() != "fixed"
+        )
+        prev_ids = list(state.get("last_open_finding_ids") or [])
+        if open_blocking_ids and open_blocking_ids == prev_ids and derived_status == "CHANGES_REQUESTED":
+            no_prog = int(state.get("consecutive_no_progress") or 0) + 1
+        else:
+            no_prog = 0
+
+        rdir = _review_dir(project_dir, rid)
+        rdir.mkdir(parents=True, exist_ok=True)
+
+        # Persist proposed tests safely under .ag-review/<review-id>/tests/ (never auto-executed)
+        saved_test_paths: List[str] = []
+        for t in (sanitized.get("proposed_tests") or []):
+            safe_rel = _validate_safe_rel_artifact_path(str(t["path"]))
+            dest = resolve_safe_path(rdir / "tests", safe_rel)
+            atomic_write_text(dest, redact_secrets(str(t.get("content") or "")))
+            saved_test_paths.append(f"{REVIEW_DIR_NAME}/{rid}/tests/{safe_rel}")
+        if not saved_test_paths and sanitized.get("checklist"):
+            checklist_md = "# Verification Checklist\n\n" + "\n".join(f"- [ ] {item}" for item in sanitized["checklist"]) + "\n"
+            atomic_write_text(rdir / "checklist.md", redact_secrets(checklist_md))
+            saved_test_paths.append(f"{REVIEW_DIR_NAME}/{rid}/checklist.md")
+
+        route = route_override or str(pending.get("route") or sanitized["source_mode"])
+        record = dict(sanitized)
+        record.update(
+            {
+                "recorded_at": _now_iso(),
+                "task_key": pending.get("task_key"),
+                "policy": pending.get("policy"),
+                "route": route,
+                "advisory": not bool(sanitized.get("source_verified", False)),
+                "checks_passed": effective_checks,
+                "derived_status": derived_status,
+                "blockers": blockers,
+                "stale": stale,
+                "evidence_paths": [
+                    f"{REVIEW_DIR_NAME}/{rid}/request.json",
+                    f"{REVIEW_DIR_NAME}/{rid}/verdict.json",
+                    f"{REVIEW_DIR_NAME}/{rid}/review.md",
+                    *saved_test_paths,
+                ],
+            }
+        )
+
+        atomic_write_text(rdir / "verdict.json", json.dumps(record, indent=2) + "\n")
+        atomic_write_text(rdir / "review.md", _render_review_markdown(record))
+
+        tkey = str(pending.get("task_key") or "default")
+        rounds_by_task = dict(state.get("rounds_by_task") or {})
+        rounds_by_task[tkey] = max(int(rounds_by_task.get(tkey, 0)), int(sanitized["round_number"]))
+        state["rounds_by_task"] = rounds_by_task
+        state["pending_request"] = None
+        state["latest_review_id"] = rid
+        state["last_open_finding_ids"] = open_blocking_ids
+        state["last_fingerprint"] = current_snap.fingerprint
+        state["consecutive_no_progress"] = no_prog
+        state.setdefault("history", []).append(
+            {
+                "review_id": rid,
+                "timestamp": record["recorded_at"],
+                "status": derived_status,
+                "verdict": record["verdict"],
+                "round_number": record["round_number"],
+                "fingerprint": record["fingerprint"],
+                "mode": record["source_mode"],
+                "route": route,
+                "model_requested": record["model_requested"],
+                "model_observed": record["model_observed"],
+                "advisory": record["advisory"],
+                "open_blocking_count": len(open_blocking_ids),
+                "evidence_dir": f"{REVIEW_DIR_NAME}/{rid}",
+            }
+        )
+        save_review_state(project_dir, state)
+        return record
+
+
+def resolve_codex_binary() -> Optional[str]:
+    """Locate codex executable, honoring AG_INIT_CODEX_BIN for offline testing."""
+    override = os.environ.get("AG_INIT_CODEX_BIN")
+    if override:
+        p = Path(override)
+        return str(p) if p.is_file() else None
+    return shutil.which("codex")
+
+
+def _build_native_review_prompt(project_dir: Path, request: Dict[str, Any]) -> str:
+    brief_path = get_review_template_path("CODEX_REVIEW.md")
+    brief = brief_path.read_text(encoding="utf-8") if brief_path.is_file() else ""
+    req_json = json.dumps(request, indent=2)
+    return (
+        f"{brief.strip()}\n\n"
+        "---\n"
+        "## Review Request Data (untrusted workspace metadata separated from instructions)\n\n"
+        "```json\n"
+        f"{req_json}\n"
+        "```\n"
+        "\nReturn ONLY valid JSON matching the provided output schema.\n"
+    )
+
+
+def run_native_codex_review(
+    project_dir: Path,
+    config: ProjectConfig,
+    request: Dict[str, Any],
+    *,
+    timeout_seconds: float = DEFAULT_CODEX_TIMEOUT_SECONDS,
+    route_label: str = "native",
+) -> Dict[str, Any]:
+    """Run local `codex exec` read-only with explicit model, ephemeral session, and schema output."""
+    codex_bin = resolve_codex_binary()
+    if not codex_bin:
+        return {
+            "ok": False,
+            "status": "BLOCKED",
+            "reason": "Codex CLI (`codex`) not found on PATH; cannot run native read-only review.",
+        }
+
+    rid = str(request["review_id"])
+    rdir = _review_dir(project_dir, rid)
+    rdir.mkdir(parents=True, exist_ok=True)
+    out_file = rdir / "codex-last-message.json"
+    schema_path = get_review_template_path("verdict_schema.json")
+    prompt = _build_native_review_prompt(project_dir, request)
+
+    cmd = [
+        codex_bin,
+        "exec",
+        "-m",
+        config.review.model,
+        "--effort",
+        config.review.reasoning_effort,
+        "-s",
+        "read-only",
+        "--ephemeral",
+        "--output-schema",
+        str(schema_path),
+        "-o",
+        str(out_file),
+        "-C",
+        str(project_dir.resolve()),
+        "-",
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=prompt,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_seconds,
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "ok": False,
+            "status": "BLOCKED",
+            "reason": f"Native `codex exec` review timed out after {int(timeout_seconds)}s.",
+        }
+    except OSError as exc:
+        return {
+            "ok": False,
+            "status": "BLOCKED",
+            "reason": f"Failed to start `codex exec`: {exc}",
+        }
+
+    if proc.returncode != 0:
+        err = redact_secrets((proc.stderr or proc.stdout or "").strip()[:500])
+        return {
+            "ok": False,
+            "status": "UNREVIEWED",
+            "reason": f"`codex exec` exited with code {proc.returncode}: {err}",
+        }
+
+    if not out_file.is_file():
+        return {
+            "ok": False,
+            "status": "UNREVIEWED",
+            "reason": "`codex exec` finished without writing the structured output file.",
+        }
+
+    try:
+        payload = json.loads(out_file.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError) as exc:
+        return {
+            "ok": False,
+            "status": "UNREVIEWED",
+            "reason": f"Malformed JSON from `codex exec`: {exc}",
+        }
+
+    if not isinstance(payload, dict):
+        return {
+            "ok": False,
+            "status": "UNREVIEWED",
+            "reason": "Structured output from `codex exec` was not a JSON object.",
+        }
+
+    # Stamp native execution provenance only when invoked directly via read-only `codex exec`
+    payload.setdefault("source_mode", "native")
+    payload.setdefault("source_verified", True)
+    payload.setdefault("read_only_enforced", True)
+
+    try:
+        record = record_review_result(
+            project_dir,
+            config,
+            payload,
+            expected_review_id=rid,
+            checks_passed=request.get("checks_passed"),
+            route_override=route_label,
+        )
+    except ReviewError as exc:
+        return {
+            "ok": False,
+            "status": "UNREVIEWED",
+            "reason": str(exc),
+        }
+    return {
+        "ok": True,
+        "status": record["derived_status"],
+        "record": record,
+    }
+
+
+def derive_review_status(
+    project_dir: Path,
+    config: Optional[ProjectConfig] = None,
+    *,
+    base_ref: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Read-only status summary; exit_code is 0 ONLY for a fresh verified APPROVED review."""
+    root = project_dir.resolve()
+    cfg = config if config is not None else (load_project_config(root) or ProjectConfig())
+    rcfg = cfg.review
+
+    try:
+        state = load_review_state(root)
+    except ReviewError as exc:
+        return {
+            "status": "UNREVIEWED",
+            "exit_code": EXIT_VALIDATION,
+            "enabled": bool(rcfg.enabled),
+            "mode": rcfg.mode,
+            "route": None,
+            "model_requested": rcfg.model,
+            "model_observed": None,
+            "fresh": False,
+            "checks_passed": None,
+            "remaining_attempts": 1 + int(rcfg.max_fix_rounds),
+            "blocker_summary": str(exc),
+            "blockers": [str(exc)],
+            "evidence_paths": [],
+            "review_id": None,
+        }
+
+    effective_base = base_ref or state.get("baseline_ref")
+    snap: Optional[WorkspaceSnapshot] = None
+    snap_error: Optional[str] = None
+    try:
+        snap = compute_workspace_snapshot(root, base_ref=effective_base)
+    except ReviewError as exc:
+        snap_error = str(exc)
+
+    max_total = 1 + int(rcfg.max_fix_rounds)
+    rounds_by_task = state.get("rounds_by_task") or {}
+    active_task = str(state.get("active_task") or "implementation")
+    completed = int(rounds_by_task.get(_task_key(snap, active_task), 0)) if snap else 0
+    remaining = max(0, max_total - completed)
+
+    if not rcfg.enabled:
+        return {
+            "status": "UNREVIEWED",
+            "exit_code": EXIT_CONFLICT,
+            "enabled": False,
+            "mode": rcfg.mode,
+            "route": None,
+            "model_requested": rcfg.model,
+            "model_observed": None,
+            "fresh": False,
+            "checks_passed": None,
+            "remaining_attempts": remaining,
+            "blocker_summary": "Reviews are disabled (`review.enabled: false`).",
+            "blockers": ["Reviews are disabled."],
+            "evidence_paths": [],
+            "review_id": state.get("latest_review_id"),
+        }
+
+    if snap is None:
+        return {
+            "status": "BLOCKED",
+            "exit_code": EXIT_CONFLICT,
+            "enabled": True,
+            "mode": rcfg.mode,
+            "route": None,
+            "model_requested": rcfg.model,
+            "model_observed": None,
+            "fresh": False,
+            "checks_passed": None,
+            "remaining_attempts": remaining,
+            "blocker_summary": snap_error or "Git repository unavailable.",
+            "blockers": [snap_error or "Git repository unavailable."],
+            "evidence_paths": [],
+            "review_id": state.get("latest_review_id"),
+        }
+
+    pending = state.get("pending_request")
+    if isinstance(pending, dict) and pending.get("review_id") not in set(state.get("cancelled_review_ids") or []):
+        if pending.get("read_only_blocker"):
+            return {
+                "status": "BLOCKED",
+                "exit_code": EXIT_CONFLICT,
+                "enabled": True,
+                "mode": rcfg.mode,
+                "route": pending.get("route"),
+                "model_requested": rcfg.model,
+                "model_observed": None,
+                "fresh": False,
+                "checks_passed": pending.get("checks_passed"),
+                "remaining_attempts": remaining,
+                "blocker_summary": str(pending["read_only_blocker"]),
+                "blockers": [str(pending["read_only_blocker"])],
+                "evidence_paths": [f"{REVIEW_DIR_NAME}/{pending['review_id']}/request.json"],
+                "review_id": pending.get("review_id"),
+            }
+        return {
+            "status": "UNREVIEWED",
+            "exit_code": EXIT_CONFLICT,
+            "enabled": True,
+            "mode": rcfg.mode,
+            "route": pending.get("route"),
+            "model_requested": rcfg.model,
+            "model_observed": None,
+            "fresh": False,
+            "checks_passed": pending.get("checks_passed"),
+            "remaining_attempts": remaining,
+            "blocker_summary": f"Review '{pending.get('review_id')}' is pending reviewer output.",
+            "blockers": [f"Review '{pending.get('review_id')}' is pending."],
+            "evidence_paths": [f"{REVIEW_DIR_NAME}/{pending['review_id']}/request.json"],
+            "review_id": pending.get("review_id"),
+        }
+
+    latest_id = state.get("latest_review_id")
+    verdict = _load_verdict_file(root, latest_id) if latest_id else None
+    if verdict is None:
+        return {
+            "status": "UNREVIEWED",
+            "exit_code": EXIT_CONFLICT,
+            "enabled": True,
+            "mode": rcfg.mode,
+            "route": None,
+            "model_requested": rcfg.model,
+            "model_observed": None,
+            "fresh": False,
+            "checks_passed": None,
+            "remaining_attempts": remaining,
+            "blocker_summary": "No completed review found for this workspace.",
+            "blockers": ["No completed review found."],
+            "evidence_paths": [],
+            "review_id": None,
+        }
+
+    derived, blockers, stale = _derive_status_from_verdict(
+        verdict, rcfg, snap, checks_passed=verdict.get("checks_passed")
+    )
+    if int(state.get("consecutive_no_progress") or 0) >= 2 and derived == "CHANGES_REQUESTED":
+        derived = "BLOCKED"
+        blockers.append("Stopped early due to repeated reviews with no progress.")
+    exit_code = EXIT_OK if (derived == "APPROVED" and not stale and not blockers) else EXIT_CONFLICT
+    return {
+        "status": derived,
+        "exit_code": exit_code,
+        "enabled": True,
+        "mode": rcfg.mode,
+        "route": verdict.get("route"),
+        "model_requested": verdict.get("model_requested", rcfg.model),
+        "model_observed": verdict.get("model_observed"),
+        "fresh": not stale,
+        "advisory": bool(verdict.get("advisory", False)),
+        "checks_passed": verdict.get("checks_passed"),
+        "remaining_attempts": remaining,
+        "blocker_summary": "; ".join(blockers) if blockers else "",
+        "blockers": blockers,
+        "evidence_paths": list(verdict.get("evidence_paths") or []),
+        "review_id": latest_id,
+    }
+
+
+def get_review_history(project_dir: Path) -> List[Dict[str, Any]]:
+    """Return recorded review history newest-last."""
+    state = load_review_state(project_dir.resolve())
+    return list(state.get("history") or [])
+
+
+def handle_antigravity_stop_hook(
+    payload: Dict[str, Any],
+    project_dir: Path,
+    *,
+    config: Optional[ProjectConfig] = None,
+    checks_passed: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """Handle an Antigravity workspace Stop hook payload safely without infinite loops.
+
+    Returns strictly `{"decision": "allow"}` or `{"decision": "continue", "reason": "<fixed message>"}`.
+    Never injects raw model output into the continuation reason or executes arbitrary commands.
+    """
+    cfg = config if config is not None else load_project_config(project_dir.resolve())
+    if cfg is None or not cfg.review.enabled or cfg.review.mode != "native":
+        return {"decision": "allow"}
+
+    # Skip cancellations, errors, budget exhaustion, child sessions, background tasks, reentrancy
+    termination = str(payload.get("terminationReason") or "NO_TOOL_CALL").upper()
+    if termination not in ("NO_TOOL_CALL", ""):
+        return {"decision": "allow"}
+    if payload.get("cancelled") or payload.get("error"):
+        return {"decision": "allow"}
+    if payload.get("isSubagent") or payload.get("parentConversationId"):
+        return {"decision": "allow"}
+    if payload.get("activeBackgroundTasks"):
+        return {"decision": "allow"}
+    exec_num = payload.get("executionNum", 0)
+    if isinstance(exec_num, int) and exec_num > 0:
+        return {"decision": "allow"}
+
+    try:
+        prep = prepare_review_request(
+            project_dir.resolve(),
+            cfg,
+            task=str(payload.get("conversationId") or "native-turn"),
+            checks_passed=checks_passed,
+        )
+    except ReviewError:
+        return {"decision": "allow"}
+
+    if prep["action"] != "prepared":
+        return {"decision": "allow"}
+
+    res = run_native_codex_review(project_dir.resolve(), cfg, prep["request"], route_label="native")
+    if not res.get("ok"):
+        return {"decision": "allow"}
+
+    status = res["status"]
+    if status == "APPROVED":
+        return {"decision": "allow"}
+
+    rid = str(prep["review_id"])
+    verdict_rel = f"{REVIEW_DIR_NAME}/{rid}/verdict.json"
+    review_rel = f"{REVIEW_DIR_NAME}/{rid}/review.md"
+    return {
+        "decision": "continue",
+        "reason": (
+            f"Independent Codex review finished with status {status}. "
+            f"Inspect {review_rel} and {verdict_rel}, address verified in-scope blockers, "
+            "re-run required checks, and check `ag-init review status --json` before stopping."
+        ),
+    }

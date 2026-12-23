@@ -110,6 +110,13 @@ def collect_status(project_dir: Path) -> Dict[str, Any]:
         "language_out": cfg.language_out if cfg else None,
         "badges": cfg.badges if cfg else None,
         "git_policy": cfg.git_policy if cfg else None,
+        "t3code": bool(cfg.t3code) if cfg else False,
+        "review": {
+            "enabled": bool(cfg.review.enabled) if cfg else False,
+            "mode": cfg.review.mode if cfg else "t3code",
+            "model": cfg.review.model if cfg else "gpt-6.3-astra",
+            "fallback": cfg.review.fallback if cfg else "disabled",
+        },
         "excluded_packages": cfg.excluded_packages if cfg else [],
         "packages": packages_summary,
         "drift": drift,
@@ -492,6 +499,94 @@ def run_doctor(project_dir: Path) -> Dict[str, Any]:
                         fix="Run `ag-init update` (or `ag-init migrate`) to generate native Codex agent TOMLs.",
                     )
                 )
+
+    # 7. T3 Code actions, native/T3 review triggers, and optional provider discovery (never fails offline)
+    t3_json = root / "t3.json"
+    if t3_json.is_file():
+        _check_json_file(t3_json, "t3.json", findings)
+
+    from ag_init.adapters.antigravity import antigravity_hooks_has_review
+
+    ag_hooks = root / ".agents" / "hooks.json"
+    ag_hooks_has_review = False
+    if ag_hooks.is_file():
+        _check_json_file(ag_hooks, ".agents/hooks.json", findings)
+        try:
+            ag_data = json.loads(ag_hooks.read_text(encoding="utf-8", errors="replace"))
+            ag_hooks_has_review = antigravity_hooks_has_review(ag_data)
+        except (json.JSONDecodeError, OSError):
+            pass
+
+    if cfg:
+        if cfg.review.enabled:
+            from ag_init.review import derive_review_status, resolve_codex_binary
+
+            if cfg.review.mode == "t3code":
+                if ag_hooks_has_review:
+                    findings.append(
+                        DoctorFinding(
+                            severity="warning",
+                            code="duplicate_review_trigger",
+                            message="Native Stop hook `ag-init-review` is active in `.agents/hooks.json` while `review.mode` is `t3code`.",
+                            path=".agents/hooks.json",
+                            fix="Run `ag-init update` so only one review trigger remains active.",
+                        )
+                    )
+                if cfg.review.read_only and cfg.review.fallback == "disabled":
+                    findings.append(
+                        DoctorFinding(
+                            severity="info",
+                            code="t3_read_only_unverified",
+                            message=(
+                                "T3 Code `delegate_task` narrow runtime modes pause for approval rather than "
+                                "enforcing a read-only sandbox; instruction-driven triggers can also be skipped."
+                            ),
+                            path=CONFIG_REL_PATH,
+                            fix="Enable `review.fallback: native` to run `codex exec -s read-only`, or review limitations explicitly.",
+                        )
+                    )
+            elif cfg.review.mode == "native":
+                if not ag_hooks_has_review:
+                    findings.append(
+                        DoctorFinding(
+                            severity="warning",
+                            code="missing_native_review_hook",
+                            message="Native review mode is enabled, but `ag-init-review` Stop hook is missing from `.agents/hooks.json`.",
+                            path=".agents/hooks.json",
+                            fix="Run `ag-init update` (or `ag-init review enable --mode native`) to register the Stop hook.",
+                        )
+                    )
+                if not resolve_codex_binary():
+                    findings.append(
+                        DoctorFinding(
+                            severity="info",
+                            code="missing_codex_cli",
+                            message="Codex CLI (`codex`) not found on PATH; native read-only reviews cannot run offline.",
+                            fix="Install and authenticate Codex CLI only if you want live native reviews.",
+                        )
+                    )
+
+            r_status = derive_review_status(root, cfg)
+            if r_status["status"] != "APPROVED":
+                findings.append(
+                    DoctorFinding(
+                        severity="info",
+                        code=f"review_{r_status['status'].lower()}",
+                        message=f"Review status is {r_status['status']}: {r_status['blocker_summary']}",
+                        path=".ag-review/state.json",
+                        fix="Run `ag-init review status --json` to inspect evidence paths and blockers.",
+                    )
+                )
+        elif ag_hooks_has_review:
+            findings.append(
+                DoctorFinding(
+                    severity="warning",
+                    code="stale_review_trigger",
+                    message="Reviews are disabled in config, but `ag-init-review` Stop hook remains in `.agents/hooks.json`.",
+                    path=".agents/hooks.json",
+                    fix="Run `ag-init review disable` or `ag-init update` to remove the managed Stop hook.",
+                )
+            )
 
     errors = [f for f in findings if f.severity == "error"]
     warnings = [f for f in findings if f.severity == "warning"]

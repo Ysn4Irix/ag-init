@@ -76,10 +76,12 @@ app = typer.Typer(
 rules_app = typer.Typer(name="rules", help="Inspect, list, add, and sync rules in AGENTS.md.")
 backups_app = typer.Typer(name="backups", help="List, preview, and restore workspace backups safely.")
 packages_app = typer.Typer(name="packages", help="List, install, update, and remove registry packages.")
+review_app = typer.Typer(name="review", help="Configure, run, inspect, and verify independent code reviews.")
 
 app.add_typer(rules_app, name="rules")
 app.add_typer(backups_app, name="backups")
 app.add_typer(packages_app, name="packages")
+app.add_typer(review_app, name="review")
 
 console = Console(legacy_windows=False)
 KNOWN_PACKAGES = {"antislop-ai", "ag-kit"}
@@ -241,6 +243,7 @@ def _run_init_or_update(
     workflow: Optional[List[str]],
     codex_hooks: Optional[bool],
     codex_mcp: Optional[bool],
+    t3code: Optional[bool] = None,
     rules_dir: Optional[Path],
     include_rule: Optional[List[str]],
     exclude_rule: Optional[List[str]],
@@ -280,6 +283,7 @@ def _run_init_or_update(
             selected_workflows=workflow,
             codex_hooks=codex_hooks,
             codex_mcp=codex_mcp,
+            t3code=t3code,
         )
     except (ConfigError, PathSafetyError, RegistryError) as exc:
         console.print(f"[bold red]Validation error:[/bold red] {exc}")
@@ -350,6 +354,9 @@ def main(
     codex_mcp: Optional[bool] = typer.Option(
         None, "--codex-mcp/--no-codex-mcp", help="Enable/disable opt-in .codex/config.toml MCP entries"
     ),
+    t3code: Optional[bool] = typer.Option(
+        None, "--t3code/--no-t3code", help="Enable/disable opt-in T3 Code project actions in root t3.json"
+    ),
     rules_dir: Optional[Path] = typer.Option(
         None, "--rules-dir", help="Custom directory containing markdown rule snippets", exists=True, file_okay=False, dir_okay=True
     ),
@@ -389,6 +396,7 @@ def main(
         workflow=workflow,
         codex_hooks=codex_hooks,
         codex_mcp=codex_mcp,
+        t3code=t3code,
         rules_dir=rules_dir,
         include_rule=include_rule,
         exclude_rule=exclude_rule,
@@ -414,6 +422,7 @@ def init_cmd(
     workflow: Optional[List[str]] = typer.Option(None, "--workflow"),
     codex_hooks: Optional[bool] = typer.Option(None, "--codex-hooks/--no-codex-hooks"),
     codex_mcp: Optional[bool] = typer.Option(None, "--codex-mcp/--no-codex-mcp"),
+    t3code: Optional[bool] = typer.Option(None, "--t3code/--no-t3code"),
     rules_dir: Optional[Path] = typer.Option(None, "--rules-dir", exists=True, file_okay=False, dir_okay=True),
     include_rule: Optional[List[str]] = typer.Option(None, "--include-rule"),
     exclude_rule: Optional[List[str]] = typer.Option(None, "--exclude-rule"),
@@ -440,6 +449,7 @@ def init_cmd(
         workflow=workflow,
         codex_hooks=codex_hooks,
         codex_mcp=codex_mcp,
+        t3code=t3code,
         rules_dir=rules_dir,
         include_rule=include_rule,
         exclude_rule=exclude_rule,
@@ -467,6 +477,7 @@ def update_cmd(
     workflow: Optional[List[str]] = typer.Option(None, "--workflow"),
     codex_hooks: Optional[bool] = typer.Option(None, "--codex-hooks/--no-codex-hooks"),
     codex_mcp: Optional[bool] = typer.Option(None, "--codex-mcp/--no-codex-mcp"),
+    t3code: Optional[bool] = typer.Option(None, "--t3code/--no-t3code"),
     exclude_package: Optional[List[str]] = typer.Option(None, "--exclude", "--exclude-package"),
     no_antislop: bool = typer.Option(False, "--no-antislop", "--skip-antislop"),
     no_ag_kit: bool = typer.Option(False, "--no-ag-kit", "--skip-ag-kit"),
@@ -509,6 +520,7 @@ def update_cmd(
         workflow=workflow,
         codex_hooks=codex_hooks,
         codex_mcp=codex_mcp,
+        t3code=t3code,
         rules_dir=rules_dir,
         include_rule=None,
         exclude_rule=None,
@@ -882,6 +894,321 @@ def packages_remove(
         console.print("[dim]Dry run — no files removed.[/dim]")
     elif report.backup_id:
         console.print(f"[green][+] Removed package files cleanly. Backup: {report.backup_id}[/green]")
+
+
+# ---------------------------------------------------------------------------
+# review subcommands (shared T3 Code & native engine)
+# ---------------------------------------------------------------------------
+
+
+@review_app.callback(invoke_without_command=True)
+def review_run(
+    ctx: typer.Context,
+    path: Path = typer.Option(Path("."), "--path", "-p", help="Target project directory", file_okay=False, dir_okay=True),
+    task: str = typer.Option("implementation", "--task", help="Concise scope label for this review"),
+    base: Optional[str] = typer.Option(None, "--base", help="Explicit Git base ref/commit"),
+    tests_passed: Optional[bool] = typer.Option(None, "--tests-passed/--tests-failed", help="Record verified check outcome"),
+    checks_cmd: Optional[List[str]] = typer.Option(None, "--checks-cmd", help="Command executed for verification (repeatable)"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Prepare or run an independent review using the configured mode/fallback."""
+    if ctx.invoked_subcommand is not None:
+        return
+    from ag_init.review import ReviewError, derive_review_status, prepare_review_request, run_native_codex_review
+
+    target_dir = path.resolve()
+    try:
+        config, _ = resolve_effective_config(target_dir)
+    except (ConfigError, PathSafetyError) as exc:
+        console.print(f"[bold red]Validation error:[/bold red] {exc}")
+        raise typer.Exit(code=EXIT_VALIDATION)
+
+    if not config.review.enabled:
+        out = {"action": "disabled", "status": "UNREVIEWED", "reason": "Reviews are disabled; run `ag-init review enable --mode t3code|native`."}
+        if as_json:
+            print(json.dumps(out, indent=2))
+        else:
+            console.print(f"[yellow]{out['reason']}[/yellow]")
+        raise typer.Exit(code=EXIT_CONFLICT)
+
+    try:
+        prep = prepare_review_request(
+            target_dir,
+            config,
+            task=task,
+            base_ref=base,
+            checks_passed=tests_passed,
+            checks_commands=checks_cmd,
+        )
+    except ReviewError as exc:
+        console.print(f"[bold red]Review error:[/bold red] {exc}")
+        raise typer.Exit(code=EXIT_VALIDATION)
+
+    if prep["action"] == "prepared" and prep["request"]["route"] in ("native", "native-fallback"):
+        res = run_native_codex_review(target_dir, config, prep["request"], route_label=prep["request"]["route"])
+        status_info = derive_review_status(target_dir, config, base_ref=base)
+        out = {"action": "completed" if res.get("ok") else "failed", "result": res, "status_info": status_info}
+        if as_json:
+            print(json.dumps(out, indent=2))
+        else:
+            console.print(f"[bold]Review status:[/bold] {status_info['status']}")
+            if status_info.get("blocker_summary"):
+                console.print(f"  {status_info['blocker_summary']}")
+        raise typer.Exit(code=status_info["exit_code"])
+
+    if as_json:
+        print(json.dumps(prep, indent=2))
+    else:
+        console.print(f"[bold]{prep['status']}[/bold]: {prep['reason']}")
+    if prep["action"] == "skipped_unchanged":
+        info = prep.get("status_info") or derive_review_status(target_dir, config, base_ref=base)
+        raise typer.Exit(code=info["exit_code"])
+    raise typer.Exit(code=EXIT_CONFLICT)
+
+
+@review_app.command("enable")
+def review_enable(
+    path: Path = typer.Option(Path("."), "--path", "-p", file_okay=False, dir_okay=True),
+    mode: str = typer.Option("t3code", "--mode", help="Review mode: 't3code' or 'native'"),
+    model: Optional[str] = typer.Option(None, "--model", help="Reviewer model slug"),
+    effort: Optional[str] = typer.Option(None, "--effort", help="Reasoning effort level"),
+    fallback: Optional[str] = typer.Option(None, "--fallback", help="Fallback policy: 'disabled' or 'native'"),
+    max_fix_rounds: Optional[int] = typer.Option(None, "--max-fix-rounds", help="Maximum fix-and-review rounds (default: 3)"),
+    read_only: Optional[bool] = typer.Option(None, "--read-only/--allow-writable", help="Require enforced read-only review"),
+    skip_upstream: bool = typer.Option(True, "--skip-upstream/--no-skip-upstream"),
+    dry_run: bool = typer.Option(False, "--dry-run"),
+) -> None:
+    """Enable opt-in independent code reviews in `t3code` or `native` mode."""
+    target_dir = path.resolve()
+    try:
+        config, _ = resolve_effective_config(
+            target_dir,
+            review_enabled=True,
+            review_mode=mode,
+            review_model=model,
+            review_reasoning_effort=effort,
+            review_fallback=fallback,
+            review_max_fix_rounds=max_fix_rounds,
+            review_read_only=read_only,
+        )
+        res = execute_workspace_operation(
+            target_dir,
+            config,
+            reason=f"review-enable:{config.review.mode}",
+            skip_upstream=skip_upstream,
+            dry_run=dry_run,
+            only_installed_rules=(target_dir / "AGENTS.md").is_file(),
+        )
+    except (ConfigError, MarkerValidationError, PathSafetyError, RegistryError, ValueError) as exc:
+        console.print(f"[bold red]Validation error:[/bold red] {exc}")
+        raise typer.Exit(code=EXIT_VALIDATION)
+    _print_workspace_result(res, title=f"Enable Review ({config.review.mode})", dry_run=dry_run)
+    if res.exit_code != EXIT_OK:
+        raise typer.Exit(code=res.exit_code)
+
+
+@review_app.command("disable")
+def review_disable(
+    path: Path = typer.Option(Path("."), "--path", "-p", file_okay=False, dir_okay=True),
+    skip_upstream: bool = typer.Option(True, "--skip-upstream/--no-skip-upstream"),
+    dry_run: bool = typer.Option(False, "--dry-run"),
+) -> None:
+    """Disable automatic reviews while preserving instructions, skills, and unrelated T3 actions."""
+    target_dir = path.resolve()
+    try:
+        config, _ = resolve_effective_config(target_dir, review_enabled=False)
+        res = execute_workspace_operation(
+            target_dir,
+            config,
+            reason="review-disable",
+            skip_upstream=skip_upstream,
+            dry_run=dry_run,
+            only_installed_rules=(target_dir / "AGENTS.md").is_file(),
+        )
+    except (ConfigError, MarkerValidationError, PathSafetyError, RegistryError, ValueError) as exc:
+        console.print(f"[bold red]Validation error:[/bold red] {exc}")
+        raise typer.Exit(code=EXIT_VALIDATION)
+    _print_workspace_result(res, title="Disable Review", dry_run=dry_run)
+    if res.exit_code != EXIT_OK:
+        raise typer.Exit(code=res.exit_code)
+
+
+@review_app.command("prepare")
+def review_prepare(
+    path: Path = typer.Option(Path("."), "--path", "-p", file_okay=False, dir_okay=True),
+    task: str = typer.Option("implementation", "--task"),
+    base: Optional[str] = typer.Option(None, "--base"),
+    tests_passed: Optional[bool] = typer.Option(None, "--tests-passed/--tests-failed"),
+    checks_cmd: Optional[List[str]] = typer.Option(None, "--checks-cmd"),
+    acceptance: Optional[List[str]] = typer.Option(None, "--acceptance"),
+    force: bool = typer.Option(False, "--force"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Prepare a bound review request JSON inside `.ag-review/<review-id>/request.json`."""
+    from ag_init.review import ReviewError, prepare_review_request
+
+    target_dir = path.resolve()
+    try:
+        config, _ = resolve_effective_config(target_dir)
+        out = prepare_review_request(
+            target_dir,
+            config,
+            task=task,
+            base_ref=base,
+            checks_passed=tests_passed,
+            checks_commands=checks_cmd,
+            acceptance_criteria=acceptance,
+            force=force,
+        )
+    except (ConfigError, PathSafetyError, ReviewError) as exc:
+        console.print(f"[bold red]Review error:[/bold red] {exc}")
+        raise typer.Exit(code=EXIT_VALIDATION)
+    if as_json:
+        print(json.dumps(out, indent=2))
+    else:
+        console.print(f"[bold]{out['status']}[/bold]: {out['reason']}")
+    if out["action"] == "blocked":
+        raise typer.Exit(code=EXIT_CONFLICT)
+
+
+@review_app.command("record")
+def review_record(
+    result_file: Path = typer.Argument(..., help="Path to reviewer JSON output file", exists=True, dir_okay=False),
+    path: Path = typer.Option(Path("."), "--path", "-p", file_okay=False, dir_okay=True),
+    tests_passed: Optional[bool] = typer.Option(None, "--tests-passed/--tests-failed"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Validate and record a reviewer JSON payload against the pending review request."""
+    from ag_init.review import ReviewError, record_review_result
+
+    target_dir = path.resolve()
+    try:
+        raw = json.loads(result_file.read_text(encoding="utf-8"))
+        config, _ = resolve_effective_config(target_dir)
+        record = record_review_result(target_dir, config, raw, checks_passed=tests_passed)
+    except (json.JSONDecodeError, OSError, ConfigError, PathSafetyError, ReviewError) as exc:
+        console.print(f"[bold red]Review validation error:[/bold red] {exc}")
+        raise typer.Exit(code=EXIT_VALIDATION)
+
+    if as_json:
+        print(json.dumps(record, indent=2))
+    else:
+        console.print(f"[bold]{record['derived_status']}[/bold] ({record['review_id']})")
+        for b in record.get("blockers") or []:
+            console.print(f"  - {b}")
+    if record["derived_status"] != "APPROVED":
+        raise typer.Exit(code=EXIT_CONFLICT)
+
+
+@review_app.command("status")
+def review_status(
+    path: Path = typer.Option(Path("."), "--path", "-p", file_okay=False, dir_okay=True),
+    base: Optional[str] = typer.Option(None, "--base"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Show derived review status; exits 0 ONLY for a fresh verified APPROVED review."""
+    from ag_init.review import derive_review_status
+
+    info = derive_review_status(path.resolve(), base_ref=base)
+    if as_json:
+        print(json.dumps(info, indent=2))
+    else:
+        table = Table(title="Review Status", border_style="cyan")
+        table.add_column("Field", style="bold")
+        table.add_column("Value")
+        table.add_row("Status", info["status"])
+        table.add_row("Enabled / Mode", f"{info['enabled']} / {info['mode']}")
+        table.add_row("Route", str(info.get("route") or "-"))
+        table.add_row("Model (req / obs)", f"{info.get('model_requested')} / {info.get('model_observed') or '-'}")
+        table.add_row("Fresh", "YES" if info["fresh"] else "NO")
+        table.add_row("Remaining attempts", str(info["remaining_attempts"]))
+        if info.get("blocker_summary"):
+            table.add_row("Blockers", info["blocker_summary"])
+        console.print(table)
+    if info["exit_code"] != EXIT_OK:
+        raise typer.Exit(code=info["exit_code"])
+
+
+@review_app.command("history")
+def review_history(
+    path: Path = typer.Option(Path("."), "--path", "-p", file_okay=False, dir_okay=True),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Show recorded review history for this worktree."""
+    from ag_init.review import get_review_history
+
+    items = get_review_history(path.resolve())
+    if as_json:
+        print(json.dumps(items, indent=2))
+        return
+    if not items:
+        console.print("[dim]No review history recorded.[/dim]")
+        return
+    table = Table(title="Review History", border_style="cyan")
+    table.add_column("Review ID", style="bold cyan")
+    table.add_column("Round", justify="right")
+    table.add_column("Status")
+    table.add_column("Mode / Route")
+    table.add_column("Model")
+    table.add_column("Evidence")
+    for item in items:
+        table.add_row(
+            str(item.get("review_id", "")),
+            str(item.get("round_number", "-")),
+            str(item.get("status", "")),
+            f"{item.get('mode') or '-'} / {item.get('route') or '-'}",
+            str(item.get("model_observed") or item.get("model_requested") or "-"),
+            str(item.get("evidence_dir") or "-"),
+        )
+    console.print(table)
+
+
+@review_app.command("cancel")
+def review_cancel(
+    path: Path = typer.Option(Path("."), "--path", "-p", file_okay=False, dir_okay=True),
+    reason: str = typer.Option("Cancelled by user", "--reason"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Cancel an active pending review request cleanly."""
+    from ag_init.review import ReviewError, cancel_pending_review
+
+    try:
+        out = cancel_pending_review(path.resolve(), reason=reason)
+    except ReviewError as exc:
+        console.print(f"[bold red]Review error:[/bold red] {exc}")
+        raise typer.Exit(code=EXIT_VALIDATION)
+    if as_json:
+        print(json.dumps(out, indent=2))
+    else:
+        console.print(out["reason"])
+
+
+@review_app.command("ci")
+def review_ci(
+    path: Path = typer.Option(Path("."), "--path", "-p", file_okay=False, dir_okay=True),
+    base: Optional[str] = typer.Option(None, "--base"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Optional enforceable CI gate (exits 0 only on fresh verified APPROVED status)."""
+    from ag_init.review import derive_review_status
+
+    info = derive_review_status(path.resolve(), base_ref=base)
+    if as_json:
+        print(json.dumps(info, indent=2))
+    elif info["exit_code"] == EXIT_OK:
+        console.print(f"[green][+] Review gate passed ({info['review_id']}).[/green]")
+    else:
+        console.print(f"[red][x] Review gate failed ({info['status']}): {info['blocker_summary']}[/red]")
+    if info["exit_code"] != EXIT_OK:
+        raise typer.Exit(code=info["exit_code"])
+
+
+@review_app.command("hook")
+def review_hook_cmd() -> None:
+    """Internal Antigravity workspace Stop hook entrypoint (reads stdin JSON)."""
+    from ag_init.review_hook import main as hook_main
+
+    raise typer.Exit(code=hook_main())
 
 
 # ---------------------------------------------------------------------------

@@ -42,6 +42,26 @@ codex:
   hooks: false
   mcp: false
 
+# Opt-in T3 Code project actions in root t3.json (independent from review enablement)
+t3code: false
+
+# Opt-in independent code review coordination (omitted on disk when all defaults)
+# Reusable personal defaults may live in ~/.config/ag-init/defaults.yaml (or %APPDATA%/ag-init/defaults.yaml)
+review:
+  enabled: false
+  mode: t3code            # t3code | native
+  implementer: antigravity
+  reviewer: codex
+  model: gpt-6.3-astra
+  reasoning_effort: high  # low | medium | high | xhigh | max | ultra | persistent
+  read_only: true
+  auto_fix: true
+  max_fix_rounds: 3       # 1 initial + up to 3 fix rounds (4 total)
+  skip_unchanged_code: true
+  blocking_severities: [critical, high, medium]
+  require_passing_tests: true
+  fallback: disabled      # disabled | native (explicit opt-in to codex exec -s read-only)
+
 # User-owned Project Profile fields (filled-in values are preserved across init, update, and rules sync)
 project_profile:
   purpose: TBD

@@ -1,0 +1,109 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ag-init Review Verdict",
+  "type": "object",
+  "required": [
+    "review_id",
+    "verdict",
+    "release_recommendation",
+    "base_ref",
+    "reviewed_revision",
+    "fingerprint",
+    "worktree_id",
+    "repo_root",
+    "model_requested",
+    "model_observed",
+    "source_mode",
+    "source_verified",
+    "read_only_enforced",
+    "round_number",
+    "findings",
+    "followup_table",
+    "checks_run",
+    "checks_skipped",
+    "residual_risks",
+    "limitations"
+  ],
+  "properties": {
+    "review_id": { "type": "string", "minLength": 1 },
+    "verdict": { "type": "string", "enum": ["APPROVED", "CHANGES_REQUESTED", "BLOCKED"] },
+    "release_recommendation": { "type": "string" },
+    "base_ref": { "type": "string" },
+    "reviewed_revision": { "type": "string" },
+    "fingerprint": { "type": "string", "minLength": 1 },
+    "worktree_id": { "type": "string", "minLength": 1 },
+    "repo_root": { "type": "string", "minLength": 1 },
+    "model_requested": { "type": "string", "minLength": 1 },
+    "model_observed": { "type": "string", "minLength": 1 },
+    "source_mode": { "type": "string", "enum": ["t3code", "native"] },
+    "source_verified": { "type": "boolean" },
+    "read_only_enforced": { "type": "boolean" },
+    "reviewer_thread_id": { "type": ["string", "null"] },
+    "round_number": { "type": "integer", "minimum": 1 },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "severity", "category", "path", "line", "impact", "repro", "expected", "observed", "fix", "status"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "severity": { "type": "string", "enum": ["critical", "high", "medium", "low", "info"] },
+          "category": { "type": "string", "enum": ["regression", "pre_existing"] },
+          "path": { "type": "string" },
+          "line": { "type": ["integer", "null"], "minimum": 1 },
+          "impact": { "type": "string" },
+          "repro": { "type": "string" },
+          "expected": { "type": "string" },
+          "observed": { "type": "string" },
+          "fix": { "type": "string" },
+          "status": { "type": "string", "enum": ["open", "fixed", "regressed", "unverified"] }
+        }
+      }
+    },
+    "followup_table": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["finding_id", "status", "evidence"],
+        "properties": {
+          "finding_id": { "type": "string" },
+          "status": { "type": "string", "enum": ["fixed", "still_open", "regressed", "unverified"] },
+          "evidence": { "type": "string" }
+        }
+      }
+    },
+    "proposed_tests": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["path", "description", "content"],
+        "properties": {
+          "path": { "type": "string" },
+          "description": { "type": "string" },
+          "content": { "type": "string" }
+        }
+      }
+    },
+    "checklist": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "checks_run": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "checks_skipped": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "residual_risks": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "limitations": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  },
+  "additionalProperties": true
+}

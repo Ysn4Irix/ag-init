@@ -32,6 +32,7 @@ uvx ag-init --path ./my-project --skip-upstream --dry-run
 | `ag-init rules list \| add \| sync` | Manage `AGENTS.md` rules using persisted runtime, language, badges, and profile config |
 | `ag-init measure [--json]` | Report always-loaded bytes, skill counts, duplicates, and labeled token estimates |
 | `ag-init handoff` | Generate a concise session handoff document |
+| `ag-init review [enable\|disable\|prepare\|record\|status\|history\|cancel\|ci]` | Opt-in independent code review coordination (`t3code` & `native` modes) |
 | `ag-init install` / `ag-init uninstall` / `ag-init update --self` | Manage global `ag-init` installation |
 
 ## Common Options
@@ -44,6 +45,7 @@ uvx ag-init --path ./my-project --skip-upstream --dry-run
 - `--exclude ag-kit|antislop-ai` (or `--no-ag-kit` / `--no-antislop`)
 - `--include-rule <id>` / `--exclude-rule <id>` / `--rules-dir <dir>`
 - `--codex-hooks` / `--codex-mcp` (opt-in; preserves existing entries; no secrets or global writes)
+- `--t3code` / `--no-t3code` (opt-in root `t3.json` project actions; independent from review enablement)
 - `--skip-upstream` (use bundled templates offline)
 - `--dry-run` (side-effect free preview; unknown remote upstream state labeled explicitly)
 
@@ -59,7 +61,9 @@ uvx ag-init --path ./my-project --skip-upstream --dry-run
 - [Architecture & Usage Guide](docs/architecture-and-usage.md)
 - [Migration & Recovery Guide](docs/migration-and-recovery.md)
 - [Troubleshooting & Exit Codes](docs/troubleshooting.md)
+- [T3 Code Integration & Verified Reviews](docs/t3code-and-review.md)
 - [Configuration Example](docs/config-example.yaml)
+- [Changelog](CHANGELOG.md)
 - [Progress Tracker](docs/plans/ag-init-architecture.md)
 
 ## CI/CD & Releases

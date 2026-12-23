@@ -578,7 +578,7 @@ def execute_workspace_operation(
 
     # Determine departing runtimes so switching away from Codex/Gemini reconciles registrations,
     # scripts, and instruction blocks together (Finding #3).
-    previous_runtimes = set(existing_state.runtime_status.keys())
+    previous_runtimes = set(existing_state.runtime_status.keys()) - {"t3code"}
     if existing_state.codex_hook_registration_owned or any(
         (m.source_package == "runtime:codex") for m in existing_state.managed_files.values()
     ):
@@ -586,6 +586,187 @@ def execute_workspace_operation(
     departing_runtimes = previous_runtimes - set(config.runtimes)
     for dep_rt in departing_runtimes:
         next_state.runtime_status.pop(dep_rt, None)
+
+    # T3 Code project integration & shared review mode triggers (at most ONE active trigger!)
+    from ag_init.adapters.antigravity import ANTIGRAVITY_HOOKS_REL, merge_antigravity_hooks_json
+    from ag_init.t3code import (
+        T3_REVIEW_END,
+        T3_REVIEW_START,
+        get_t3_review_skill_files,
+        merge_t3_json,
+        render_t3_review_block,
+    )
+
+    t3_review_active = bool(config.review.enabled and config.review.mode == "t3code")
+    native_review_active = bool(config.review.enabled and config.review.mode == "native")
+
+    if t3_review_active:
+        for rel_path, data in sorted(get_t3_review_skill_files().items()):
+            projected_rel_paths.add(rel_path)
+            _add_file_entry(
+                plan,
+                next_state,
+                root,
+                rel_path,
+                data,
+                owner="t3code-review",
+                source_package="runtime:t3code-review",
+                strategy=strategy,
+            )
+        extra_blocks_by_file.setdefault("AGENTS.md", []).append(render_t3_review_block(config))
+
+    # Native Antigravity workspace Stop hook (.agents/hooks.json).
+    # Reconcile directly with any staged `ag-kit` entry for `.agents/hooks.json` so there is
+    # never a duplicate PlanEntry or false conflict against user-owned hooks.
+    ag_hooks_path = resolve_safe_path(root, ANTIGRAVITY_HOOKS_REL)
+    existing_ag_hooks = ag_hooks_path.read_text(encoding="utf-8") if ag_hooks_path.is_file() else None
+    staged_ag_entry_idx: Optional[int] = None
+    for idx_e, ent in enumerate(plan.entries):
+        if ent.rel_path == ANTIGRAVITY_HOOKS_REL:
+            staged_ag_entry_idx = idx_e
+            break
+
+    base_ag_hooks_text = existing_ag_hooks
+    if existing_ag_hooks is None and staged_ag_entry_idx is not None and plan.entries[staged_ag_entry_idx].content is not None:
+        base_ag_hooks_text = plan.entries[staged_ag_entry_idx].content.decode("utf-8", errors="replace")
+
+    # If user already has a custom `.agents/hooks.json` (not managed by ag-kit), preserve it
+    # instead of raising an ag-kit conflict.
+    if (
+        existing_ag_hooks is not None
+        and staged_ag_entry_idx is not None
+        and plan.entries[staged_ag_entry_idx].action in ("preserve_legacy", "conflict")
+    ):
+        plan.entries[staged_ag_entry_idx] = PlanEntry(
+            rel_path=ANTIGRAVITY_HOOKS_REL,
+            action="preserve_local",
+            reason="Preserved existing user .agents/hooks.json",
+            owner="user",
+        )
+        next_state.remove_file(ANTIGRAVITY_HOOKS_REL)
+
+    if native_review_active or base_ag_hooks_text is not None:
+        merged_ag, ag_changed, ag_warnings, _ag_owns = merge_antigravity_hooks_json(
+            base_ag_hooks_text,
+            enable_review_hook=native_review_active,
+        )
+        warnings.extend(ag_warnings)
+        if ag_warnings and merged_ag is None:
+            plan.entries.append(
+                PlanEntry(
+                    rel_path=ANTIGRAVITY_HOOKS_REL,
+                    action="conflict",
+                    reason=ag_warnings[0],
+                    owner="ag-init-review",
+                )
+            )
+        elif not ag_changed and staged_ag_entry_idx is not None and existing_ag_hooks is not None:
+            # Keep the merged hooks.json intact when ag-kit stages its unmodified template over it
+            from ag_init.adapters.antigravity import antigravity_hooks_has_review
+
+            try:
+                if antigravity_hooks_has_review(json.loads(existing_ag_hooks)):
+                    plan.entries[staged_ag_entry_idx] = PlanEntry(
+                        rel_path=ANTIGRAVITY_HOOKS_REL,
+                        action="noop",
+                        reason="Up to date (includes managed review Stop hook)",
+                        owner="ag-init-review",
+                    )
+                    next_state.record_file(
+                        ANTIGRAVITY_HOOKS_REL,
+                        sha256_bytes(existing_ag_hooks.encode("utf-8")),
+                        owner="ag-init-review",
+                        source_package="runtime:antigravity-review",
+                        managed=False,
+                    )
+            except (json.JSONDecodeError, ValueError):
+                pass
+        elif ag_changed and merged_ag is not None:
+            if staged_ag_entry_idx is not None:
+                plan.entries.pop(staged_ag_entry_idx)
+            if merged_ag == "":
+                plan.entries.append(
+                    PlanEntry(
+                        rel_path=ANTIGRAVITY_HOOKS_REL,
+                        action="remove",
+                        reason="Removed ag-init-only native Stop hook",
+                        owner="ag-init-review",
+                    )
+                )
+                next_state.remove_file(ANTIGRAVITY_HOOKS_REL)
+            else:
+                new_action = "update" if existing_ag_hooks is not None else "add"
+                plan.entries.append(
+                    PlanEntry(
+                        rel_path=ANTIGRAVITY_HOOKS_REL,
+                        action=new_action,
+                        reason=(
+                            "Enable Antigravity native Stop review hook"
+                            if native_review_active
+                            else "Remove managed native Stop review hook"
+                        ),
+                        owner="ag-init-review",
+                        content=merged_ag.encode("utf-8"),
+                    )
+                )
+                # Track hash so subsequent ag-kit updates recognize the merged hooks file
+                next_state.record_file(
+                    ANTIGRAVITY_HOOKS_REL,
+                    sha256_bytes(merged_ag.encode("utf-8")),
+                    owner="ag-init-review",
+                    source_package="runtime:antigravity-review",
+                    managed=existing_ag_hooks is None,
+                )
+
+    # Root t3.json project actions merge (opt-in; never stores review settings in t3.json)
+    prev_t3_status = existing_state.runtime_status.get("t3code") or {}
+    prev_t3_owned = [str(n) for n in (prev_t3_status.get("owned_actions") or [])]
+    include_t3_doctor = bool(config.t3code)
+    include_t3_review_actions = bool(config.review.enabled and (config.t3code or config.review.mode == "t3code"))
+    t3_json_path = resolve_safe_path(root, "t3.json")
+    existing_t3_json = t3_json_path.read_text(encoding="utf-8") if t3_json_path.is_file() else None
+    if include_t3_doctor or include_t3_review_actions or prev_t3_owned:
+        merged_t3, t3_changed, t3_warnings, t3_conflicts, now_t3_owned = merge_t3_json(
+            existing_t3_json,
+            include_doctor=include_t3_doctor,
+            include_review_actions=include_t3_review_actions,
+            owned_action_names=prev_t3_owned,
+        )
+        warnings.extend(t3_warnings)
+        for c_msg in t3_conflicts:
+            plan.entries.append(
+                PlanEntry(
+                    rel_path="t3.json",
+                    action="conflict",
+                    reason=c_msg,
+                    owner="t3code",
+                )
+            )
+        if t3_changed and merged_t3 is not None:
+            if merged_t3 == "":
+                plan.entries.append(
+                    PlanEntry(
+                        rel_path="t3.json",
+                        action="remove",
+                        reason="Removed ag-init-only t3.json actions",
+                        owner="t3code",
+                    )
+                )
+                next_state.remove_file("t3.json")
+            else:
+                plan.entries.append(
+                    PlanEntry(
+                        rel_path="t3.json",
+                        action="update" if existing_t3_json is not None else "add",
+                        reason="Merge opt-in T3 Code project actions into t3.json",
+                        owner="t3code",
+                        content=merged_t3.encode("utf-8"),
+                    )
+                )
+        if now_t3_owned:
+            next_state.runtime_status["t3code"] = {"owned_actions": now_t3_owned}
+        else:
+            next_state.runtime_status.pop("t3code", None)
 
     preserve_guard_script = False
     codex_active_or_departing = ("codex" in config.runtimes) or ("codex" in departing_runtimes)
@@ -939,6 +1120,11 @@ def execute_workspace_operation(
             rendered_agents_md, CODEX_RUNTIME_START, CODEX_RUNTIME_END
         )
 
+    if not t3_review_active:
+        rendered_agents_md, _ = remove_marked_block_text(
+            rendered_agents_md, T3_REVIEW_START, T3_REVIEW_END
+        )
+
     if not antislop_enabled:
         planned_removed_set = {e.rel_path for e in plan.entries if e.action == "remove"}
         rendered_agents_md, as_warns = _reconcile_antislop_pointer_block(
@@ -1024,7 +1210,10 @@ def execute_workspace_operation(
         )
 
     # 5. .gitignore update
-    git_modified, added_git_entries, new_gitignore = compute_gitignore_update(root)
+    git_modified, added_git_entries, new_gitignore = compute_gitignore_update(
+        root,
+        include_review_ignore=(bool(config.review.enabled) or (root / ".ag-review").exists()),
+    )
     if git_modified and new_gitignore is not None:
         gi_path = resolve_safe_path(root, ".gitignore")
         plan.entries.append(

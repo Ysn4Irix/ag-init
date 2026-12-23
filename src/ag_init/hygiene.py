@@ -10,6 +10,7 @@ from ag_init.runner import run_command
 
 BACKUP_DIR_NAMES = (".ag-init-backups", ".ag-kit-backups")
 REQUIRED_GITIGNORE_ENTRIES = [".ag-init-backups/", ".ag-kit-backups/"]
+REVIEW_GITIGNORE_ENTRY = ".ag-review/"
 
 
 def cleanup_backup_directories(target_dir: Path, dry_run: bool = False) -> List[str]:
@@ -25,6 +26,7 @@ def compute_gitignore_update(
     target_dir: Path,
     *,
     remove_agents_ignore: bool = True,
+    include_review_ignore: bool = False,
 ) -> Tuple[bool, List[str], Optional[str]]:
     """Compute desired .gitignore content without mutating disk."""
     gitignore_path = resolve_safe_path(target_dir, ".gitignore")
@@ -48,7 +50,10 @@ def compute_gitignore_update(
         if line.strip() and not line.strip().startswith("#")
     }
 
-    for entry in REQUIRED_GITIGNORE_ENTRIES:
+    required = list(REQUIRED_GITIGNORE_ENTRIES)
+    if include_review_ignore:
+        required.append(REVIEW_GITIGNORE_ENTRY)
+    for entry in required:
         key = entry.rstrip("/")
         if key not in normalized_existing:
             added_entries.append(entry)

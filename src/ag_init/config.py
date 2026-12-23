@@ -23,6 +23,12 @@ LOCAL_REGISTRY_REL_PATH = ".ag-init/packages.yaml"
 SUPPORTED_RUNTIMES = ("antigravity", "gemini", "codex")
 SUPPORTED_PROFILES = ("full", "lite")
 SUPPORTED_GIT_POLICIES = ("main-only", "branching", "preserve")
+SUPPORTED_REVIEW_MODES = ("t3code", "native")
+SUPPORTED_REVIEW_FALLBACKS = ("disabled", "native")
+SUPPORTED_REVIEW_SEVERITIES = ("critical", "high", "medium", "low", "info")
+DEFAULT_BLOCKING_SEVERITIES = ("critical", "high", "medium")
+SUPPORTED_REASONING_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
+PERSONAL_DEFAULTS_FILENAME = "defaults.yaml"
 
 DEFAULT_LITE_WORKFLOWS = ("plan", "create", "debug", "test", "verify", "status")
 ALL_BASELINE_WORKFLOWS = (
@@ -135,6 +141,110 @@ class ProjectProfileConfig:
 
 
 @dataclass
+class ReviewConfig:
+    """Opt-in project-level review coordination settings stored under `review:` in config.yaml."""
+
+    enabled: bool = False
+    mode: str = "t3code"
+    implementer: str = "antigravity"
+    reviewer: str = "codex"
+    model: str = "gpt-6.3-astra"
+    reasoning_effort: str = "high"
+    read_only: bool = True
+    auto_fix: bool = True
+    max_fix_rounds: int = 3
+    skip_unchanged_code: bool = True
+    blocking_severities: List[str] = field(default_factory=lambda: list(DEFAULT_BLOCKING_SEVERITIES))
+    require_passing_tests: bool = True
+    fallback: str = "disabled"
+
+    def validate(self) -> None:
+        if self.mode not in SUPPORTED_REVIEW_MODES:
+            raise ConfigError(
+                f"Unsupported review.mode '{self.mode}'. Allowed: {', '.join(SUPPORTED_REVIEW_MODES)}."
+            )
+        if self.fallback not in SUPPORTED_REVIEW_FALLBACKS:
+            raise ConfigError(
+                f"Unsupported review.fallback '{self.fallback}'. Allowed: {', '.join(SUPPORTED_REVIEW_FALLBACKS)}."
+            )
+        if not isinstance(self.max_fix_rounds, int) or isinstance(self.max_fix_rounds, bool) or self.max_fix_rounds < 0 or self.max_fix_rounds > 10:
+            raise ConfigError("review.max_fix_rounds must be an integer between 0 and 10.")
+        if self.reasoning_effort and self.reasoning_effort not in SUPPORTED_REASONING_EFFORTS:
+            raise ConfigError(
+                f"Unsupported review.reasoning_effort '{self.reasoning_effort}'. "
+                f"Allowed: {', '.join(SUPPORTED_REASONING_EFFORTS)}."
+            )
+        if not self.blocking_severities:
+            raise ConfigError("review.blocking_severities must contain at least one severity.")
+        for sev in self.blocking_severities:
+            if sev not in SUPPORTED_REVIEW_SEVERITIES:
+                raise ConfigError(
+                    f"Unsupported severity '{sev}' in review.blocking_severities. "
+                    f"Allowed: {', '.join(SUPPORTED_REVIEW_SEVERITIES)}."
+                )
+        for fname in ("implementer", "reviewer", "model", "reasoning_effort"):
+            val = getattr(self, fname)
+            if not str(val).strip():
+                raise ConfigError(f"review.{fname} must not be empty.")
+            _sanitize_value(str(val), f"review.{fname}")
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "enabled": bool(self.enabled),
+            "mode": self.mode,
+            "implementer": self.implementer,
+            "reviewer": self.reviewer,
+            "model": self.model,
+            "reasoning_effort": self.reasoning_effort,
+            "read_only": bool(self.read_only),
+            "auto_fix": bool(self.auto_fix),
+            "max_fix_rounds": int(self.max_fix_rounds),
+            "skip_unchanged_code": bool(self.skip_unchanged_code),
+            "blocking_severities": [s for s in dict.fromkeys(self.blocking_severities)],
+            "require_passing_tests": bool(self.require_passing_tests),
+            "fallback": self.fallback,
+        }
+
+    def is_default(self) -> bool:
+        return self.to_dict() == ReviewConfig().to_dict()
+
+    @classmethod
+    def from_dict(cls, data: Optional[Dict[str, Any]]) -> "ReviewConfig":
+        if not data:
+            return cls()
+        if not isinstance(data, dict):
+            raise ConfigError("'review' section in config.yaml must be a mapping.")
+        defaults = cls()
+        raw_sevs = data.get("blocking_severities")
+        if raw_sevs is None:
+            sevs = list(defaults.blocking_severities)
+        elif isinstance(raw_sevs, list):
+            sevs = [str(s).strip().lower() for s in raw_sevs if str(s).strip()]
+        else:
+            raise ConfigError("review.blocking_severities must be a list of severity names.")
+        raw_rounds = data.get("max_fix_rounds", defaults.max_fix_rounds)
+        if isinstance(raw_rounds, bool) or not isinstance(raw_rounds, int):
+            raise ConfigError("review.max_fix_rounds must be an integer between 0 and 10.")
+        cfg = cls(
+            enabled=bool(data.get("enabled", defaults.enabled)),
+            mode=str(data.get("mode", defaults.mode)).strip().lower(),
+            implementer=str(data.get("implementer", defaults.implementer)).strip().lower(),
+            reviewer=str(data.get("reviewer", defaults.reviewer)).strip().lower(),
+            model=str(data.get("model", defaults.model)).strip(),
+            reasoning_effort=str(data.get("reasoning_effort", defaults.reasoning_effort)).strip().lower(),
+            read_only=bool(data.get("read_only", defaults.read_only)),
+            auto_fix=bool(data.get("auto_fix", defaults.auto_fix)),
+            max_fix_rounds=raw_rounds,
+            skip_unchanged_code=bool(data.get("skip_unchanged_code", defaults.skip_unchanged_code)),
+            blocking_severities=sevs,
+            require_passing_tests=bool(data.get("require_passing_tests", defaults.require_passing_tests)),
+            fallback=str(data.get("fallback", defaults.fallback)).strip().lower(),
+        )
+        cfg.validate()
+        return cfg
+
+
+@dataclass
 class ProjectConfig:
     """Versioned project-local configuration stored in .ag-init/config.yaml."""
 
@@ -153,6 +263,8 @@ class ProjectConfig:
     enabled_integrations: List[str] = field(default_factory=list)
     codex_hooks: bool = False
     codex_mcp: bool = False
+    t3code: bool = False
+    review: ReviewConfig = field(default_factory=ReviewConfig)
     project_profile: ProjectProfileConfig = field(default_factory=ProjectProfileConfig)
 
     def validate(self) -> None:
@@ -177,9 +289,10 @@ class ProjectConfig:
             _sanitize_value(v, f"pinned_packages.{k}")
         _sanitize_value(self.language_in, "language_in")
         _sanitize_value(self.language_out, "language_out")
+        self.review.validate()
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        payload: Dict[str, Any] = {
             "schema_version": self.schema_version,
             "runtimes": list(dict.fromkeys(self.runtimes)),
             "profile": self.profile,
@@ -197,8 +310,13 @@ class ProjectConfig:
                 "hooks": bool(self.codex_hooks),
                 "mcp": bool(self.codex_mcp),
             },
-            "project_profile": self.project_profile.to_dict(),
         }
+        if self.t3code:
+            payload["t3code"] = True
+        if not self.review.is_default():
+            payload["review"] = self.review.to_dict()
+        payload["project_profile"] = self.project_profile.to_dict()
+        return payload
 
     def to_yaml(self) -> str:
         self.validate()
@@ -227,6 +345,8 @@ class ProjectConfig:
             enabled_integrations=[str(i) for i in (data.get("enabled_integrations") or [])],
             codex_hooks=bool(codex_section.get("hooks", False)),
             codex_mcp=bool(codex_section.get("mcp", False)),
+            t3code=bool(data.get("t3code", False)),
+            review=ReviewConfig.from_dict(data.get("review")),
             project_profile=ProjectProfileConfig.from_dict(data.get("project_profile")),
         )
         cfg.validate()
@@ -636,6 +756,39 @@ def parse_runtime_list(raw: Optional[Sequence[str]], *, codex_flag: bool = False
     return list(dict.fromkeys(items))
 
 
+def get_personal_defaults_path() -> Path:
+    """Return cross-platform personal defaults file path (read-only unless user saves it)."""
+    import os
+
+    override = os.environ.get("AG_INIT_CONFIG_DIR")
+    if override:
+        return Path(override) / PERSONAL_DEFAULTS_FILENAME
+    if os.name == "nt":
+        appdata = os.environ.get("APPDATA")
+        if appdata:
+            return Path(appdata) / "ag-init" / PERSONAL_DEFAULTS_FILENAME
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg:
+        return Path(xdg) / "ag-init" / PERSONAL_DEFAULTS_FILENAME
+    return Path.home() / ".config" / "ag-init" / PERSONAL_DEFAULTS_FILENAME
+
+
+def load_personal_defaults() -> Dict[str, Any]:
+    """Load optional personal defaults YAML mapping (strictly read-only)."""
+    path = get_personal_defaults_path()
+    if not path.is_file():
+        return {}
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (yaml.YAMLError, OSError) as exc:
+        raise ConfigError(f"Invalid personal defaults file '{path}': {exc}") from exc
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ConfigError(f"Personal defaults file '{path}' must contain a YAML mapping.")
+    return raw
+
+
 def resolve_effective_config(
     project_dir: Path,
     *,
@@ -652,18 +805,29 @@ def resolve_effective_config(
     selected_workflows: Optional[Sequence[str]] = None,
     codex_hooks: Optional[bool] = None,
     codex_mcp: Optional[bool] = None,
+    t3code: Optional[bool] = None,
+    review_enabled: Optional[bool] = None,
+    review_mode: Optional[str] = None,
+    review_model: Optional[str] = None,
+    review_reasoning_effort: Optional[str] = None,
+    review_fallback: Optional[str] = None,
+    review_max_fix_rounds: Optional[int] = None,
+    review_read_only: Optional[bool] = None,
 ) -> tuple[ProjectConfig, bool]:
-    """Resolve effective config using strict precedence: CLI > persisted config > legacy > defaults.
+    """Resolve effective config using strict precedence: CLI > project config > personal defaults > legacy > defaults.
 
     Returns (config, existed_on_disk). Omitted CLI options must be passed as None so explicit
-    False values (e.g. --no-badges, --no-codex-hooks) override persisted settings accurately.
+    False values (e.g. --no-badges, --no-codex-hooks, --no-t3code) override persisted settings accurately.
     """
     existing = load_project_config(project_dir)
     existed_on_disk = existing is not None
-    cfg = existing if existing is not None else ProjectConfig()
-
-    if existing is None:
-        cfg.runtimes = detect_legacy_runtimes(project_dir)
+    if existing is not None:
+        cfg = existing
+    else:
+        personal = load_personal_defaults()
+        cfg = ProjectConfig.from_dict(personal) if personal else ProjectConfig()
+        if "runtimes" not in personal:
+            cfg.runtimes = detect_legacy_runtimes(project_dir)
         legacy_profile = extract_profile_from_agents_md(project_dir / "AGENTS.md")
         if legacy_profile is not None:
             cfg.project_profile.merge_missing_from(legacy_profile)
@@ -709,6 +873,22 @@ def resolve_effective_config(
         cfg.codex_hooks = codex_hooks
     if codex_mcp is not None:
         cfg.codex_mcp = codex_mcp
+    if t3code is not None:
+        cfg.t3code = t3code
+    if review_enabled is not None:
+        cfg.review.enabled = review_enabled
+    if review_mode is not None:
+        cfg.review.mode = review_mode.strip().lower()
+    if review_model is not None:
+        cfg.review.model = review_model.strip()
+    if review_reasoning_effort is not None:
+        cfg.review.reasoning_effort = review_reasoning_effort.strip().lower()
+    if review_fallback is not None:
+        cfg.review.fallback = review_fallback.strip().lower()
+    if review_max_fix_rounds is not None:
+        cfg.review.max_fix_rounds = review_max_fix_rounds
+    if review_read_only is not None:
+        cfg.review.read_only = review_read_only
 
     cfg.validate()
     return cfg, existed_on_disk
