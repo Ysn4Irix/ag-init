@@ -1,73 +1,114 @@
 # ag-init
 
-Single CLI to install, update, validate, migrate, and restore project-local AI tooling for **Google Antigravity**, **Gemini CLI**, and **OpenAI Codex**. Keeps upstream **AG Kit** and **Antislop** independently updatable with a single shared `.agents/skills/` tree.
+CLI to install, update, validate, migrate, and restore project-local AI tooling for Google Antigravity, Gemini CLI, and OpenAI Codex. Keeps upstream AG Kit and Antislop independently updatable inside one shared `.agents/skills/` tree, with optional T3 Code project actions and an offline-safe code review engine.
+
+Current version: `0.7.0` (Python `>= 3.10`).
+
+## Install
+
+```bash
+# Run directly without installing
+uvx ag-init --path ./my-project
+
+# Or install globally with uv, pipx, or ag-init's installer
+uv tool install .
+ag-init --version
+```
 
 ## Quick Start
 
 ```bash
-# Initialize Antigravity workspace (default)
-uvx ag-init --path ./my-project
+# Initialize an Antigravity workspace (default)
+ag-init --path ./my-project
 
 # Initialize for OpenAI Codex (shared .agents/skills/, 20 .codex/agents/*.toml, 13 explicit $ag-* skills)
-uvx ag-init --path ./my-project --codex
+ag-init --path ./my-project --codex
 
 # Initialize for multiple runtimes without duplicating skills
-uvx ag-init --path ./my-project --runtime antigravity,gemini,codex
+ag-init --path ./my-project --runtime antigravity,gemini,codex
 
-# Offline deterministic preview / init using bundled templates
-uvx ag-init --path ./my-project --skip-upstream --dry-run
+# Offline preview or init using bundled templates
+ag-init --path ./my-project --skip-upstream --dry-run
+
+# Add T3 Code project actions only (no automatic review hook, skill, or model call)
+ag-init --path ./my-project --runtime antigravity,codex --t3code --skip-upstream
 ```
+
+## T3 Code and Verified Reviews
+
+T3 Code compatibility (`--t3code`), skill profile selection (`--profile`), and automatic review enablement (`ag-init review enable`) operate independently.
+
+- **`--t3code`:** Additively merges a `Doctor` action into root `t3.json` using `https://t3.codes/schema/t3.json`. Adds `Review status` and `Review history` when reviews are enabled. Preserves existing user scripts and reports slug collisions as conflicts instead of overwriting.
+- **`ag-init review enable --mode t3code`:** Writes a managed `AGENTS.md` block and `.agents/skills/ag-t3-review/` (`SKILL.md`, `CODEX_REVIEW.md`, `verdict_schema.json`) for in-thread T3 `delegate_task` handoffs on the shared checkout. Because T3 `delegate_task` narrow runtime modes pause for approval instead of enforcing read-only (and `t3 thread start` lacks a read-only sandbox flag), `read_only: true` blocks in T3 mode unless you explicitly set `review.fallback: native`.
+- **`ag-init review enable --mode native`:** Registers a single `Stop` hook in `.agents/hooks.json` (supporting both Antigravity's named-hook schema and AG Kit's flat `antigravity-hooks.schema.json`) that calls `codex exec -s read-only --ephemeral --output-schema` with bounded timeouts and fixed continuation reasons.
+- **One active trigger:** Switching modes or disabling reviews removes only exact `ag-init`-owned triggers and review actions while leaving user hooks, scripts, instructions, and unrelated skills intact.
+- **Code-derived status:** `APPROVED`, `CHANGES_REQUESTED`, `BLOCKED`, and `UNREVIEWED` are computed from bound local evidence in Git-ignored `.ag-review/`. `review status --json` and `review ci --json` exit `0` only on a fresh, verified `APPROVED` result matching the current repo root, worktree, fingerprint, model, read-only requirement, and test outcome.
+- **Personal defaults:** Optional `defaults.yaml` under `AG_INIT_CONFIG_DIR`, `%APPDATA%/ag-init`, or `~/.config/ag-init` provides reusable defaults with precedence `CLI > project config > personal defaults > legacy > defaults`.
+
+```bash
+ag-init review enable --mode t3code
+ag-init review enable --mode native
+ag-init review prepare --task "short scope" --tests-passed --json
+ag-init review record .ag-review/<review-id>/raw-result.json --json
+ag-init review status --json
+ag-init review history
+ag-init review ci --json
+ag-init review cancel
+ag-init review disable
+```
+
+See [docs/t3code-and-review.md](docs/t3code-and-review.md) for the mode comparison, read-only rules, context sent to providers, and troubleshooting steps.
 
 ## Key Commands
 
 | Command | Purpose |
 |---|---|
 | `ag-init` / `ag-init init` | Initialize workspace using shared plan-and-apply with unique backup snapshots |
-| `ag-init update` | 3-way hash merge (`base_hash`, current, incoming); preserves local edits & deletions |
-| `ag-init status [--json]` | Read-only summary of runtimes, profile, packages, local drift, and backups |
-| `ag-init doctor [--json]` | Read-only checks for YAML/JSON/TOML validity, markers, duplicates, broken refs, missing adapters |
+| `ag-init update` | 3-way hash merge (`base_hash`, current, incoming); preserves local edits and deletions |
+| `ag-init status [--json]` | Read-only summary of runtimes, profile, T3/review settings, packages, drift, and backups |
+| `ag-init doctor [--json]` | Read-only checks for YAML/JSON/TOML validity, markers, duplicates, broken refs, hooks, `t3.json`, and review triggers (offline-safe) |
 | `ag-init backups list \| preview <id> \| restore <id>` | Manage preserved `.ag-init-backups/` snapshots (current state backed up before restore) |
 | `ag-init packages list \| install \| update \| remove` | Manage declarative built-in and `.ag-init/packages.yaml` packages with dependency closure |
 | `ag-init migrate [--dry-run] [--json]` | Consolidate legacy `.codex/skills/`, mixed-fork duplicates, and legacy `ag-kit:codex` blocks |
 | `ag-init rules list \| add \| sync` | Manage `AGENTS.md` rules using persisted runtime, language, badges, and profile config |
 | `ag-init measure [--json]` | Report always-loaded bytes, skill counts, duplicates, and labeled token estimates |
 | `ag-init handoff` | Generate a concise session handoff document |
-| `ag-init review [enable\|disable\|prepare\|record\|status\|history\|cancel\|ci]` | Opt-in independent code review coordination (`t3code` & `native` modes) |
+| `ag-init review [enable\|disable\|prepare\|record\|status\|history\|cancel\|ci\|hook]` | Configure, run, record, inspect, and gate independent code reviews |
 | `ag-init install` / `ag-init uninstall` / `ag-init update --self` | Manage global `ag-init` installation |
 
 ## Common Options
 
 - `--runtime antigravity,gemini,codex` (or `--codex` shorthand)
-- `--profile full|lite` and `--workflow <name>`
+- `--profile full|lite` and `--workflow <name>` (`full`: 13 default workflows; `lite`: 6)
 - `--language-in <lang>` / `--language-out <lang>`
 - `--badges` / `--no-badges` (default: prohibit decorative badges)
 - `--git-policy preserve|main-only|branching`
 - `--exclude ag-kit|antislop-ai` (or `--no-ag-kit` / `--no-antislop`)
 - `--include-rule <id>` / `--exclude-rule <id>` / `--rules-dir <dir>`
-- `--codex-hooks` / `--codex-mcp` (opt-in; preserves existing entries; no secrets or global writes)
+- `--codex-hooks` / `--no-codex-hooks` and `--codex-mcp` / `--no-codex-mcp` (opt-in; preserves existing entries; no secrets or global writes)
 - `--t3code` / `--no-t3code` (opt-in root `t3.json` project actions; independent from review enablement)
 - `--skip-upstream` (use bundled templates offline)
 - `--dry-run` (side-effect free preview; unknown remote upstream state labeled explicitly)
 
 ## Exit Codes
 
-- `0`: Success / healthy
+- `0`: Success, healthy diagnostics, or fresh verified `APPROVED` review status
 - `1`: Runtime, I/O, integrity, or installation failure
-- `2`: Unresolved 3-way conflict, duplicate skill, or custom legacy marker
-- `3`: Validation error (invalid config/TOML/YAML/JSON/markers, unsafe path/symlink, dependency cycle, `doctor` errors)
+- `2`: Unresolved 3-way conflict, duplicate skill, custom legacy marker, or non-approved review status
+- `3`: Validation error (invalid config/TOML/YAML/JSON/markers, unsafe path/symlink, dependency cycle, `doctor` errors, or malformed review payload)
 
 ## Documentation
 
-- [Architecture & Usage Guide](docs/architecture-and-usage.md)
-- [Migration & Recovery Guide](docs/migration-and-recovery.md)
-- [Troubleshooting & Exit Codes](docs/troubleshooting.md)
-- [T3 Code Integration & Verified Reviews](docs/t3code-and-review.md)
+- [Architecture and Usage Guide](docs/architecture-and-usage.md)
+- [T3 Code Integration and Verified Reviews](docs/t3code-and-review.md)
+- [Migration and Recovery Guide](docs/migration-and-recovery.md)
+- [Troubleshooting and Exit Codes](docs/troubleshooting.md)
 - [Configuration Example](docs/config-example.yaml)
 - [Changelog](CHANGELOG.md)
 - [Progress Tracker](docs/plans/ag-init-architecture.md)
 
-## CI/CD & Releases
+## CI/CD and Releases
 
-- Matrix CI runs across Python 3.10–3.14 on Linux and Windows ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
-- Optional integrations (`playwright-cli`, `context7-mcp`, `gh-ci-repair`, `pr-comments`, `ticket-decomposition`) are opt-in via the declarative registry and never auto-installed on your machine.
-- Local commits are made on `main`; pushes, tags, releases, and publishing always require explicit user authorization.
+- Matrix CI runs across Python 3.10 to 3.14 on Linux and Windows ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
+- Optional integrations (`playwright-cli`, `context7-mcp`, `gh-ci-repair`, `pr-comments`, `ticket-decomposition`) are opt-in through the declarative registry and are not auto-installed on your machine.
+- Development commits stay on `main`. Pushes, tags, releases, and publishing require explicit approval each time.
