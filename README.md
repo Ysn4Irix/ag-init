@@ -2,7 +2,7 @@
 
 CLI to install, update, validate, migrate, and restore project-local AI tooling for Google Antigravity, Gemini CLI, and OpenAI Codex. Keeps upstream AG Kit and Antislop independently updatable inside one shared `.agents/skills/` tree, with optional T3 Code project actions and an offline-safe code review engine.
 
-Current version: `0.7.1` (Python `>= 3.10`).
+Current version: `0.7.2` (Python `>= 3.10`).
 
 ## Install
 
