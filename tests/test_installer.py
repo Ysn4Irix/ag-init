@@ -141,6 +141,7 @@ def test_uninstall_ag_init_dry_run(monkeypatch):
 
 def test_uninstall_ag_init_execution_mocked(monkeypatch, mocker):
     monkeypatch.setattr("ag_init.installer.detect_available_backends", lambda: ["uv"])
+    monkeypatch.setattr("ag_init.installer._prepare_windows_self_removal", lambda: None)
     mocker.patch("ag_init.installer.run_command", return_value=(0, "Uninstalled 1 executable: ag-init", ""))
 
     success, output, cmd = uninstall_ag_init()

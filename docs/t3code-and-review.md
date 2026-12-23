@@ -34,8 +34,9 @@ ag-init review disable
 ## Read-Only & Verification Rules
 
 - **Derived verdicts:** `APPROVED` requires a fresh matching `repo_root`, `worktree_id`, `fingerprint`, exact `model_observed == model_requested`, `source_verified: true`, `read_only_enforced: true` (when `read_only: true`), zero unresolved blocking findings, and passing test evidence (when `require_passing_tests: true`).
-- **Advisory results:** Unverified results are labeled `advisory: true` and derive `UNREVIEWED`.
-- **Budget & safety:** At most `1 + max_fix_rounds` rounds (default 4) per task, per-worktree locking in `.ag-review/locks/`, atomic state updates, secret redaction, traversal/symlink rejection on `proposed_tests`, and fixed Stop-hook continuation reasons (never injecting raw model output).
+- **Advisory results:** Unverified results (including any JSON imported via `ag-init review record`) are labeled `advisory: true` and derive `UNREVIEWED`. Only an actual trusted execution adapter can verify provenance.
+- **Codex CLI version:** Native mode invokes `codex exec -m ... --effort ... -s read-only --ephemeral --output-schema`. Tested against `codex-cli 0.180.0` (`0.179.0` rejects `--effort`).
+- **Budget & safety:** At most `1 + max_fix_rounds` rounds (default 4) per task, per-worktree locking in `.ag-review/locks/`, atomic state updates, secret redaction (including `state.json`), traversal/symlink rejection on `proposed_tests`, and fixed Stop-hook continuation reasons (respecting `auto_fix: false` and never injecting raw model output).
 - **Root `t3.json`:** Uses `https://t3.codes/schema/t3.json`. Adds `Doctor` when `--t3code` is enabled, plus `Review status` and `Review history` when reviews are enabled. Preserves all user scripts and flags slug collisions as conflicts instead of overwriting.
 - **Instruction-driven triggers:** In T3 mode, an agent can skip an instruction-driven trigger; use `ag-init review ci --json` as an optional enforceable CI gate (no mandatory Git hook is installed).
 

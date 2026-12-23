@@ -183,7 +183,7 @@ def merge_t3_json(
         out_data["$schema"] = T3_SCHEMA_URL
     if new_scripts:
         out_data["scripts"] = new_scripts
-    elif "scripts" in out_data and not out_data["scripts"]:
+    else:
         out_data.pop("scripts", None)
 
     # Preserve removal of file only when we owned everything and nothing else remains

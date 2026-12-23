@@ -15,8 +15,7 @@ ANTIGRAVITY_FLAT_STOP_MATCHER = "*"
 
 
 def _review_hook_command() -> str:
-    py_cmd = "python3" if sys.platform != "win32" else "python"
-    return f"{py_cmd} -m ag_init.review_hook"
+    return "ag-init review hook"
 
 
 def build_antigravity_review_hook_entry() -> Dict[str, Any]:
@@ -51,6 +50,10 @@ def _is_flat_hooks_schema(data: Dict[str, Any]) -> bool:
     return False
 
 
+def _command_is_review_hook(cmd: str) -> bool:
+    return "ag_init.review_hook" in cmd or "ag-init review hook" in cmd
+
+
 def antigravity_hooks_has_review(data: Any) -> bool:
     """Return True if `.agents/hooks.json` contains a managed review Stop hook in either supported schema."""
     if not isinstance(data, dict):
@@ -60,7 +63,7 @@ def antigravity_hooks_has_review(data: Any) -> bool:
     stop_list = data.get("Stop")
     if isinstance(stop_list, list):
         for item in stop_list:
-            if isinstance(item, dict) and "ag_init.review_hook" in str(item.get("command") or ""):
+            if isinstance(item, dict) and _command_is_review_hook(str(item.get("command") or "")):
                 return True
     return False
 
@@ -103,7 +106,7 @@ def merge_antigravity_hooks_json(
         if enable_review_hook:
             if desired_item in stop_list:
                 owns_entry = True
-            elif any(isinstance(i, dict) and "ag_init.review_hook" in str(i.get("command") or "") for i in stop_list):
+            elif any(isinstance(i, dict) and _command_is_review_hook(str(i.get("command") or "")) for i in stop_list):
                 warnings.append(
                     f"Existing review hook entry in {ANTIGRAVITY_HOOKS_REL} was modified locally and preserved untouched."
                 )
@@ -118,7 +121,7 @@ def merge_antigravity_hooks_json(
                 if item == desired_item:
                     changed = True
                     continue
-                if isinstance(item, dict) and "ag_init.review_hook" in str(item.get("command") or ""):
+                if isinstance(item, dict) and _command_is_review_hook(str(item.get("command") or "")):
                     warnings.append(
                         f"Modified review hook entry in {ANTIGRAVITY_HOOKS_REL} preserved for manual review."
                     )

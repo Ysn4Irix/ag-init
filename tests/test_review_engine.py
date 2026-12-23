@@ -247,7 +247,7 @@ def test_t3_happy_path_round_trip_and_edit_invalidates_approval(tmp_path: Path):
         findings=[_sample_finding("F-1", "high", "open")],
         proposed_tests=[{"path": "tests/test_add.py", "description": "regression", "content": "def test_add(): pass\n"}],
     )
-    rec1 = record_review_result(repo, cfg, v1)
+    rec1 = record_review_result(repo, cfg, v1, trusted_adapter=True)
     assert rec1["derived_status"] == "CHANGES_REQUESTED"
     assert (repo / ".ag-review" / prep1["review_id"] / "tests" / "tests" / "test_add.py").is_file()
     assert derive_review_status(repo, cfg)["exit_code"] != 0
@@ -258,7 +258,8 @@ def test_t3_happy_path_round_trip_and_edit_invalidates_approval(tmp_path: Path):
     assert prep2["request"]["round_number"] == 2
     assert len(prep2["request"]["prior_findings"]) == 1
     v2 = _make_verdict(prep2["request"], verdict="APPROVED", findings=[])
-    rec2 = record_review_result(repo, cfg, v2)
+    v2["followup_table"] = [{"finding_id": "F-1", "status": "fixed", "evidence": "add() now returns a + b"}]
+    rec2 = record_review_result(repo, cfg, v2, trusted_adapter=True)
     assert rec2["derived_status"] == "APPROVED"
 
     st = derive_review_status(repo, cfg)
@@ -297,10 +298,15 @@ def test_read_only_enforcement_blocks_without_silent_fallback_and_no_duplicates(
     assert prep["status"] == "BLOCKED"
     assert "read-only" in prep["reason"].lower()
 
-    # Duplicate call while pending does NOT create a second request
+    # Blocked route does NOT hold an in-flight request (switching to native fallback works immediately).
+    cfg.review.fallback = "native"
+    prep_fb = prepare_review_request(repo, cfg, task="ro-check", checks_passed=True)
+    assert prep_fb["action"] == "prepared"
+
+    # Duplicate call while an active prepared request exists does NOT create a second request.
     prep_dup = prepare_review_request(repo, cfg, task="ro-check", checks_passed=True)
     assert prep_dup["action"] == "pending_exists"
-    assert prep_dup["request"]["review_id"] == prep["review_id"]
+    assert prep_dup["request"]["review_id"] == prep_fb["review_id"]
 
 
 def test_native_fallback_runs_fake_codex_read_only(tmp_path: Path, monkeypatch):
@@ -333,25 +339,25 @@ def test_invalid_tampered_wrong_model_unverified_and_traversal_rejected(tmp_path
     # Wrong model -> UNREVIEWED
     prep = prepare_review_request(repo, cfg, task="sec", checks_passed=True, host_read_only_enforced=True)
     bad_model = _make_verdict(prep["request"], model_observed="other-model")
-    rec_model = record_review_result(repo, cfg, bad_model)
+    rec_model = record_review_result(repo, cfg, bad_model, trusted_adapter=True)
     assert rec_model["derived_status"] == "UNREVIEWED"
 
-    # Unverified source -> advisory, UNREVIEWED
+    # Unverified source -> advisory, UNREVIEWED (even when raw JSON claims source_verified=True without trusted_adapter)
     prep2 = prepare_review_request(repo, cfg, task="sec2", checks_passed=True, host_read_only_enforced=True)
-    unverified = _make_verdict(prep2["request"], source_verified=False)
-    rec_unv = record_review_result(repo, cfg, unverified)
+    unverified = _make_verdict(prep2["request"], source_verified=True)
+    rec_unv = record_review_result(repo, cfg, unverified, trusted_adapter=False)
     assert rec_unv["derived_status"] == "UNREVIEWED"
     assert rec_unv["advisory"] is True
 
     # APPROVED verdict despite open high finding -> CHANGES_REQUESTED
     prep3 = prepare_review_request(repo, cfg, task="sec3", checks_passed=True, host_read_only_enforced=True)
     contradictory = _make_verdict(prep3["request"], verdict="APPROVED", findings=[_sample_finding("F-9", "high", "open")])
-    rec_con = record_review_result(repo, cfg, contradictory)
+    rec_con = record_review_result(repo, cfg, contradictory, trusted_adapter=True)
     assert rec_con["derived_status"] == "CHANGES_REQUESTED"
 
     # Missing required test evidence -> UNREVIEWED
     prep4 = prepare_review_request(repo, cfg, task="sec4", checks_passed=None, host_read_only_enforced=True)
-    rec_notest = record_review_result(repo, cfg, _make_verdict(prep4["request"], verdict="APPROVED"))
+    rec_notest = record_review_result(repo, cfg, _make_verdict(prep4["request"], verdict="APPROVED"), trusted_adapter=True)
     assert rec_notest["derived_status"] == "UNREVIEWED"
 
     # Path traversal in proposed_tests -> rejected
@@ -394,9 +400,9 @@ def test_budget_no_progress_lock_and_cancel(tmp_path: Path):
 
     # Round 1 & Round 2 complete -> budget (1 + 1 = 2) exhausted on Round 3
     p1 = prepare_review_request(repo, cfg, task="budget", checks_passed=True, host_read_only_enforced=True)
-    record_review_result(repo, cfg, _make_verdict(p1["request"], verdict="CHANGES_REQUESTED", findings=[_sample_finding("F-1")]))
+    record_review_result(repo, cfg, _make_verdict(p1["request"], verdict="CHANGES_REQUESTED", findings=[_sample_finding("F-1")]), trusted_adapter=True)
     p2 = prepare_review_request(repo, cfg, task="budget", checks_passed=True, host_read_only_enforced=True)
-    record_review_result(repo, cfg, _make_verdict(p2["request"], verdict="CHANGES_REQUESTED", findings=[_sample_finding("F-1")]))
+    record_review_result(repo, cfg, _make_verdict(p2["request"], verdict="CHANGES_REQUESTED", findings=[_sample_finding("F-1")]), trusted_adapter=True)
     p3 = prepare_review_request(repo, cfg, task="budget", checks_passed=True, host_read_only_enforced=True)
     assert p3["action"] == "blocked"
     assert p3["status"] == "BLOCKED"

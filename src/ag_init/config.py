@@ -140,6 +140,14 @@ class ProjectProfileConfig:
         return changed
 
 
+def _parse_bool(value: Any, field_name: str, default: bool) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    raise ConfigError(f"'{field_name}' in {CONFIG_REL_PATH} must be a boolean (true/false), got {value!r}.")
+
+
 @dataclass
 class ReviewConfig:
     """Opt-in project-level review coordination settings stored under `review:` in config.yaml."""
@@ -226,18 +234,18 @@ class ReviewConfig:
         if isinstance(raw_rounds, bool) or not isinstance(raw_rounds, int):
             raise ConfigError("review.max_fix_rounds must be an integer between 0 and 10.")
         cfg = cls(
-            enabled=bool(data.get("enabled", defaults.enabled)),
+            enabled=_parse_bool(data.get("enabled"), "review.enabled", defaults.enabled),
             mode=str(data.get("mode", defaults.mode)).strip().lower(),
             implementer=str(data.get("implementer", defaults.implementer)).strip().lower(),
             reviewer=str(data.get("reviewer", defaults.reviewer)).strip().lower(),
             model=str(data.get("model", defaults.model)).strip(),
             reasoning_effort=str(data.get("reasoning_effort", defaults.reasoning_effort)).strip().lower(),
-            read_only=bool(data.get("read_only", defaults.read_only)),
-            auto_fix=bool(data.get("auto_fix", defaults.auto_fix)),
+            read_only=_parse_bool(data.get("read_only"), "review.read_only", defaults.read_only),
+            auto_fix=_parse_bool(data.get("auto_fix"), "review.auto_fix", defaults.auto_fix),
             max_fix_rounds=raw_rounds,
-            skip_unchanged_code=bool(data.get("skip_unchanged_code", defaults.skip_unchanged_code)),
+            skip_unchanged_code=_parse_bool(data.get("skip_unchanged_code"), "review.skip_unchanged_code", defaults.skip_unchanged_code),
             blocking_severities=sevs,
-            require_passing_tests=bool(data.get("require_passing_tests", defaults.require_passing_tests)),
+            require_passing_tests=_parse_bool(data.get("require_passing_tests"), "review.require_passing_tests", defaults.require_passing_tests),
             fallback=str(data.get("fallback", defaults.fallback)).strip().lower(),
         )
         cfg.validate()
@@ -343,9 +351,9 @@ class ProjectConfig:
             selected_workflows=[str(w) for w in (data.get("selected_workflows") or [])],
             pinned_packages={str(k): str(v) for k, v in (data.get("pinned_packages") or {}).items()},
             enabled_integrations=[str(i) for i in (data.get("enabled_integrations") or [])],
-            codex_hooks=bool(codex_section.get("hooks", False)),
-            codex_mcp=bool(codex_section.get("mcp", False)),
-            t3code=bool(data.get("t3code", False)),
+            codex_hooks=_parse_bool(codex_section.get("hooks"), "codex.hooks", False),
+            codex_mcp=_parse_bool(codex_section.get("mcp"), "codex.mcp", False),
+            t3code=_parse_bool(data.get("t3code"), "t3code", False),
             review=ReviewConfig.from_dict(data.get("review")),
             project_profile=ProjectProfileConfig.from_dict(data.get("project_profile")),
         )

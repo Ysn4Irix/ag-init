@@ -22,7 +22,7 @@ Do not invoke it for pure questions, planning turns, or status checks.
 3. Check the read-only enforcement constraint reported by `prepare`:
    - T3 `delegate_task` narrow `runtimeMode` values pause for approval; they do **not** guarantee read-only enforcement.
    - If `review.read_only: true` and the host cannot enforce read-only:
-     - If `review.fallback: native` is configured, run `ag-init review` (which invokes `codex exec -s read-only`).
+     - If `review.fallback: native` is configured, run `ag-init review` (which claims the prepared request and invokes `codex exec -s read-only` once).
      - If `review.fallback: disabled`, stop and report `BLOCKED` — do **not** silently switch providers, models, or permissions.
 4. When invoking T3's in-thread `delegate_task`:
    - Pass the exact `review_id`, `repo_root`, `worktree_id`, `base_ref`, `fingerprint`, and prior findings from `.ag-review/<review-id>/request.json`.

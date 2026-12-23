@@ -939,6 +939,7 @@ def review_run(
             base_ref=base,
             checks_passed=tests_passed,
             checks_commands=checks_cmd,
+            allow_claim_prepared=True,
         )
     except ReviewError as exc:
         console.print(f"[bold red]Review error:[/bold red] {exc}")
@@ -1067,7 +1068,7 @@ def review_prepare(
         print(json.dumps(out, indent=2))
     else:
         console.print(f"[bold]{out['status']}[/bold]: {out['reason']}")
-    if out["action"] == "blocked":
+    if out["action"] in ("blocked", "disabled"):
         raise typer.Exit(code=EXIT_CONFLICT)
 
 
@@ -1085,7 +1086,13 @@ def review_record(
     try:
         raw = json.loads(result_file.read_text(encoding="utf-8"))
         config, _ = resolve_effective_config(target_dir)
-        record = record_review_result(target_dir, config, raw, checks_passed=tests_passed)
+        record = record_review_result(
+            target_dir,
+            config,
+            raw,
+            checks_passed=tests_passed,
+            trusted_adapter=False,
+        )
     except (json.JSONDecodeError, OSError, ConfigError, PathSafetyError, ReviewError) as exc:
         console.print(f"[bold red]Review validation error:[/bold red] {exc}")
         raise typer.Exit(code=EXIT_VALIDATION)

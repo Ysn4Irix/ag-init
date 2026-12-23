@@ -185,8 +185,17 @@ def compute_workspace_snapshot(
     rc_branch, branch_out, _ = _run_git(worktree_path, ["branch", "--show-current"], text=True)
     branch = branch_out.strip() if rc_branch == 0 and branch_out.strip() else ("UNBORN" if unborn else "DETACHED")
 
-    if base_ref:
+    if base_ref and base_ref != "UNBORN":
+        rc_base, base_commit_out, base_err = _run_git(
+            worktree_path, ["rev-parse", "--verify", f"{base_ref}^{{commit}}"], text=True
+        )
+        if rc_base != 0:
+            raise ReviewError(
+                f"Invalid or nonexistent base ref '{base_ref}': {base_err.strip() or 'commit not found'}."
+            )
         effective_base = base_ref
+    elif base_ref == "UNBORN":
+        effective_base = "UNBORN"
     elif unborn:
         effective_base = "UNBORN"
     else:
@@ -249,23 +258,25 @@ def compute_workspace_snapshot(
 
     # Include committed delta relative to base_ref if base_ref differs from HEAD
     if not unborn and effective_base not in ("UNBORN", head_commit):
-        rc_b, base_diff, _ = _run_git(
+        rc_b, base_diff, base_diff_err = _run_git(
             worktree_path,
             ["diff", "--binary", effective_base, head_commit, "--", ".", ":(exclude).ag-review", ":(exclude).ag-init-backups", ":(exclude).ag-kit-backups"],
             text=False,
         )
-        if rc_b == 0:
-            hasher.update(b"base_diff:\n")
-            hasher.update(base_diff)
-        rc_bn, base_names, _ = _run_git(
+        if rc_b != 0:
+            raise ReviewError(f"git diff against base '{effective_base}' failed: {base_diff_err.strip()}")
+        hasher.update(b"base_diff:\n")
+        hasher.update(base_diff)
+        rc_bn, base_names, base_names_err = _run_git(
             worktree_path, ["diff", "--name-only", "-z", effective_base, head_commit], text=False
         )
-        if rc_bn == 0:
-            for item in base_names.split(b"\x00"):
-                if item:
-                    rel = item.decode("utf-8", errors="replace").replace("\\", "/")
-                    if not _is_excluded_rel(rel):
-                        changed_set.add(rel)
+        if rc_bn != 0:
+            raise ReviewError(f"git diff --name-only against base '{effective_base}' failed: {base_names_err.strip()}")
+        for item in base_names.split(b"\x00"):
+            if item:
+                rel = item.decode("utf-8", errors="replace").replace("\\", "/")
+                if not _is_excluded_rel(rel):
+                    changed_set.add(rel)
 
     # Staged diff (works even on unborn HEAD)
     _, staged_diff, _ = _run_git(
@@ -363,6 +374,9 @@ def _default_state() -> Dict[str, Any]:
         "baseline_ref": None,
         "active_task": None,
         "rounds_by_task": {},
+        "no_progress_by_task": {},
+        "open_findings_by_task": {},
+        "check_results": {},
         "pending_request": None,
         "latest_review_id": None,
         "history": [],
@@ -452,6 +466,29 @@ def _load_verdict_file(project_dir: Path, review_id: str) -> Optional[Dict[str, 
         return None
 
 
+def _check_result_key(task_key: str, fingerprint: str) -> str:
+    return f"{task_key}:{fingerprint}"
+
+
+def _set_pending_status(project_dir: Path, worktree_id: str, review_id: str, status: str) -> None:
+    with worktree_lock(project_dir, worktree_id):
+        state = load_review_state(project_dir)
+        pending = state.get("pending_request")
+        if isinstance(pending, dict) and pending.get("review_id") == review_id:
+            pending["status"] = status
+            state["pending_request"] = pending
+            save_review_state(project_dir, state)
+
+
+def _release_pending_if_matches(project_dir: Path, worktree_id: str, review_id: str) -> None:
+    with worktree_lock(project_dir, worktree_id):
+        state = load_review_state(project_dir)
+        pending = state.get("pending_request")
+        if isinstance(pending, dict) and pending.get("review_id") == review_id:
+            state["pending_request"] = None
+            save_review_state(project_dir, state)
+
+
 def prepare_review_request(
     project_dir: Path,
     config: ProjectConfig,
@@ -463,17 +500,27 @@ def prepare_review_request(
     acceptance_criteria: Optional[Sequence[str]] = None,
     host_read_only_enforced: Optional[bool] = None,
     force: bool = False,
+    allow_claim_prepared: bool = False,
 ) -> Dict[str, Any]:
     """Prepare and persist a pending review request for the current checkout.
 
     Enforces:
+    - opt-in check before creating any `.ag-review/` directory or file
     - per-worktree locking
-    - no duplicate request while an active unexpired request may still be running
-    - skip unchanged code when `skip_unchanged_code` is enabled
-    - persistent round budget (`1 + max_fix_rounds`)
-    - explicit T3 read-only limitation reporting (never silently falls back)
+    - explicit route/read-only check (blocked routes never hold an in-flight request)
+    - claiming an existing prepared request for single-shot dispatch when `allow_claim_prepared=True`
+    - no duplicate request while an active dispatched request may still be running
+    - skip unchanged code only when fingerprint, branch, task, policy, AND check evidence match
+    - persistent task-scoped round budget (`1 + max_fix_rounds`) and prior findings
     """
     rcfg = config.review
+    if not rcfg.enabled:
+        return {
+            "action": "disabled",
+            "status": "UNREVIEWED",
+            "reason": "Reviews are disabled (`review.enabled: false`); run `ag-init review enable --mode t3code|native`.",
+        }
+
     effective_base = base_ref
     if effective_base is None:
         existing_state = load_review_state(project_dir)
@@ -481,16 +528,47 @@ def prepare_review_request(
 
     snap = compute_workspace_snapshot(project_dir, base_ref=effective_base)
     tkey = _task_key(snap, task)
+    ckey = _check_result_key(tkey, snap.fingerprint)
     max_total_rounds = 1 + int(rcfg.max_fix_rounds)
+    effective_policy = _effective_review_policy(config)
 
     with worktree_lock(project_dir, snap.worktree_id):
         state = load_review_state(project_dir)
         if state.get("baseline_ref") is None:
             state["baseline_ref"] = snap.base_ref
 
+        check_results = dict(state.get("check_results") or {})
+        if checks_passed is not None:
+            check_results[ckey] = bool(checks_passed)
+            state["check_results"] = check_results
+
         pending = state.get("pending_request")
         if isinstance(pending, dict) and pending.get("review_id") not in set(state.get("cancelled_review_ids") or []):
             if not _pending_is_expired(pending):
+                if (
+                    allow_claim_prepared
+                    and pending.get("status") == "prepared"
+                    and not pending.get("read_only_blocker")
+                    and (pending.get("snapshot") or {}).get("fingerprint") == snap.fingerprint
+                    and pending.get("policy") == effective_policy
+                ):
+                    if checks_passed is not None:
+                        pending["checks_passed"] = bool(checks_passed)
+                    if checks_commands:
+                        pending["checks_commands"] = [redact_secrets(c) for c in checks_commands]
+                    state["pending_request"] = pending
+                    save_review_state(project_dir, state)
+                    return {
+                        "action": "prepared",
+                        "status": "UNREVIEWED",
+                        "reason": f"Claimed prepared review request '{pending['review_id']}'.",
+                        "review_id": pending["review_id"],
+                        "request_path": f"{REVIEW_DIR_NAME}/{pending['review_id']}/request.json",
+                        "request": pending,
+                        "claimed_existing": True,
+                    }
+                if checks_passed is not None:
+                    save_review_state(project_dir, state)
                 return {
                     "action": "pending_exists",
                     "status": "UNREVIEWED",
@@ -506,21 +584,28 @@ def prepare_review_request(
         latest_id = state.get("latest_review_id")
         latest_verdict = _load_verdict_file(project_dir, latest_id) if latest_id else None
 
-        # Skip unchanged code when already freshly reviewed for the same task/fingerprint/policy
+        # Skip unchanged code when already freshly reviewed for the same task/branch/fingerprint/policy
         if (
             not force
             and rcfg.skip_unchanged_code
             and latest_verdict is not None
             and latest_verdict.get("fingerprint") == snap.fingerprint
             and latest_verdict.get("worktree_id") == snap.worktree_id
+            and latest_verdict.get("branch") == snap.branch
             and latest_verdict.get("task_key") == tkey
-            and latest_verdict.get("policy") == _effective_review_policy(config)
+            and latest_verdict.get("policy") == effective_policy
         ):
+            if checks_passed is not None:
+                save_review_state(project_dir, state)
             status_info = derive_review_status(project_dir, config, base_ref=effective_base)
             return {
                 "action": "skipped_unchanged",
                 "status": status_info["status"],
-                "reason": "Code fingerprint and policy are unchanged since the last review.",
+                "reason": (
+                    "Check failure recorded; previous approval revoked."
+                    if checks_passed is False
+                    else "Code fingerprint and policy are unchanged since the last review."
+                ),
                 "review_id": latest_id,
                 "status_info": status_info,
             }
@@ -538,7 +623,8 @@ def prepare_review_request(
                 "remaining_rounds": 0,
             }
 
-        if int(state.get("consecutive_no_progress") or 0) >= 2 and not force:
+        no_progress_by_task = dict(state.get("no_progress_by_task") or {})
+        if int(no_progress_by_task.get(tkey, 0)) >= 2 and not force:
             return {
                 "action": "blocked",
                 "status": "BLOCKED",
@@ -546,7 +632,7 @@ def prepare_review_request(
                 "remaining_rounds": max(0, max_total_rounds - completed_for_task),
             }
 
-        # Determine route & read-only enforcement explicitly
+        # Determine route & read-only enforcement explicitly BEFORE creating a pending request
         route = rcfg.mode
         read_only_blocker: Optional[str] = None
         if rcfg.mode == "t3code" and rcfg.read_only:
@@ -563,8 +649,18 @@ def prepare_review_request(
                     "`review.read_only: false` explicitly if you accept a writable host."
                 )
 
+        if read_only_blocker:
+            # Never store a blocked route as an in-flight pending request (R1 / R4).
+            return {
+                "action": "blocked",
+                "status": "BLOCKED",
+                "reason": read_only_blocker,
+                "route": route,
+                "remaining_rounds": max(0, max_total_rounds - completed_for_task),
+            }
+
         prior_findings: List[Dict[str, Any]] = []
-        if latest_verdict and isinstance(latest_verdict.get("findings"), list):
+        if latest_verdict and latest_verdict.get("task_key") == tkey and isinstance(latest_verdict.get("findings"), list):
             prior_findings = [
                 f for f in latest_verdict["findings"]
                 if isinstance(f, dict) and f.get("status") != "fixed"
@@ -573,12 +669,14 @@ def prepare_review_request(
         round_number = completed_for_task + 1
         ts_slug = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         review_id = f"rev-{ts_slug}-r{round_number}-{uuid.uuid4().hex[:6]}"
+        safe_task = redact_secrets(task)
 
         request: Dict[str, Any] = {
             "schema_version": 1,
             "review_id": review_id,
+            "status": "prepared",
             "created_at": _now_iso(),
-            "task": redact_secrets(task),
+            "task": safe_task,
             "task_key": tkey,
             "round_number": round_number,
             "max_total_rounds": max_total_rounds,
@@ -586,12 +684,12 @@ def prepare_review_request(
             "mode": rcfg.mode,
             "route": route,
             "read_only_required": bool(rcfg.read_only),
-            "read_only_blocker": read_only_blocker,
+            "read_only_blocker": None,
             "model_requested": rcfg.model,
             "reasoning_effort": rcfg.reasoning_effort,
             "implementer": rcfg.implementer,
             "reviewer": rcfg.reviewer,
-            "policy": _effective_review_policy(config),
+            "policy": effective_policy,
             "snapshot": snap.to_dict(),
             "checks_passed": checks_passed,
             "checks_commands": [redact_secrets(c) for c in (checks_commands or [])],
@@ -603,15 +701,14 @@ def prepare_review_request(
         rdir.mkdir(parents=True, exist_ok=True)
         atomic_write_text(rdir / "request.json", json.dumps(request, indent=2) + "\n")
 
-        state["active_task"] = task
+        state["active_task"] = safe_task
         state["pending_request"] = request
         save_review_state(project_dir, state)
 
-        action = "blocked" if read_only_blocker else "prepared"
         return {
-            "action": action,
-            "status": "BLOCKED" if read_only_blocker else "UNREVIEWED",
-            "reason": read_only_blocker or f"Prepared review request '{review_id}' (round {round_number}/{max_total_rounds}).",
+            "action": "prepared",
+            "status": "UNREVIEWED",
+            "reason": f"Prepared review request '{review_id}' (round {round_number}/{max_total_rounds}).",
             "review_id": review_id,
             "request_path": f"{REVIEW_DIR_NAME}/{review_id}/request.json",
             "request": request,
@@ -683,6 +780,19 @@ def _validate_verdict_payload(payload: Any) -> Tuple[Optional[Dict[str, Any]], L
         if key not in payload:
             errors.append(f"Missing required field '{key}'.")
 
+    for skey in (
+        "review_id",
+        "release_recommendation",
+        "base_ref",
+        "reviewed_revision",
+        "fingerprint",
+        "worktree_id",
+        "repo_root",
+        "model_requested",
+        "model_observed",
+    ):
+        if skey in payload and not isinstance(payload.get(skey), str):
+            errors.append(f"Field '{skey}' must be a string.")
     if payload.get("verdict") not in VALID_VERDICTS:
         errors.append(f"Invalid verdict {payload.get('verdict')!r}; expected one of {VALID_VERDICTS}.")
     if payload.get("source_mode") not in VALID_SOURCE_MODES:
@@ -708,6 +818,9 @@ def _validate_verdict_payload(payload: Any) -> Tuple[Optional[Dict[str, Any]], L
             for fk in ("id", "severity", "category", "path", "line", "impact", "repro", "expected", "observed", "fix", "status"):
                 if fk not in item:
                     errors.append(f"findings[{idx}] missing required field '{fk}'.")
+            for fsk in ("id", "path", "impact", "repro", "expected", "observed", "fix"):
+                if fsk in item and not isinstance(item.get(fsk), str):
+                    errors.append(f"findings[{idx}].{fsk} must be a string.")
             if item.get("severity") not in VALID_SEVERITIES:
                 errors.append(f"findings[{idx}].severity invalid: {item.get('severity')!r}.")
             if item.get("category") not in VALID_CATEGORIES:
@@ -726,6 +839,8 @@ def _validate_verdict_payload(payload: Any) -> Tuple[Optional[Dict[str, Any]], L
             if not isinstance(item, dict):
                 errors.append(f"followup_table[{idx}] must be an object.")
                 continue
+            if not isinstance(item.get("finding_id"), str) or not isinstance(item.get("evidence"), str):
+                errors.append(f"followup_table[{idx}] requires string 'finding_id' and 'evidence'.")
             if item.get("status") not in VALID_FOLLOWUP_STATUSES:
                 errors.append(f"followup_table[{idx}].status invalid: {item.get('status')!r}.")
 
@@ -837,6 +952,8 @@ def _derive_status_from_verdict(
     current_snap: WorkspaceSnapshot,
     *,
     checks_passed: Optional[bool],
+    expected_policy: Optional[Dict[str, Any]] = None,
+    prior_blocking_ids: Optional[Sequence[str]] = None,
 ) -> Tuple[str, List[str], bool]:
     """Compute `(derived_status, blockers, is_stale)` strictly in code."""
     blockers: List[str] = []
@@ -851,6 +968,14 @@ def _derive_status_from_verdict(
     if verdict.get("fingerprint") != current_snap.fingerprint:
         stale = True
         blockers.append("Workspace changed since this review (fingerprint mismatch).")
+    if verdict.get("branch") and verdict.get("branch") != current_snap.branch:
+        stale = True
+        blockers.append(
+            f"Branch changed since review (reviewed '{verdict.get('branch')}', current '{current_snap.branch}')."
+        )
+    if expected_policy is not None and verdict.get("policy") != expected_policy:
+        stale = True
+        blockers.append("Effective review policy changed since this review.")
 
     if verdict.get("model_observed") != verdict.get("model_requested"):
         blockers.append(
@@ -864,16 +989,41 @@ def _derive_status_from_verdict(
         blockers.append("Host did not enforce read-only reviewer execution (`read_only_enforced: false`).")
 
     blocking_sevs = {s.lower() for s in rcfg.blocking_severities}
+    findings_list = [f for f in (verdict.get("findings") or []) if isinstance(f, dict)]
     open_blockers = [
-        f for f in (verdict.get("findings") or [])
-        if isinstance(f, dict)
-        and str(f.get("severity", "")).lower() in blocking_sevs
+        f for f in findings_list
+        if str(f.get("severity", "")).lower() in blocking_sevs
         and str(f.get("status", "open")).lower() != "fixed"
     ]
+    fixed_in_findings = {
+        str(f.get("id")) for f in findings_list if str(f.get("status", "")).lower() == "fixed"
+    }
+
+    # Reconcile follow-up table against unresolved / prior blocking findings (R2).
+    followup_list = [row for row in (verdict.get("followup_table") or []) if isinstance(row, dict)]
+    followup_status_by_id = {
+        str(row.get("finding_id")): str(row.get("status", "")).lower() for row in followup_list
+    }
+    unresolved_followups = sorted(
+        fid for fid, fstatus in followup_status_by_id.items()
+        if fstatus in ("still_open", "regressed", "unverified") and fid not in fixed_in_findings
+    )
+    missing_prior_blockers = sorted(
+        str(pid) for pid in (prior_blocking_ids or ())
+        if str(pid) not in fixed_in_findings and followup_status_by_id.get(str(pid)) != "fixed"
+    )
     if open_blockers:
         blockers.append(
             f"{len(open_blockers)} unresolved blocking finding(s): "
             + ", ".join(str(f.get("id")) for f in open_blockers[:5])
+        )
+    if unresolved_followups:
+        blockers.append(
+            "Unresolved follow-up finding(s): " + ", ".join(unresolved_followups[:5])
+        )
+    if missing_prior_blockers:
+        blockers.append(
+            "Prior blocking finding(s) lack verified resolution: " + ", ".join(missing_prior_blockers[:5])
         )
 
     effective_checks_passed = checks_passed if checks_passed is not None else verdict.get("checks_passed")
@@ -885,7 +1035,7 @@ def _derive_status_from_verdict(
         return "UNREVIEWED", blockers, stale
     if rcfg.read_only and not verdict.get("read_only_enforced", False):
         return "BLOCKED", blockers, stale
-    if open_blockers:
+    if open_blockers or unresolved_followups or missing_prior_blockers:
         return "CHANGES_REQUESTED", blockers, stale
     if reviewer_verdict == "BLOCKED":
         blockers.append("Reviewer returned BLOCKED.")
@@ -908,17 +1058,21 @@ def record_review_result(
     expected_review_id: Optional[str] = None,
     checks_passed: Optional[bool] = None,
     route_override: Optional[str] = None,
+    trusted_adapter: bool = False,
 ) -> Dict[str, Any]:
-    """Validate, bind, redact, persist, and derive status for a reviewer JSON payload."""
+    """Validate, bind, redact, render, persist, and derive status for a reviewer JSON payload.
+
+    Untrusted / imported payloads (`trusted_adapter=False`) are ALWAYS marked advisory
+    (`source_verified=False`) and can never confer independent `APPROVED` status.
+    """
     validated, schema_errors = _validate_verdict_payload(raw_payload)
     if schema_errors or validated is None:
         raise ReviewError("Invalid review verdict payload: " + "; ".join(schema_errors))
 
     sanitized = _redact_obj(validated)
     rid = str(sanitized["review_id"])
-    current_snap = compute_workspace_snapshot(project_dir, base_ref=str(sanitized["base_ref"]))
 
-    with worktree_lock(project_dir, current_snap.worktree_id):
+    with worktree_lock(project_dir, compute_workspace_snapshot(project_dir).worktree_id):
         state = load_review_state(project_dir)
         pending = state.get("pending_request")
 
@@ -928,6 +1082,8 @@ def record_review_result(
             raise ReviewError(f"Duplicate review result for '{rid}' rejected.")
         if not isinstance(pending, dict):
             raise ReviewError(f"No pending review request matches '{rid}'.")
+        if pending.get("read_only_blocker") or pending.get("status") == "blocked":
+            raise ReviewError(f"Review request '{pending.get('review_id')}' is blocked and cannot accept a verdict.")
         if _pending_is_expired(pending):
             state["pending_request"] = None
             save_review_state(project_dir, state)
@@ -936,56 +1092,115 @@ def record_review_result(
             raise ReviewError(f"Review ID mismatch: expected '{expected_review_id}', got '{rid}'.")
         if pending.get("review_id") != rid:
             raise ReviewError(f"Stale/mismatched review_id '{rid}'; pending is '{pending.get('review_id')}'.")
+
+        pending_snap = pending.get("snapshot") or {}
+        pending_base = str(pending_snap.get("base_ref") or "UNBORN")
+        current_snap = compute_workspace_snapshot(project_dir, base_ref=pending_base)
+
+        # Strict binding against pending request (R3)
+        route = route_override or str(pending.get("route") or sanitized["source_mode"])
+        expected_source_mode = "native" if route in ("native", "native-fallback") else "t3code"
         if sanitized["model_requested"] != pending.get("model_requested"):
             raise ReviewError(
                 f"model_requested mismatch: pending requested '{pending.get('model_requested')}', "
                 f"got '{sanitized['model_requested']}'."
             )
+        if int(sanitized["round_number"]) != int(pending.get("round_number", 0)):
+            raise ReviewError(
+                f"round_number mismatch: pending is round {pending.get('round_number')}, "
+                f"got {sanitized['round_number']}."
+            )
+        if sanitized["base_ref"] != pending_base:
+            raise ReviewError(
+                f"base_ref mismatch: pending is '{pending_base}', got '{sanitized['base_ref']}'."
+            )
+        if sanitized["reviewed_revision"] != pending_snap.get("head_commit"):
+            raise ReviewError(
+                f"reviewed_revision mismatch: pending is '{pending_snap.get('head_commit')}', "
+                f"got '{sanitized['reviewed_revision']}'."
+            )
+        if sanitized["source_mode"] != expected_source_mode:
+            raise ReviewError(
+                f"source_mode mismatch: expected '{expected_source_mode}' for route '{route}', "
+                f"got '{sanitized['source_mode']}'."
+            )
 
-        effective_checks = checks_passed if checks_passed is not None else pending.get("checks_passed")
+        # Enforce provenance trust boundary (R1): mutable local files are ALWAYS advisory.
+        if not trusted_adapter:
+            sanitized["source_verified"] = False
+
+        tkey = str(pending.get("task_key") or "default")
+        ckey = _check_result_key(tkey, str(pending_snap.get("fingerprint") or current_snap.fingerprint))
+        check_results = dict(state.get("check_results") or {})
+        effective_checks = checks_passed if checks_passed is not None else check_results.get(ckey, pending.get("checks_passed"))
+        if checks_passed is not None:
+            check_results[ckey] = bool(checks_passed)
+            state["check_results"] = check_results
+
+        blocking_sevs = {s.lower() for s in config.review.blocking_severities}
+        prior_blocking_ids = [
+            str(f.get("id"))
+            for f in (pending.get("prior_findings") or [])
+            if isinstance(f, dict) and str(f.get("severity", "")).lower() in blocking_sevs
+        ]
+        effective_policy = _effective_review_policy(config)
         derived_status, blockers, stale = _derive_status_from_verdict(
-            sanitized,
+            {
+                **sanitized,
+                "policy": pending.get("policy"),
+                "branch": pending_snap.get("branch", current_snap.branch),
+            },
             config.review,
             current_snap,
             checks_passed=effective_checks,
+            expected_policy=effective_policy,
+            prior_blocking_ids=prior_blocking_ids,
         )
 
-        # Detect repeated identical open blocking findings -> early BLOCKED stop
-        blocking_sevs = {s.lower() for s in config.review.blocking_severities}
+        # Detect repeated identical open blocking findings scoped per task -> early BLOCKED stop
         open_blocking_ids = sorted(
-            str(f.get("id"))
-            for f in (sanitized.get("findings") or [])
-            if isinstance(f, dict)
-            and str(f.get("severity", "")).lower() in blocking_sevs
-            and str(f.get("status", "open")).lower() != "fixed"
+            {
+                str(f.get("id"))
+                for f in (sanitized.get("findings") or [])
+                if isinstance(f, dict)
+                and str(f.get("severity", "")).lower() in blocking_sevs
+                and str(f.get("status", "open")).lower() != "fixed"
+            }
+            | {
+                str(row.get("finding_id"))
+                for row in (sanitized.get("followup_table") or [])
+                if isinstance(row, dict)
+                and str(row.get("status", "")).lower() in ("still_open", "regressed", "unverified")
+            }
         )
-        prev_ids = list(state.get("last_open_finding_ids") or [])
+        open_by_task = dict(state.get("open_findings_by_task") or {})
+        no_progress_by_task = dict(state.get("no_progress_by_task") or {})
+        prev_ids = list(open_by_task.get(tkey) or [])
         if open_blocking_ids and open_blocking_ids == prev_ids and derived_status == "CHANGES_REQUESTED":
-            no_prog = int(state.get("consecutive_no_progress") or 0) + 1
+            no_prog = int(no_progress_by_task.get(tkey, 0)) + 1
         else:
             no_prog = 0
 
-        rdir = _review_dir(project_dir, rid)
-        rdir.mkdir(parents=True, exist_ok=True)
-
-        # Persist proposed tests safely under .ag-review/<review-id>/tests/ (never auto-executed)
+        # Prepare proposed test paths & render markdown BEFORE writing any completed artifact (R3)
+        prepared_tests: List[Tuple[str, str]] = []
         saved_test_paths: List[str] = []
         for t in (sanitized.get("proposed_tests") or []):
             safe_rel = _validate_safe_rel_artifact_path(str(t["path"]))
-            dest = resolve_safe_path(rdir / "tests", safe_rel)
-            atomic_write_text(dest, redact_secrets(str(t.get("content") or "")))
+            prepared_tests.append((safe_rel, redact_secrets(str(t.get("content") or ""))))
             saved_test_paths.append(f"{REVIEW_DIR_NAME}/{rid}/tests/{safe_rel}")
+        checklist_md: Optional[str] = None
         if not saved_test_paths and sanitized.get("checklist"):
-            checklist_md = "# Verification Checklist\n\n" + "\n".join(f"- [ ] {item}" for item in sanitized["checklist"]) + "\n"
-            atomic_write_text(rdir / "checklist.md", redact_secrets(checklist_md))
+            checklist_md = redact_secrets(
+                "# Verification Checklist\n\n" + "\n".join(f"- [ ] {item}" for item in sanitized["checklist"]) + "\n"
+            )
             saved_test_paths.append(f"{REVIEW_DIR_NAME}/{rid}/checklist.md")
 
-        route = route_override or str(pending.get("route") or sanitized["source_mode"])
         record = dict(sanitized)
         record.update(
             {
                 "recorded_at": _now_iso(),
-                "task_key": pending.get("task_key"),
+                "task_key": tkey,
+                "branch": pending_snap.get("branch", current_snap.branch),
                 "policy": pending.get("policy"),
                 "route": route,
                 "advisory": not bool(sanitized.get("source_verified", False)),
@@ -1001,14 +1216,27 @@ def record_review_result(
                 ],
             }
         )
+        rendered_md = _render_review_markdown(record)
 
+        rdir = _review_dir(project_dir, rid)
+        rdir.mkdir(parents=True, exist_ok=True)
+        for safe_rel, content in prepared_tests:
+            dest = resolve_safe_path(rdir / "tests", safe_rel)
+            atomic_write_text(dest, content)
+        if checklist_md is not None:
+            atomic_write_text(rdir / "checklist.md", checklist_md)
         atomic_write_text(rdir / "verdict.json", json.dumps(record, indent=2) + "\n")
-        atomic_write_text(rdir / "review.md", _render_review_markdown(record))
+        atomic_write_text(rdir / "review.md", rendered_md)
 
-        tkey = str(pending.get("task_key") or "default")
         rounds_by_task = dict(state.get("rounds_by_task") or {})
-        rounds_by_task[tkey] = max(int(rounds_by_task.get(tkey, 0)), int(sanitized["round_number"]))
+        # Advance budget strictly from local pending request round_number (R3).
+        rounds_by_task[tkey] = max(int(rounds_by_task.get(tkey, 0)), int(pending["round_number"]))
+        open_by_task[tkey] = open_blocking_ids
+        no_progress_by_task[tkey] = no_prog
+
         state["rounds_by_task"] = rounds_by_task
+        state["open_findings_by_task"] = open_by_task
+        state["no_progress_by_task"] = no_progress_by_task
         state["pending_request"] = None
         state["latest_review_id"] = rid
         state["last_open_finding_ids"] = open_blocking_ids
@@ -1020,7 +1248,7 @@ def record_review_result(
                 "timestamp": record["recorded_at"],
                 "status": derived_status,
                 "verdict": record["verdict"],
-                "round_number": record["round_number"],
+                "round_number": pending["round_number"],
                 "fingerprint": record["fingerprint"],
                 "mode": record["source_mode"],
                 "route": route,
@@ -1068,15 +1296,17 @@ def run_native_codex_review(
     route_label: str = "native",
 ) -> Dict[str, Any]:
     """Run local `codex exec` read-only with explicit model, ephemeral session, and schema output."""
+    rid = str(request["review_id"])
+    wt_id = str((request.get("snapshot") or {}).get("worktree_id") or compute_workspace_snapshot(project_dir).worktree_id)
     codex_bin = resolve_codex_binary()
     if not codex_bin:
+        _release_pending_if_matches(project_dir, wt_id, rid)
         return {
             "ok": False,
             "status": "BLOCKED",
             "reason": "Codex CLI (`codex`) not found on PATH; cannot run native read-only review.",
         }
 
-    rid = str(request["review_id"])
     rdir = _review_dir(project_dir, rid)
     rdir.mkdir(parents=True, exist_ok=True)
     out_file = rdir / "codex-last-message.json"
@@ -1101,6 +1331,7 @@ def run_native_codex_review(
         str(project_dir.resolve()),
         "-",
     ]
+    _set_pending_status(project_dir, wt_id, rid, "dispatched")
     try:
         proc = subprocess.run(
             cmd,
@@ -1118,6 +1349,7 @@ def run_native_codex_review(
             "reason": f"Native `codex exec` review timed out after {int(timeout_seconds)}s.",
         }
     except OSError as exc:
+        _release_pending_if_matches(project_dir, wt_id, rid)
         return {
             "ok": False,
             "status": "BLOCKED",
@@ -1168,6 +1400,7 @@ def run_native_codex_review(
             expected_review_id=rid,
             checks_passed=request.get("checks_passed"),
             route_override=route_label,
+            trusted_adapter=True,
         )
     except ReviewError as exc:
         return {
@@ -1319,10 +1552,19 @@ def derive_review_status(
             "review_id": None,
         }
 
+    tkey = str(verdict.get("task_key") or _task_key(snap, active_task))
+    ckey = _check_result_key(tkey, snap.fingerprint)
+    check_results = state.get("check_results") or {}
+    effective_checks = check_results.get(ckey, verdict.get("checks_passed"))
     derived, blockers, stale = _derive_status_from_verdict(
-        verdict, rcfg, snap, checks_passed=verdict.get("checks_passed")
+        verdict,
+        rcfg,
+        snap,
+        checks_passed=effective_checks,
+        expected_policy=_effective_review_policy(cfg),
     )
-    if int(state.get("consecutive_no_progress") or 0) >= 2 and derived == "CHANGES_REQUESTED":
+    no_progress_by_task = state.get("no_progress_by_task") or {}
+    if int(no_progress_by_task.get(tkey, state.get("consecutive_no_progress") or 0)) >= 2 and derived == "CHANGES_REQUESTED":
         derived = "BLOCKED"
         blockers.append("Stopped early due to repeated reviews with no progress.")
     exit_code = EXIT_OK if (derived == "APPROVED" and not stale and not blockers) else EXIT_CONFLICT
@@ -1336,7 +1578,7 @@ def derive_review_status(
         "model_observed": verdict.get("model_observed"),
         "fresh": not stale,
         "advisory": bool(verdict.get("advisory", False)),
-        "checks_passed": verdict.get("checks_passed"),
+        "checks_passed": effective_checks,
         "remaining_attempts": remaining,
         "blocker_summary": "; ".join(blockers) if blockers else "",
         "blockers": blockers,
@@ -1381,6 +1623,20 @@ def handle_antigravity_stop_hook(
     if isinstance(exec_num, int) and exec_num > 0:
         return {"decision": "allow"}
 
+    # Skip clean workspaces with no delta relative to baseline (R5).
+    try:
+        existing_state = load_review_state(project_dir.resolve())
+        snap = compute_workspace_snapshot(project_dir.resolve(), base_ref=existing_state.get("baseline_ref"))
+    except ReviewError:
+        return {"decision": "allow"}
+    has_committed_delta = (
+        not snap.unborn
+        and snap.base_ref not in ("UNBORN", snap.head_commit)
+        and bool(snap.changed_files)
+    )
+    if not snap.dirty and not has_committed_delta:
+        return {"decision": "allow"}
+
     try:
         prep = prepare_review_request(
             project_dir.resolve(),
@@ -1405,11 +1661,15 @@ def handle_antigravity_stop_hook(
     rid = str(prep["review_id"])
     verdict_rel = f"{REVIEW_DIR_NAME}/{rid}/verdict.json"
     review_rel = f"{REVIEW_DIR_NAME}/{rid}/review.md"
-    return {
-        "decision": "continue",
-        "reason": (
+    if cfg.review.auto_fix:
+        reason = (
             f"Independent Codex review finished with status {status}. "
             f"Inspect {review_rel} and {verdict_rel}, address verified in-scope blockers, "
             "re-run required checks, and check `ag-init review status --json` before stopping."
-        ),
-    }
+        )
+    else:
+        reason = (
+            f"Independent Codex review finished with status {status} (`auto_fix: false`). "
+            f"Inspect {review_rel} and {verdict_rel} and report the findings to the user before stopping."
+        )
+    return {"decision": "continue", "reason": reason}
