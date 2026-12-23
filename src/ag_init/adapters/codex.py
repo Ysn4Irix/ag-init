@@ -355,6 +355,24 @@ def _build_workflow_skill(
     return "\n".join(skill_md_lines), openai_yaml
 
 
+def _norm_path(path: Path) -> Path:
+    """Normalize a path without requiring it to exist on disk."""
+    import os
+
+    try:
+        return path.resolve()
+    except OSError:
+        return Path(os.path.normpath(str(path)))
+
+
+def _is_windows_drive_path(value: str) -> bool:
+    return len(value) >= 2 and value[1] == ":" and value[0].isalpha()
+
+
+def _is_abs_path(value: str) -> bool:
+    return value.startswith("/") or _is_windows_drive_path(value)
+
+
 def _apply_cwd_change(
     cur_rel: str,
     cur_ambiguous: bool,
@@ -362,51 +380,61 @@ def _apply_cwd_change(
     raw_dir: str,
     *,
     project_dir: Optional[Path] = None,
-) -> Tuple[str, bool, bool]:
+    cur_abs: Optional[Path] = None,
+) -> Tuple[str, bool, bool, Optional[Path]]:
     """Apply a launcher directory change (`-C` / `--chdir` / `--directory`) statically."""
+    import os
     import posixpath
 
+    root_abs = _norm_path(project_dir) if project_dir is not None else None
     cleaned = raw_dir.strip().strip("\"'").replace("\\", "/")
     if not cleaned or cleaned == ".":
-        return cur_rel, cur_ambiguous, cur_external
+        return cur_rel, cur_ambiguous, cur_external, cur_abs
+
     if cleaned in ("$PWD", "${PWD}"):
-        return "", False, False
-    if cleaned.startswith("$PWD/"):
-        norm = posixpath.normpath(cleaned[len("$PWD/"):])
-        if norm == ".":
-            return "", False, False
-        if norm == ".." or norm.startswith("../"):
-            return "", False, True
-        return norm, False, False
-    if cleaned.startswith("${PWD}/"):
-        norm = posixpath.normpath(cleaned[len("${PWD}/"):])
-        if norm == ".":
-            return "", False, False
-        if norm == ".." or norm.startswith("../"):
-            return "", False, True
-        return norm, False, False
+        return "", False, False, root_abs
+    if cleaned.startswith("$PWD/") or cleaned.startswith("${PWD}/"):
+        prefix_len = len("$PWD/") if cleaned.startswith("$PWD/") else len("${PWD}/")
+        rest = cleaned[prefix_len:]
+        return _apply_cwd_change(
+            "", False, False, rest, project_dir=project_dir, cur_abs=root_abs
+        )
+
     if "$" in cleaned or "`" in cleaned:
-        return "", True, False
-    is_abs = cleaned.startswith("/") or (len(cleaned) >= 2 and cleaned[1] == ":")
-    if is_abs:
-        if project_dir is None:
-            return "", False, True
+        return "", True, False, None
+
+    if _is_abs_path(cleaned):
+        if root_abs is None or (os.name != "nt" and _is_windows_drive_path(cleaned)):
+            return "", False, True, None
+        next_abs = _norm_path(Path(cleaned))
         try:
-            rel = Path(cleaned).resolve().relative_to(project_dir.resolve()).as_posix()
-        except (ValueError, OSError):
-            return "", False, True
+            rel = next_abs.relative_to(root_abs).as_posix()
+        except ValueError:
+            return "", False, True, next_abs
         norm = posixpath.normpath(rel)
-        return ("" if norm == "." else norm), False, False
+        return ("" if norm == "." else norm), False, False, next_abs
+
     if cur_ambiguous:
-        return "", True, False
+        return "", True, False, None
+
+    if root_abs is not None:
+        base_abs = cur_abs if cur_abs is not None else root_abs
+        next_abs = _norm_path(base_abs / cleaned)
+        try:
+            rel = next_abs.relative_to(root_abs).as_posix()
+        except ValueError:
+            return "", False, True, next_abs
+        norm = posixpath.normpath(rel)
+        return ("" if norm == "." else norm), False, False, next_abs
+
     if cur_external:
-        return cur_rel, False, True
+        return cur_rel, False, True, None
     joined = posixpath.normpath(f"{cur_rel}/{cleaned}" if cur_rel and cur_rel != "." else cleaned)
     if joined == ".":
-        return "", False, False
+        return "", False, False, None
     if joined == ".." or joined.startswith("../"):
-        return "", False, True
-    return joined, False, False
+        return "", False, True, None
+    return joined, False, False, None
 
 
 def _resolve_guard_target(
@@ -416,42 +444,45 @@ def _resolve_guard_target(
     cwd_rel: str = "",
     cwd_ambiguous: bool = False,
     cwd_external: bool = False,
+    cwd_abs: Optional[Path] = None,
 ) -> str:
     """Classify a token as `'managed'`, `'ambiguous'`, or `'other'` relative to effective cwd."""
+    import os
     import posixpath
 
     cleaned = token.strip().strip("\"'").replace("\\", "/")
     if not cleaned or cleaned.startswith("-"):
         return "other"
 
+    root_abs = _norm_path(project_dir) if project_dir is not None else None
+    guard_abs = _norm_path(root_abs / CODEX_HOOK_SCRIPT_REL) if root_abs is not None else None
+
     base_rel = cwd_rel
     base_ambiguous = cwd_ambiguous
     base_external = cwd_external
+    base_abs = cwd_abs if cwd_abs is not None else root_abs
 
     if cleaned.startswith("$PWD/"):
         cleaned = cleaned[len("$PWD/"):]
-        base_rel, base_ambiguous, base_external = "", False, False
+        base_rel, base_ambiguous, base_external, base_abs = "", False, False, root_abs
     elif cleaned.startswith("${PWD}/"):
         cleaned = cleaned[len("${PWD}/"):]
-        base_rel, base_ambiguous, base_external = "", False, False
+        base_rel, base_ambiguous, base_external, base_abs = "", False, False, root_abs
 
     has_var = "$" in cleaned or "`" in cleaned
-    is_abs = cleaned.startswith("/") or (len(cleaned) >= 2 and cleaned[1] == ":")
-    if is_abs:
+    if _is_abs_path(cleaned):
         if has_var:
             return "ambiguous" if (cleaned.endswith("/ag_init_guard.py") or cleaned == "ag_init_guard.py") else "other"
-        if project_dir is None:
+        if root_abs is None or guard_abs is None or (os.name != "nt" and _is_windows_drive_path(cleaned)):
             return "other"
-        try:
-            rel = Path(cleaned).resolve().relative_to(project_dir.resolve()).as_posix()
-        except (ValueError, OSError):
-            return "other"
-        return "managed" if posixpath.normpath(rel) == CODEX_HOOK_SCRIPT_REL else "other"
+        return "managed" if _norm_path(Path(cleaned)) == guard_abs else "other"
 
     if has_var:
         return "ambiguous" if (cleaned.endswith("/ag_init_guard.py") or cleaned == "ag_init_guard.py") else "other"
     if base_ambiguous:
         return "ambiguous" if posixpath.basename(cleaned) == "ag_init_guard.py" else "other"
+    if root_abs is not None and guard_abs is not None and base_abs is not None:
+        return "managed" if _norm_path(base_abs / cleaned) == guard_abs else "other"
     if base_external:
         return "other"
     joined = posixpath.normpath(f"{base_rel}/{cleaned}" if base_rel and base_rel != "." else cleaned)
@@ -480,23 +511,191 @@ def _extract_token_path_candidates(token: str) -> List[str]:
     return [token]
 
 
-def _parse_hook_command(cmd: str, *, project_dir: Optional[Path] = None) -> Dict[str, Any]:
-    """Parse one hook command once, tracking launcher working-directory changes statically.
+def _split_shell_commands(cmd: str) -> Tuple[List[Tuple[List[str], str]], bool]:
+    """Split a POSIX shell command string on unquoted operators without executing it.
 
-    Handles `env -C/--chdir` and `uv --directory` / `uv run --directory` (keeping `uv --project`
-    distinct from `--directory`), both separated and attached `=` forms, without executing commands.
+    Returns `(segments, uncertain)` where each segment is `(tokens, operator_after)`.
+    Sets `uncertain=True` for unclosed quotes, trailing escapes, subshell/group parens,
+    or command substitutions (`$(...)` / backticks).
     """
+    segments: List[Tuple[List[str], str]] = []
+    cur_cmd: List[str] = []
+    buf: List[str] = []
+    has_tok = False
+    in_single = False
+    in_double = False
+    subst_paren_depth = 0
+    uncertain = False
+
+    def flush_tok() -> None:
+        nonlocal has_tok
+        if has_tok:
+            cur_cmd.append("".join(buf))
+            buf.clear()
+            has_tok = False
+
+    def flush_cmd(op: str) -> None:
+        flush_tok()
+        if cur_cmd:
+            segments.append((cur_cmd.copy(), op))
+            cur_cmd.clear()
+
+    i = 0
+    n = len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            else:
+                buf.append(ch)
+            i += 1
+            continue
+        if in_double:
+            if ch == '"':
+                in_double = False
+                i += 1
+                continue
+            if ch == "\\":
+                if i + 1 >= n:
+                    uncertain = True
+                    buf.append(ch)
+                    i += 1
+                    continue
+                nxt = cmd[i + 1]
+                if nxt == "\n":
+                    i += 2
+                    continue
+                if nxt in ('"', "\\", "$", "`"):
+                    buf.append(nxt)
+                    i += 2
+                    continue
+                buf.append(ch)
+                buf.append(nxt)
+                i += 2
+                continue
+            if ch == "`" or (ch == "$" and i + 1 < n and cmd[i + 1] == "("):
+                uncertain = True
+            buf.append(ch)
+            i += 1
+            continue
+
+        # Unquoted context
+        if ch == "'":
+            in_single = True
+            has_tok = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            has_tok = True
+            i += 1
+            continue
+        if ch == "\\":
+            if i + 1 >= n:
+                uncertain = True
+                buf.append(ch)
+                has_tok = True
+                i += 1
+                continue
+            nxt = cmd[i + 1]
+            if nxt == "\n":
+                i += 2
+                continue
+            buf.append(nxt)
+            has_tok = True
+            i += 2
+            continue
+        if ch in (" ", "\t", "\r"):
+            flush_tok()
+            i += 1
+            continue
+        if ch == "\n":
+            flush_cmd("\n")
+            i += 1
+            continue
+        if ch == "`":
+            uncertain = True
+            buf.append(ch)
+            has_tok = True
+            i += 1
+            continue
+        if ch == "$" and i + 1 < n and cmd[i + 1] == "(":
+            uncertain = True
+            subst_paren_depth += 1
+            buf.append("$(")
+            has_tok = True
+            i += 2
+            continue
+        if subst_paren_depth > 0:
+            if ch == "(":
+                subst_paren_depth += 1
+            elif ch == ")":
+                subst_paren_depth -= 1
+            buf.append(ch)
+            has_tok = True
+            i += 1
+            continue
+        if ch == ";":
+            if i + 1 < n and cmd[i + 1] == ";":
+                flush_cmd(";")
+                i += 2
+            else:
+                flush_cmd(";")
+                i += 1
+            continue
+        if ch == "|":
+            if i + 1 < n and cmd[i + 1] == "|":
+                flush_cmd("||")
+                i += 2
+            elif i + 1 < n and cmd[i + 1] == "&":
+                flush_cmd("|&")
+                i += 2
+            else:
+                flush_cmd("|")
+                i += 1
+            continue
+        if ch == "&":
+            if i + 1 < n and cmd[i + 1] == "&":
+                flush_cmd("&&")
+                i += 2
+                continue
+            if has_tok and buf and buf[-1] in (">", "<"):
+                buf.append(ch)
+                i += 1
+                continue
+            flush_cmd("&")
+            i += 1
+            continue
+        if ch in ("(", ")"):
+            uncertain = True
+            flush_cmd(ch)
+            i += 1
+            continue
+        buf.append(ch)
+        has_tok = True
+        i += 1
+
+    if in_single or in_double or subst_paren_depth > 0:
+        uncertain = True
+    flush_cmd("")
+    return segments, uncertain
+
+
+def _parse_single_command(
+    tokens: List[str],
+    *,
+    project_dir: Optional[Path] = None,
+    initial_cwd_ambiguous: bool = False,
+) -> Dict[str, Any]:
+    """Parse one simple command segment, scoping launcher cwd changes to this segment only."""
     import posixpath
-    import shlex
 
-    try:
-        tokens = shlex.split(cmd, posix=True)
-    except ValueError:
-        tokens = cmd.split()
-
+    root_abs = _norm_path(project_dir) if project_dir is not None else None
     cwd_rel = ""
-    cwd_ambiguous = False
+    cwd_ambiguous = initial_cwd_ambiguous
     cwd_external = False
+    cwd_abs: Optional[Path] = root_abs
     i = 0
     while i < len(tokens):
         while i < len(tokens) and "=" in tokens[i] and not tokens[i].startswith("-"):
@@ -516,20 +715,35 @@ def _parse_hook_command(cmd: str, *, project_dir: Optional[Path] = None) -> Dict
                     i += 1
                     break
                 if tok in ("-C", "--chdir") and i + 1 < len(tokens):
-                    cwd_rel, cwd_ambiguous, cwd_external = _apply_cwd_change(
-                        cwd_rel, cwd_ambiguous, cwd_external, tokens[i + 1], project_dir=project_dir
+                    cwd_rel, cwd_ambiguous, cwd_external, cwd_abs = _apply_cwd_change(
+                        cwd_rel,
+                        cwd_ambiguous,
+                        cwd_external,
+                        tokens[i + 1],
+                        project_dir=project_dir,
+                        cur_abs=cwd_abs,
                     )
                     i += 2
                     continue
                 if tok.startswith("--chdir="):
-                    cwd_rel, cwd_ambiguous, cwd_external = _apply_cwd_change(
-                        cwd_rel, cwd_ambiguous, cwd_external, tok.split("=", 1)[1], project_dir=project_dir
+                    cwd_rel, cwd_ambiguous, cwd_external, cwd_abs = _apply_cwd_change(
+                        cwd_rel,
+                        cwd_ambiguous,
+                        cwd_external,
+                        tok.split("=", 1)[1],
+                        project_dir=project_dir,
+                        cur_abs=cwd_abs,
                     )
                     i += 1
                     continue
                 if tok.startswith("-C") and len(tok) > 2:
-                    cwd_rel, cwd_ambiguous, cwd_external = _apply_cwd_change(
-                        cwd_rel, cwd_ambiguous, cwd_external, tok[2:], project_dir=project_dir
+                    cwd_rel, cwd_ambiguous, cwd_external, cwd_abs = _apply_cwd_change(
+                        cwd_rel,
+                        cwd_ambiguous,
+                        cwd_external,
+                        tok[2:],
+                        project_dir=project_dir,
+                        cur_abs=cwd_abs,
                     )
                     i += 1
                     continue
@@ -543,15 +757,29 @@ def _parse_hook_command(cmd: str, *, project_dir: Optional[Path] = None) -> Dict
             continue
         if exe in ("uv", "uv.exe"):
             j = i + 1
-            pending_cwd = (cwd_rel, cwd_ambiguous, cwd_external)
+            pending_cwd = (cwd_rel, cwd_ambiguous, cwd_external, cwd_abs)
             while j < len(tokens) and tokens[j].startswith("-"):
                 tok = tokens[j]
                 if tok == "--directory" and j + 1 < len(tokens):
-                    pending_cwd = _apply_cwd_change(*pending_cwd, tokens[j + 1], project_dir=project_dir)
+                    pending_cwd = _apply_cwd_change(
+                        pending_cwd[0],
+                        pending_cwd[1],
+                        pending_cwd[2],
+                        tokens[j + 1],
+                        project_dir=project_dir,
+                        cur_abs=pending_cwd[3],
+                    )
                     j += 2
                     continue
                 if tok.startswith("--directory="):
-                    pending_cwd = _apply_cwd_change(*pending_cwd, tok.split("=", 1)[1], project_dir=project_dir)
+                    pending_cwd = _apply_cwd_change(
+                        pending_cwd[0],
+                        pending_cwd[1],
+                        pending_cwd[2],
+                        tok.split("=", 1)[1],
+                        project_dir=project_dir,
+                        cur_abs=pending_cwd[3],
+                    )
                     j += 1
                     continue
                 if tok in ("--project", "--cache-dir", "--config-file") and j + 1 < len(tokens):
@@ -559,7 +787,7 @@ def _parse_hook_command(cmd: str, *, project_dir: Optional[Path] = None) -> Dict
                     continue
                 j += 1
             if j < len(tokens) and tokens[j] == "run":
-                cwd_rel, cwd_ambiguous, cwd_external = pending_cwd
+                cwd_rel, cwd_ambiguous, cwd_external, cwd_abs = pending_cwd
                 j += 1
                 while j < len(tokens):
                     tok = tokens[j]
@@ -567,14 +795,24 @@ def _parse_hook_command(cmd: str, *, project_dir: Optional[Path] = None) -> Dict
                         j += 1
                         break
                     if tok == "--directory" and j + 1 < len(tokens):
-                        cwd_rel, cwd_ambiguous, cwd_external = _apply_cwd_change(
-                            cwd_rel, cwd_ambiguous, cwd_external, tokens[j + 1], project_dir=project_dir
+                        cwd_rel, cwd_ambiguous, cwd_external, cwd_abs = _apply_cwd_change(
+                            cwd_rel,
+                            cwd_ambiguous,
+                            cwd_external,
+                            tokens[j + 1],
+                            project_dir=project_dir,
+                            cur_abs=cwd_abs,
                         )
                         j += 2
                         continue
                     if tok.startswith("--directory="):
-                        cwd_rel, cwd_ambiguous, cwd_external = _apply_cwd_change(
-                            cwd_rel, cwd_ambiguous, cwd_external, tok.split("=", 1)[1], project_dir=project_dir
+                        cwd_rel, cwd_ambiguous, cwd_external, cwd_abs = _apply_cwd_change(
+                            cwd_rel,
+                            cwd_ambiguous,
+                            cwd_external,
+                            tok.split("=", 1)[1],
+                            project_dir=project_dir,
+                            cur_abs=cwd_abs,
                         )
                         j += 1
                         continue
@@ -584,6 +822,7 @@ def _parse_hook_command(cmd: str, *, project_dir: Optional[Path] = None) -> Dict
                             "--with-editable",
                             "--with-requirements",
                             "--project",
+                            "-p",
                             "--python",
                             "--extra",
                             "--group",
@@ -613,6 +852,7 @@ def _parse_hook_command(cmd: str, *, project_dir: Optional[Path] = None) -> Dict
                 cwd_rel=cwd_rel,
                 cwd_ambiguous=cwd_ambiguous,
                 cwd_external=cwd_external,
+                cwd_abs=cwd_abs,
             )
             if status == "managed":
                 references_managed = True
@@ -628,6 +868,7 @@ def _parse_hook_command(cmd: str, *, project_dir: Optional[Path] = None) -> Dict
             cwd_rel=cwd_rel,
             cwd_ambiguous=cwd_ambiguous,
             cwd_external=cwd_external,
+            cwd_abs=cwd_abs,
         )
         if direct_status in ("managed", "ambiguous"):
             invokes_status = direct_status
@@ -658,13 +899,61 @@ def _parse_hook_command(cmd: str, *, project_dir: Optional[Path] = None) -> Dict
                         cwd_rel=cwd_rel,
                         cwd_ambiguous=cwd_ambiguous,
                         cwd_external=cwd_external,
+                        cwd_abs=cwd_abs,
                     )
 
+    is_cd = bool(remaining_tokens) and remaining_tokens[0] == "cd"
     return {
         "invokes_managed": invokes_status == "managed",
         "invokes_ambiguous": invokes_status == "ambiguous",
         "references_managed": references_managed,
         "references_ambiguous": references_ambiguous and not references_managed,
+        "changes_shell_cwd": is_cd,
+    }
+
+
+def _parse_hook_command(cmd: str, *, project_dir: Optional[Path] = None) -> Dict[str, Any]:
+    """Parse a hook command string, scoping launcher directory changes to each command segment.
+
+    Splits only on unquoted shell operators, tracks launcher working-directory changes
+    (`env -C/--chdir`, `uv --directory`, `uv run --directory`) including parent traversal
+    back into the project, treats `-p` identically to `--python` for `uv run`, and flags
+    unparseable compound commands mentioning `ag_init_guard.py` as ambiguous without executing them.
+    """
+    segments, uncertain = _split_shell_commands(cmd)
+    references_managed = False
+    references_ambiguous = False
+    shell_cwd_ambiguous = False
+    single_invokes_managed = False
+    single_invokes_ambiguous = False
+
+    for tokens, op_after in segments:
+        parsed = _parse_single_command(
+            tokens,
+            project_dir=project_dir,
+            initial_cwd_ambiguous=shell_cwd_ambiguous,
+        )
+        if parsed["references_managed"]:
+            references_managed = True
+        if parsed["references_ambiguous"]:
+            references_ambiguous = True
+        if parsed["changes_shell_cwd"] and op_after in (";", "&&", "||", "\n"):
+            shell_cwd_ambiguous = True
+
+    if len(segments) == 1 and not uncertain:
+        only = _parse_single_command(segments[0][0], project_dir=project_dir)
+        single_invokes_managed = bool(only["invokes_managed"])
+        single_invokes_ambiguous = bool(only["invokes_ambiguous"])
+
+    if uncertain and not references_managed and _GUARD_SCRIPT_REF_RE.search(cmd):
+        references_ambiguous = True
+
+    return {
+        "invokes_managed": single_invokes_managed,
+        "invokes_ambiguous": single_invokes_ambiguous,
+        "references_managed": references_managed,
+        "references_ambiguous": references_ambiguous and not references_managed,
+        "parse_uncertain": uncertain,
     }
 
 
@@ -824,13 +1113,19 @@ def remove_ag_init_hook_entry(
                 f"Surviving hook entry under {label} in .codex/hooks.json still targets "
                 f"`{CODEX_HOOK_SCRIPT_REL}`; guard script preserved."
             )
-    for event_name, matcher, _cmd in remaining["ambiguous_refs"]:
+    for event_name, matcher, cmd in remaining["ambiguous_refs"]:
         label = f"{event_name} ({matcher})" if matcher else event_name
         if not any(label in w for w in warnings):
-            warnings.append(
-                f"Surviving hook entry under {label} in .codex/hooks.json has an unresolved variable "
-                "reference to `ag_init_guard.py`; guard script preserved conservatively."
-            )
+            if _parse_hook_command(cmd, project_dir=project_dir).get("parse_uncertain"):
+                warnings.append(
+                    f"Surviving hook entry under {label} in .codex/hooks.json could not be parsed safely "
+                    "and references `ag_init_guard.py`; guard script preserved conservatively."
+                )
+            else:
+                warnings.append(
+                    f"Surviving hook entry under {label} in .codex/hooks.json has an unresolved variable "
+                    "reference to `ag_init_guard.py`; guard script preserved conservatively."
+                )
 
     return result_text, changed, warnings
 
