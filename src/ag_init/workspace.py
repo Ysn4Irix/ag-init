@@ -157,6 +157,7 @@ class WorkspaceOperationResult:
     failed_packages: List[Tuple[str, str]] = field(default_factory=list)
     gitignore_added: List[str] = field(default_factory=list)
     generated_agents_count: int = 0
+    generated_antigravity_agents_count: int = 0
     generated_workflow_skills_count: int = 0
 
     @property
@@ -514,6 +515,7 @@ def execute_workspace_operation(
     extra_blocks_by_file: Dict[str, List[Tuple[str, str, str]]] = {}
     new_workflows: List[str] = []
     gen_agents = 0
+    gen_ag_agents = 0
     gen_wf_skills = 0
     projected_rel_paths: set[str] = set()
 
@@ -543,7 +545,10 @@ def execute_workspace_operation(
         )
         warnings.extend(projection.warnings)
         new_workflows.extend(projection.new_workflows)
-        gen_agents += len(projection.generated_agents)
+        if rt == "codex":
+            gen_agents += len(projection.generated_agents)
+        elif rt == "antigravity":
+            gen_ag_agents += len(projection.generated_agents)
         gen_wf_skills += len(projection.generated_workflow_skills)
 
         for rel_path, data in sorted(projection.files.items()):
@@ -1372,6 +1377,7 @@ def execute_workspace_operation(
             failed_packages=failed_packages,
             gitignore_added=added_git_entries,
             generated_agents_count=gen_agents,
+            generated_antigravity_agents_count=gen_ag_agents,
             generated_workflow_skills_count=gen_wf_skills,
         )
 
@@ -1389,6 +1395,7 @@ def execute_workspace_operation(
         failed_packages=failed_packages,
         gitignore_added=added_git_entries,
         generated_agents_count=gen_agents,
+        generated_antigravity_agents_count=gen_ag_agents,
         generated_workflow_skills_count=gen_wf_skills,
     )
 

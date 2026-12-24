@@ -16,9 +16,12 @@
     "source_mode",
     "source_verified",
     "read_only_enforced",
+    "reviewer_thread_id",
     "round_number",
     "findings",
     "followup_table",
+    "proposed_tests",
+    "checklist",
     "checks_run",
     "checks_skipped",
     "residual_risks",
@@ -44,6 +47,7 @@
       "type": "array",
       "items": {
         "type": "object",
+        "additionalProperties": false,
         "required": ["id", "severity", "category", "path", "line", "impact", "repro", "expected", "observed", "fix", "status"],
         "properties": {
           "id": { "type": "string", "minLength": 1 },
@@ -64,6 +68,7 @@
       "type": "array",
       "items": {
         "type": "object",
+        "additionalProperties": false,
         "required": ["finding_id", "status", "evidence"],
         "properties": {
           "finding_id": { "type": "string" },
@@ -76,6 +81,7 @@
       "type": "array",
       "items": {
         "type": "object",
+        "additionalProperties": false,
         "required": ["path", "description", "content"],
         "properties": {
           "path": { "type": "string" },
@@ -105,5 +111,5 @@
       "items": { "type": "string" }
     }
   },
-  "additionalProperties": true
+  "additionalProperties": false
 }

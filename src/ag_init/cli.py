@@ -214,10 +214,12 @@ def _print_workspace_result(res: WorkspaceOperationResult, *, title: str, dry_ru
     summary_table.add_row("Git policy", res.config.git_policy)
     if res.config.excluded_packages:
         summary_table.add_row("Excluded packages", ", ".join(res.config.excluded_packages))
+    if res.generated_antigravity_agents_count:
+        summary_table.add_row("Antigravity agents", f"{res.generated_antigravity_agents_count} MD role(s)")
     if res.generated_agents_count:
         summary_table.add_row("Codex agents", f"{res.generated_agents_count} TOML role(s)")
     if res.generated_workflow_skills_count:
-        summary_table.add_row("Codex workflow skills", f"{res.generated_workflow_skills_count} explicit skill(s)")
+        summary_table.add_row("Workflow skills", f"{res.generated_workflow_skills_count} shared skill(s)")
     console.print()
     console.print(summary_table)
 

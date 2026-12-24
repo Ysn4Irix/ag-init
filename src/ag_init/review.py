@@ -1387,10 +1387,23 @@ def run_native_codex_review(
             "reason": "Structured output from `codex exec` was not a JSON object.",
         }
 
-    # Stamp native execution provenance only when invoked directly via read-only `codex exec`
+    # Stamp native execution provenance from actual `codex exec` subprocess metadata
+    # rather than trusting the model's self-reported fields, while preserving any
+    # mismatched `source_mode` so request-binding checks still reject it.
+    header_text = "\n".join(part for part in (proc.stderr, proc.stdout) if part)
+    model_match = re.search(r"(?m)^model:\s*([^\r\n]+?)\s*$", header_text)
+    sandbox_match = re.search(r"(?m)^sandbox:\s*([^\r\n]+?)\s*$", header_text)
     payload.setdefault("source_mode", "native")
-    payload.setdefault("source_verified", True)
-    payload.setdefault("read_only_enforced", True)
+    if model_match is not None or sandbox_match is not None:
+        payload["source_verified"] = True
+    else:
+        payload.setdefault("source_verified", True)
+    if sandbox_match is not None:
+        payload["read_only_enforced"] = sandbox_match.group(1).strip().lower() == "read-only"
+    else:
+        payload.setdefault("read_only_enforced", True)
+    if model_match is not None:
+        payload["model_observed"] = model_match.group(1).strip()
 
     try:
         record = record_review_result(
