@@ -6,7 +6,10 @@ import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+import yaml
+
 from ag_init.adapters.base import RuntimeProjection
+from ag_init.kit_catalog import AgentRoleEntry, build_kit_catalog, collect_effective_agents_files
 
 ANTIGRAVITY_HOOKS_REL = ".agents/hooks.json"
 ANTIGRAVITY_GUARD_GROUP_NAME = "ag-init-guard"
@@ -16,6 +19,22 @@ ANTIGRAVITY_GUARD_COMMAND = f"node {ANTIGRAVITY_GUARD_WRAPPER_REL}"
 ANTIGRAVITY_LEGACY_GUARD_COMMAND = f"node {ANTIGRAVITY_VALIDATOR_REL}"
 ANTIGRAVITY_REVIEW_HOOK_NAME = "ag-init-review"
 ANTIGRAVITY_FLAT_STOP_MATCHER = "*"
+ANTIGRAVITY_AGENTS_DIR_REL = ".agents/agents"
+
+# Verified native Antigravity tool mappings. Unverified search tools (`Glob`, `Grep`,
+# `FindByName`, `ViewCodeItem`) are NEVER substituted with shell (`run_command`), and
+# recursive delegation (`Agent`) is NOT granted by default.
+TOOL_CAPABILITY_MAP: Dict[str, Optional[str]] = {
+    "Read": "read_file",
+    "Edit": "edit_file",
+    "Write": "write_file",
+    "Bash": "run_command",
+    "Glob": None,
+    "Grep": None,
+    "FindByName": None,
+    "ViewCodeItem": None,
+    "Agent": None,
+}
 
 _FLAT_SCHEMA_KEYS = {"$schema", "enabled", "PreToolUse", "PostToolUse", "PreInvocation", "PostInvocation", "Stop"}
 
@@ -324,8 +343,97 @@ def merge_antigravity_hooks_json(
     return json.dumps(data, indent=2) + "\n", changed, warnings, owns_review_entry
 
 
+def map_antigravity_tools(raw_tools: Sequence[str]) -> Tuple[List[str], List[str], List[str]]:
+    """Map AG Kit tool labels to verified Antigravity tools without escalating privileges.
+
+    Returns `(mapped_tools, unverified_omitted, unknown_labels)`.
+    """
+    mapped: List[str] = []
+    omitted: List[str] = []
+    unknown: List[str] = []
+    for label in raw_tools:
+        if label in TOOL_CAPABILITY_MAP:
+            target = TOOL_CAPABILITY_MAP[label]
+            if target is not None:
+                if target not in mapped:
+                    mapped.append(target)
+            else:
+                omitted.append(label)
+        else:
+            unknown.append(label)
+    return mapped, omitted, unknown
+
+
+def build_antigravity_agent_md(
+    role: AgentRoleEntry,
+    *,
+    available_skills: set[str],
+) -> Tuple[Optional[str], str, List[str]]:
+    """Render a native `.agents/agents/<role>.md` specialist file.
+
+    Returns `(markdown_or_none_if_blocked, status, warnings)` where `status` is
+    `'generated'`, `'degraded'`, or `'blocked'`.
+    """
+    warnings: List[str] = []
+    mapped_tools, omitted_tools, unknown_tools = map_antigravity_tools(role.tools)
+    if unknown_tools:
+        warnings.append(
+            f"Role '{role.slug}' ({role.rel_path}) declares unknown tool(s) {unknown_tools}; "
+            "omitted without substituting shell access."
+        )
+    if omitted_tools:
+        warnings.append(
+            f"Role '{role.slug}' ({role.rel_path}) omits unverified/non-default tool(s) {omitted_tools} "
+            "(documented tool preferences are not enforced restrictions)."
+        )
+    if role.tools and not mapped_tools:
+        return None, "blocked", warnings + [
+            f"Role '{role.slug}' blocked because none of its declared tools translated safely."
+        ]
+
+    resolved_skills = [
+        f"//.agents/skills/{sk}" for sk in role.skills if sk in available_skills
+    ]
+    missing_skills = [sk for sk in role.skills if sk not in available_skills]
+    if missing_skills:
+        warnings.append(
+            f"Role '{role.slug}' ({role.rel_path}) references unavailable skill(s): {', '.join(missing_skills)}."
+        )
+
+    frontmatter: Dict[str, Any] = {
+        "name": role.slug,
+        "description": role.description,
+        "subagent": True,
+        "mainAgent": False,
+        "model": role.model or "inherit",
+    }
+    if mapped_tools:
+        frontmatter["tools"] = mapped_tools
+    if resolved_skills:
+        frontmatter["skills"] = resolved_skills
+
+    body_lines = [
+        f"# {role.slug.replace('-', ' ').title()}",
+        "",
+        f"Native Antigravity specialist generated from `{role.rel_path}`.",
+        f"Read `{role.rel_path}` before acting for full domain guidance.",
+        "Load only task-relevant skills from `.agents/skills/`.",
+        "Follow `AGENTS.md` precedence, authorization rules, and verification requirements.",
+        "Tool entries above reflect documented preferences, not enforced sandbox restrictions; do not delegate recursively unless explicitly asked.",
+        "",
+    ]
+    if omitted_tools or unknown_tools:
+        note_list = ", ".join(omitted_tools + unknown_tools)
+        body_lines.append(f"Note: Unmapped upstream tool label(s) omitted: {note_list}.")
+        body_lines.append("")
+
+    rendered = "---\n" + yaml.safe_dump(frontmatter, sort_keys=False, allow_unicode=True).strip() + "\n---\n\n" + "\n".join(body_lines)
+    status = "degraded" if (omitted_tools or unknown_tools or missing_skills) else "generated"
+    return rendered, status, warnings
+
+
 class AntigravityAdapter:
-    """Antigravity natively discovers .agents/ and AGENTS.md with shared .agents/skills/."""
+    """Antigravity natively discovers .agents/, .agents/agents/, and AGENTS.md with shared .agents/skills/."""
 
     name = "antigravity"
 
@@ -346,4 +454,22 @@ class AntigravityAdapter:
         if ag_kit_enabled and ANTIGRAVITY_VALIDATOR_REL in staged_agents_files:
             projection.files[ANTIGRAVITY_GUARD_WRAPPER_REL] = get_antigravity_guard_wrapper_bytes()
             projection.owners[ANTIGRAVITY_GUARD_WRAPPER_REL] = "antigravity-adapter"
+
+        if ag_kit_enabled:
+            effective_files = collect_effective_agents_files(
+                project_dir, staged_agents_files, ag_kit_enabled=True
+            )
+            catalog = build_kit_catalog(project_dir, effective_files)
+            projection.warnings.extend(catalog.errors)
+            for role in catalog.agents:
+                dest = f"{ANTIGRAVITY_AGENTS_DIR_REL}/{role.slug}.md"
+                rendered, status, r_warnings = build_antigravity_agent_md(
+                    role, available_skills=catalog.skill_names
+                )
+                projection.warnings.extend(r_warnings)
+                if rendered is None or status == "blocked":
+                    continue
+                projection.files[dest] = rendered.encode("utf-8")
+                projection.owners[dest] = "antigravity-adapter"
+                projection.generated_agents.append(role.slug)
         return projection

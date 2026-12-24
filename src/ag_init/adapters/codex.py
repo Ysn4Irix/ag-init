@@ -227,15 +227,10 @@ def _slugify(name: str) -> str:
 
 def _discover_agents(staged_agents_files: Dict[str, bytes]) -> List[Tuple[str, str]]:
     """Return sorted list of (role_slug, rel_path) for installed AG Kit agent Markdown files."""
-    agents: List[Tuple[str, str]] = []
-    for rel_path in sorted(staged_agents_files):
-        parts = rel_path.split("/")
-        if len(parts) == 3 and parts[0] == ".agents" and parts[1] == "agent" and parts[2].endswith(".md"):
-            stem = Path(parts[2]).stem
-            if stem.lower() == "readme":
-                continue
-            agents.append((_slugify(stem), rel_path))
-    return agents
+    from ag_init.kit_catalog import build_kit_catalog
+
+    cat = build_kit_catalog(Path("."), staged_agents_files)
+    return [(a.slug, a.rel_path) for a in cat.agents]
 
 
 def _discover_workflows(staged_agents_files: Dict[str, bytes]) -> List[Tuple[str, str]]:
@@ -1241,30 +1236,26 @@ class CodexAdapter:
     ) -> RuntimeProjection:
         proj = RuntimeProjection(runtime=self.name)
 
-        # Build effective source map: prefer staged files, fall back to already-installed .agents/ files.
-        effective_agents_files = dict(staged_agents_files)
-        if ag_kit_enabled and not effective_agents_files:
-            agents_dir = project_dir / ".agents"
-            if agents_dir.is_dir():
-                for sub in ("agent", "workflows", "memory"):
-                    sub_dir = agents_dir / sub
-                    if sub_dir.is_dir():
-                        for md_file in sorted(sub_dir.glob("*.md")):
-                            rel = md_file.relative_to(project_dir).as_posix()
-                            effective_agents_files[rel] = md_file.read_bytes()
+        # 1. Native .codex/agents/*.toml (derived dynamically via shared kit_catalog)
+        from ag_init.kit_catalog import build_kit_catalog, collect_effective_agents_files
+        from ag_init.workflow_skills import render_codex_openai_yaml, render_workflow_skill_md, select_workflows
 
-        has_memory = any(p == ".agents/memory/MEMORY.md" for p in effective_agents_files) or (
+        effective_agents_files = collect_effective_agents_files(
+            project_dir, staged_agents_files, ag_kit_enabled=ag_kit_enabled
+        )
+        catalog = build_kit_catalog(project_dir, effective_agents_files) if ag_kit_enabled else None
+        has_memory = bool(catalog and catalog.has_memory) or (
             project_dir / ".agents" / "memory" / "MEMORY.md"
         ).is_file()
 
-        if ag_kit_enabled:
-            # 1. Native .codex/agents/*.toml (derived dynamically from installed agent/*.md)
-            for role_slug, rel_md in _discover_agents(effective_agents_files):
-                dest = f".codex/agents/{role_slug}.toml"
-                toml_text = _build_agent_toml(role_slug, rel_md, effective_agents_files[rel_md])
+        if ag_kit_enabled and catalog is not None:
+            proj.warnings.extend(catalog.errors)
+            for role in catalog.agents:
+                dest = f".codex/agents/{role.slug}.toml"
+                toml_text = _build_agent_toml(role.slug, role.rel_path, role.raw_bytes)
                 proj.files[dest] = toml_text.encode("utf-8")
                 proj.owners[dest] = "codex-adapter"
-                proj.generated_agents.append(role_slug)
+                proj.generated_agents.append(role.slug)
 
             # 2. Explicit workflow skills in shared .agents/skills/ag-<workflow>/
             # Check recursive skill inventory + pending reserved moves BEFORE generating any wrapper.
@@ -1276,7 +1267,6 @@ class CodexAdapter:
                 existing_skill_roots = {
                     label: project_dir / label
                     for label in (".agents/skills",)
-                    for _ in (0,)
                     if (project_dir / label).is_dir()
                 }
                 existing_inv = scan_skill_inventory(existing_skill_roots)
@@ -1285,20 +1275,16 @@ class CodexAdapter:
                     existing_locations_by_name.setdefault(item["name"], []).append(item["location"])
             reserved_set = set(reserved_paths or ())
 
-            discovered_wfs = _discover_workflows(effective_agents_files)
-            selected_set = set(selected_workflows) if selected_workflows else None
-            baseline_and_known = set(ALL_BASELINE_WORKFLOWS) | set(known_workflows)
+            chosen_wfs, new_wfs, wf_warnings = select_workflows(
+                catalog,
+                selected_workflows=selected_workflows,
+                known_workflows=known_workflows,
+            )
+            proj.new_workflows.extend(new_wfs)
+            proj.warnings.extend(wf_warnings)
 
-            for wf_slug, rel_md in discovered_wfs:
-                if wf_slug not in baseline_and_known:
-                    proj.new_workflows.append(wf_slug)
-                    proj.warnings.append(
-                        f"New upstream workflow detected: '{wf_slug}' ({rel_md}). "
-                        f"Generated explicit skill `$ag-{wf_slug}`."
-                    )
-                if selected_set is not None and wf_slug not in selected_set and wf_slug not in proj.new_workflows:
-                    continue
-                skill_name = f"ag-{wf_slug}"
+            for wf in chosen_wfs:
+                skill_name = f"ag-{wf.slug}"
                 expected_loc = f".agents/skills/{skill_name}"
                 md_dest = f"{expected_loc}/SKILL.md"
                 yaml_dest = f"{expected_loc}/agents/openai.yaml"
@@ -1317,12 +1303,9 @@ class CodexAdapter:
                         f"Skipped generating `{expected_loc}/` because destination path is reserved by an existing or moved skill."
                     )
                     continue
-                skill_md, openai_yaml = _build_workflow_skill(
-                    wf_slug,
-                    rel_md,
-                    effective_agents_files[rel_md],
-                    has_memory=has_memory,
-                )
+                skill_md, skill_warns = render_workflow_skill_md(wf, has_memory=has_memory, catalog=catalog)
+                proj.warnings.extend(skill_warns)
+                openai_yaml = render_codex_openai_yaml(wf)
                 proj.files[md_dest] = skill_md.encode("utf-8")
                 proj.files[yaml_dest] = openai_yaml.encode("utf-8")
                 proj.owners[md_dest] = "codex-adapter"

@@ -544,6 +544,16 @@ def execute_workspace_operation(
         for rel_path, data in sorted(projection.files.items()):
             projected_rel_paths.add(rel_path)
             owner = projection.owners.get(rel_path, f"{rt}-adapter")
+            src_pkg = f"runtime:{rt}"
+            # Keep shared workflow SKILL.md owned under `ag-init-workflows` so removing Codex
+            # never deletes shared workflow skills still used by Antigravity (Phase 2).
+            if (
+                rt == "codex"
+                and rel_path.startswith(".agents/skills/ag-")
+                and rel_path.endswith("/SKILL.md")
+            ):
+                owner = "ag-init-workflows"
+                src_pkg = "ag-init:workflows"
             _add_file_entry(
                 plan,
                 next_state,
@@ -551,7 +561,7 @@ def execute_workspace_operation(
                 rel_path,
                 data,
                 owner=owner,
-                source_package=f"runtime:{rt}",
+                source_package=src_pkg,
                 strategy=strategy,
             )
 
@@ -575,6 +585,48 @@ def execute_workspace_operation(
             "agents_generated": len(projection.generated_agents),
             "workflow_skills_generated": len(projection.generated_workflow_skills),
         }
+
+    # For Antigravity-only projects, emit shared `.agents/skills/ag-<workflow>/SKILL.md`
+    # without Codex-owned `agents/openai.yaml` (Phases 2 & 4).
+    if ag_kit_enabled and "antigravity" in config.runtimes and "codex" not in config.runtimes:
+        from ag_init.kit_catalog import build_kit_catalog, collect_effective_agents_files
+        from ag_init.workflow_skills import (
+            SHARED_WORKFLOW_OWNER,
+            SHARED_WORKFLOW_SOURCE,
+            render_workflow_skill_md,
+            select_workflows,
+        )
+
+        eff_files = collect_effective_agents_files(root, staged_agents_files, ag_kit_enabled=True)
+        cat = build_kit_catalog(root, eff_files)
+        chosen_wfs, ag_new_wfs, ag_wf_warns = select_workflows(
+            cat,
+            selected_workflows=selected_wfs,
+            known_workflows=existing_state.known_workflows,
+        )
+        new_workflows.extend(ag_new_wfs)
+        warnings.extend(ag_wf_warns)
+        for wf in chosen_wfs:
+            md_dest = f".agents/skills/ag-{wf.slug}/SKILL.md"
+            if md_dest in projected_rel_paths:
+                continue
+            skill_md, s_warns = render_workflow_skill_md(wf, has_memory=cat.has_memory, catalog=cat)
+            warnings.extend(s_warns)
+            projected_rel_paths.add(md_dest)
+            _add_file_entry(
+                plan,
+                next_state,
+                root,
+                md_dest,
+                skill_md.encode("utf-8"),
+                owner=SHARED_WORKFLOW_OWNER,
+                source_package=SHARED_WORKFLOW_SOURCE,
+                strategy=strategy,
+            )
+            gen_wf_skills += 1
+        if chosen_wfs:
+            wf_names = [wf.slug for wf in chosen_wfs]
+            next_state.known_workflows = sorted(set(next_state.known_workflows) | set(wf_names))
 
     # Determine departing runtimes so switching away from Codex/Gemini reconciles registrations,
     # scripts, and instruction blocks together (Finding #3).
@@ -878,7 +930,8 @@ def execute_workspace_operation(
     for prev_rel, prev_meta in sorted(existing_state.managed_files.items()):
         is_runtime_owned = (
             (prev_meta.source_package or "").startswith("runtime:")
-            or prev_meta.owner in ("codex-adapter", "codex-hooks")
+            or prev_meta.source_package == "ag-init:workflows"
+            or prev_meta.owner in ("codex-adapter", "codex-hooks", "ag-init-workflows")
         )
         if not is_runtime_owned or prev_rel in projected_rel_paths:
             continue
