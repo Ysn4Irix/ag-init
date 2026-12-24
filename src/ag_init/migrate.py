@@ -622,10 +622,15 @@ def build_migration_plan(project_dir: Path) -> ChangePlan:
             cfg.project_profile.merge_missing_from(extracted)
         cfg.project_profile.merge_missing_from(infer_project_profile(root))
 
+    adapter_staged = dict(staged_sources)
+    for rel_k, rel_v in planned_add_bytes.items():
+        if rel_k.startswith(".agents/skills/") and rel_k.endswith("/SKILL.md") and rel_k not in adapter_staged:
+            adapter_staged[rel_k] = rel_v
+
     adapter = CodexAdapter()
     proj = adapter.project(
         root,
-        staged_agents_files=staged_sources,
+        staged_agents_files=adapter_staged,
         selected_workflows=cfg.effective_workflows(),
         known_workflows=existing_state.known_workflows,
         antislop_enabled="antislop-ai" not in cfg.excluded_packages,
@@ -667,7 +672,9 @@ def build_migration_plan(project_dir: Path) -> ChangePlan:
             generated_workflow_names.append(skill_name.removeprefix("ag-"))
 
         dest = resolve_safe_path(root, rel_path)
-        owner = proj.owners.get(rel_path, "codex-adapter")
+        is_shared_wf_skill = rel_path.startswith(".agents/skills/ag-") and rel_path.endswith("/SKILL.md")
+        owner = "ag-init-workflows" if is_shared_wf_skill else proj.owners.get(rel_path, "codex-adapter")
+        src_pkg = "ag-init:workflows" if is_shared_wf_skill else "runtime:codex"
         if rel_path in intentionally_deleted:
             # Respect intentional local deletion of a previously managed generated file (Finding #5)
             continue
@@ -678,7 +685,7 @@ def build_migration_plan(project_dir: Path) -> ChangePlan:
                 # an earlier migration actually created this generated wrapper (never adopt pre-existing files!).
                 if rel_path in manifest_migrated_paths and rel_path not in next_state.managed_files:
                     next_state.record_file(
-                        rel_path, sha256_bytes(data), owner=owner, source_package="runtime:codex", managed=True
+                        rel_path, sha256_bytes(data), owner=owner, source_package=src_pkg, managed=True
                     )
             else:
                 plan.entries.append(
@@ -700,7 +707,7 @@ def build_migration_plan(project_dir: Path) -> ChangePlan:
             )
             planned_add_bytes[rel_path] = data
             all_planned_files.add(rel_path)
-            next_state.record_file(rel_path, sha256_bytes(data), owner=owner, source_package="runtime:codex", managed=True)
+            next_state.record_file(rel_path, sha256_bytes(data), owner=owner, source_package=src_pkg, managed=True)
 
     # Finding #2 & #3: Persist hook registration ownership ONLY when migration actually inserts a hook
     # (or when state.json did not explicitly record False and shared backup-manifest provenance proves creation).

@@ -309,7 +309,8 @@ def test_finding9_workflow_skills_are_curated_and_consistent(tmp_path: Path):
     assert "Vue 3" not in orch
     assert "students" not in orch
     assert "(Y/N)" not in orch
-    assert "no mandatory agent count" in orch.lower()
+    assert "at least 3 distinct participating agents" in orch.lower()
+    assert "ag-coordinate" in orch.lower()
 
     plan_md = (proj / ".agents" / "skills" / "ag-plan" / "SKILL.md").read_text(encoding="utf-8")
     assert "in project root" not in plan_md.lower()

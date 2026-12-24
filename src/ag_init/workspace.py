@@ -1473,13 +1473,18 @@ def remove_packages_from_workspace(
     if recovered_hook_owned:
         next_state.codex_hook_registration_owned = True
 
+    def _is_derived_from_ag_kit(rel_path: str, meta: Any) -> bool:
+        return meta.owner in ("codex-adapter", "ag-init-workflows") or (
+            meta.owner == "antigravity-adapter" and rel_path.startswith(".agents/agents/")
+        )
+
     def _package_for_path(rel_path: str) -> Optional[str]:
         meta = state.managed_files.get(rel_path)
         if meta is None:
             return None
         if meta.source_package in targets:
             return meta.source_package
-        if "ag-kit" in targets and meta.owner == "codex-adapter":
+        if "ag-kit" in targets and _is_derived_from_ag_kit(rel_path, meta):
             return "ag-kit"
         return None
 
@@ -1490,8 +1495,8 @@ def remove_packages_from_workspace(
     removing_ag_kit = "ag-kit" in targets
     for rel_path, meta in sorted(state.managed_files.items()):
         is_direct = meta.source_package in targets
-        is_derived_codex = removing_ag_kit and meta.owner == "codex-adapter"
-        if not (is_direct or is_derived_codex):
+        is_derived_ag_kit = removing_ag_kit and _is_derived_from_ag_kit(rel_path, meta)
+        if not (is_direct or is_derived_ag_kit):
             continue
         file_path = resolve_safe_path(root, rel_path)
         if not file_path.is_file():
@@ -1501,7 +1506,7 @@ def remove_packages_from_workspace(
         if sha256_bytes(cur_bytes) == meta.sha256 and meta.managed:
             why = (
                 "Derived from removed package 'ag-kit' and unmodified"
-                if is_derived_codex and not is_direct
+                if is_derived_ag_kit and not is_direct
                 else f"Owned exclusively by {meta.source_package} and unmodified"
             )
             candidate_removals.append(

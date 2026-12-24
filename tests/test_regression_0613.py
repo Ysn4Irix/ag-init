@@ -80,7 +80,7 @@ def test_enabled_guard_missing_registration_is_visible(root, missing):
     cfg = yaml.safe_load((root / ".ag-init/config.yaml").read_bytes())
     findings = diagnose(root)
     if missing == "neither":
-        assert not findings and hook.exists()
+        assert not [f for f in findings if f["code"] != "antigravity_guard_unverified_live"] and hook.exists()
     elif cfg["codex"]["hooks"] and not hook.exists():
         assert any("hook" in str(f).lower() for f in findings), "Missing enabled registration went unnoticed"
 

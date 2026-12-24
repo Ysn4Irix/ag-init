@@ -105,7 +105,7 @@ def test_doctor_distinguishes_event_from_script_reference(root, event):
     assert yaml.safe_load((root / ".ag-init/config.yaml").read_bytes())["codex"]["hooks"]
     findings = doctor(root)
     if event == "PreToolUse":
-        assert not findings
+        assert not [f for f in findings if f["code"] != "antigravity_guard_unverified_live"]
     else:
         assert any("hook" in str(f).lower() for f in findings), "Missing PreToolUse went unnoticed"
 

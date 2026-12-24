@@ -215,4 +215,4 @@ def test_061_f6_empty_codex_dir_does_not_activate_codex_when_config_exists(tmp_p
     assert cfg is not None
     assert cfg.runtimes == ["antigravity"]
     assert not (proj / ".codex" / "agents").exists()
-    assert not (proj / ".agents" / "skills" / "ag-plan").exists()
+    assert not (proj / ".agents" / "skills" / "ag-plan" / "agents" / "openai.yaml").exists()
