@@ -701,6 +701,8 @@ def run_doctor(project_dir: Path) -> Dict[str, Any]:
     return {
         "project_dir": str(root),
         "healthy": len(errors) == 0 and len(warnings) == 0,
+        "static_status": "errors" if errors else ("conflicts" if warnings else "pass"),
+        "live_status": "not_run",
         "exit_code": exit_code,
         "summary": {
             "errors": len(errors),

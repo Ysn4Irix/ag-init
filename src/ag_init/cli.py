@@ -77,11 +77,16 @@ rules_app = typer.Typer(name="rules", help="Inspect, list, add, and sync rules i
 backups_app = typer.Typer(name="backups", help="List, preview, and restore workspace backups safely.")
 packages_app = typer.Typer(name="packages", help="List, install, update, and remove registry packages.")
 review_app = typer.Typer(name="review", help="Configure, run, inspect, and verify independent code reviews.")
+compatibility_app = typer.Typer(
+    name="compatibility",
+    help="Offline compatibility check, repair sync, and verification for Antigravity and Codex.",
+)
 
 app.add_typer(rules_app, name="rules")
 app.add_typer(backups_app, name="backups")
 app.add_typer(packages_app, name="packages")
 app.add_typer(review_app, name="review")
+app.add_typer(compatibility_app, name="compatibility")
 
 console = Console(legacy_windows=False)
 KNOWN_PACKAGES = {"antislop-ai", "ag-kit"}
@@ -1216,6 +1221,87 @@ def review_hook_cmd() -> None:
     from ag_init.review_hook import main as hook_main
 
     raise typer.Exit(code=hook_main())
+
+
+# ---------------------------------------------------------------------------
+# compatibility subcommands (offline check, sync, verify)
+# ---------------------------------------------------------------------------
+
+
+@compatibility_app.command("check")
+def compatibility_check(
+    path: Path = typer.Option(Path("."), "--path", "-p", file_okay=False, dir_okay=True),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Read-only offline compatibility check comparing checkout against configured runtimes."""
+    from ag_init.compatibility import check_compatibility
+
+    data = check_compatibility(path.resolve())
+    if as_json:
+        print(json.dumps(data, indent=2))
+    elif not data["findings"]:
+        console.print("[bold green][+] Compatibility check passed (live_status: not_run).[/bold green]")
+    else:
+        table = Table(title="Compatibility Check", border_style="cyan")
+        table.add_column("Severity", style="bold")
+        table.add_column("Runtime")
+        table.add_column("Code")
+        table.add_column("Path", style="dim")
+        table.add_column("Observed")
+        table.add_column("Remedy")
+        for f in data["findings"]:
+            table.add_row(f["severity"].upper(), f["runtime"], f["code"], f["path"], f["observed"], f["remedy"])
+        console.print(table)
+    if data["exit_code"] != EXIT_OK:
+        raise typer.Exit(code=data["exit_code"])
+
+
+@compatibility_app.command("sync")
+def compatibility_sync(
+    path: Path = typer.Option(Path("."), "--path", "-p", file_okay=False, dir_okay=True),
+    dry_run: bool = typer.Option(False, "--dry-run"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Repair compatibility projections via ChangePlan (no package upgrade, no review dispatch)."""
+    from ag_init.compatibility import sync_compatibility
+
+    res, err, code = sync_compatibility(path.resolve(), dry_run=dry_run)
+    if err or res is None:
+        if as_json:
+            print(json.dumps({"error": err, "exit_code": code}, indent=2))
+        else:
+            console.print(f"[bold red]Compatibility sync error:[/bold red] {err}")
+        raise typer.Exit(code=code)
+    if as_json:
+        out = res.report.plan.to_summary_dict()
+        out["dry_run"] = dry_run
+        out["exit_code"] = code
+        out["backup_id"] = res.report.backup_id
+        print(json.dumps(out, indent=2))
+    else:
+        _print_workspace_result(res, title="Compatibility Sync Plan", dry_run=dry_run)
+    if code != EXIT_OK:
+        raise typer.Exit(code=code)
+
+
+@compatibility_app.command("verify")
+def compatibility_verify(
+    path: Path = typer.Option(Path("."), "--path", "-p", file_okay=False, dir_okay=True),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Independently parse installed compatibility files and check hook/workflow wiring."""
+    from ag_init.compatibility import verify_compatibility
+
+    data = verify_compatibility(path.resolve())
+    if as_json:
+        print(json.dumps(data, indent=2))
+    elif not data["findings"]:
+        console.print("[bold green][+] Compatibility verify passed (live_status: not_run).[/bold green]")
+    else:
+        for f in data["findings"]:
+            console.print(f"[{f['severity'].upper()}] {f['code']} ({f['path']}): {f['observed']} -> {f['remedy']}")
+    if data["exit_code"] != EXIT_OK:
+        raise typer.Exit(code=data["exit_code"])
 
 
 # ---------------------------------------------------------------------------

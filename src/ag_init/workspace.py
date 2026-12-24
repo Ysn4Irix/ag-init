@@ -186,6 +186,7 @@ def _add_file_entry(
     source_package: Optional[str],
     strategy: str,
     file_mode: Optional[int] = None,
+    restore_missing_owners: Optional[set[str]] = None,
 ) -> PlanEntry:
     target = resolve_safe_path(root, rel_path)
     current_bytes = target.read_bytes() if target.is_file() else None
@@ -205,6 +206,9 @@ def _add_file_entry(
         strategy=strategy,
         is_managed=is_managed,
     )
+    if restore_missing_owners and owner in restore_missing_owners and action == "preserve_deleted":
+        action = "add"
+        reason = "Restored missing compatibility projection"
     # Under explicit --strategy replace on POSIX, repair owner execute bit mismatch on managed files
     # even when bytes are identical (Finding #5). Normal merge preserves local mode when baseline is unknown.
     if (
@@ -302,6 +306,7 @@ def execute_workspace_operation(
     force_install_packages: Optional[Sequence[str]] = None,
     upgrade_packages: bool = False,
     only_installed_rules: bool = False,
+    restore_missing_owners: Optional[set[str]] = None,
 ) -> WorkspaceOperationResult:
     """Plan, validate, back up, and atomically apply a workspace init/update/package operation."""
     root = project_dir.resolve()
@@ -563,6 +568,7 @@ def execute_workspace_operation(
                 owner=owner,
                 source_package=src_pkg,
                 strategy=strategy,
+                restore_missing_owners=restore_missing_owners,
             )
 
         for md_rel, block_tuple in projection.instruction_blocks.items():
@@ -622,6 +628,7 @@ def execute_workspace_operation(
                 owner=SHARED_WORKFLOW_OWNER,
                 source_package=SHARED_WORKFLOW_SOURCE,
                 strategy=strategy,
+                restore_missing_owners=restore_missing_owners,
             )
             gen_wf_skills += 1
         if chosen_wfs:
