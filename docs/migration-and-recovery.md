@@ -11,8 +11,26 @@
 | `.ag-kit-backups/` | External tool | No | Never deleted or modified by `ag-init`. Listed read-only in `ag-init backups list`. |
 | `AGENTS.md` / `GEMINI.md` | Shared | Outside markers | Text outside `<!-- ag-init:... -->` markers is preserved verbatim. |
 | `.agents/skills/` | Shared packages | Local edits preserved | Canonical single skill directory shared across Antigravity, Gemini CLI, and Codex. |
+| `.agents/skills/ag-<workflow>/SKILL.md` | `ag-init-workflows` | Local edits preserved | Shared workflow skill emitted for Antigravity and/or Codex; removing Codex keeps it when Antigravity remains active. |
+| `.agents/skills/ag-<workflow>/agents/openai.yaml` | Codex adapter | Regenerable | Codex invocation policy (`allow_implicit_invocation: false`), omitted on Antigravity-only projects. |
+| `.agents/agents/*.md` | Antigravity adapter | Local edits preserved | Native Antigravity specialists generated from installed `.agents/agent/*.md` metadata. |
+| `.agents/hooks.json` | Single-writer merge | Yes | Native named-group layout (`ag-init-guard` and optional `ag-init-review`). Pure legacy flat AG Kit files migrate preserving `enabled: false`; mixed layouts are preserved untouched with exit code `2`. |
+| `.agents/hooks/ag-init-guard.mjs` | Antigravity adapter | Regenerable | Packaged wrapper translating `toolCall.args.CommandLine` to `validate-tool-call.mjs` and emitting one stdout JSON decision. |
 | `.codex/agents/*.toml` | Codex adapter | Regenerable | Generated from installed `.agents/agent/*.md` metadata; inherits session settings. |
 | `.codex/hooks.json`, `.codex/config.toml` | Opt-in merge | Yes | Existing user entries are preserved untouched. |
+
+## Checking and Repairing Runtime Compatibility
+
+Use the offline compatibility commands before or after upgrades:
+
+```bash
+ag-init compatibility check --json
+ag-init compatibility sync --dry-run
+ag-init compatibility sync
+ag-init compatibility verify --json
+```
+
+`compatibility sync` reuses `ChangePlan` and backup snapshots without upgrading upstream packages or running reviews. It restores missing generated compatibility projections (`antigravity-adapter`, `codex-adapter`, `ag-init-workflows`) while preserving local edits and conflicts. Both `check` and `verify` never execute hooks and report `live_status: "not_run"`.
 
 ## Previewing Changes Safely
 

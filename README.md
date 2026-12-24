@@ -21,8 +21,11 @@ ag-init --version
 # Initialize an Antigravity workspace (default)
 ag-init --path ./my-project
 
-# Initialize for OpenAI Codex (shared .agents/skills/, 20 .codex/agents/*.toml, 13 explicit $ag-* skills)
+# Initialize for OpenAI Codex (shared .agents/skills/, 20 .codex/agents/*.toml, 13 explicit ag-* skills)
 ag-init --path ./my-project --codex
+
+# Initialize for Antigravity and Codex without duplicating skills or specialists
+ag-init --path ./my-project --runtime antigravity,codex
 
 # Initialize for multiple runtimes without duplicating skills
 ag-init --path ./my-project --runtime antigravity,gemini,codex
@@ -32,6 +35,12 @@ ag-init --path ./my-project --skip-upstream --dry-run
 
 # Add T3 Code project actions only (no automatic review hook, skill, or model call)
 ag-init --path ./my-project --runtime antigravity,codex --t3code --skip-upstream
+
+# Offline compatibility check, repair preview/sync, and independent file verification
+ag-init compatibility check --json
+ag-init compatibility sync --dry-run
+ag-init compatibility sync
+ag-init compatibility verify --json
 ```
 
 ## T3 Code and Verified Reviews
@@ -66,7 +75,8 @@ See [docs/t3code-and-review.md](docs/t3code-and-review.md) for the mode comparis
 | `ag-init` / `ag-init init` | Initialize workspace using shared plan-and-apply with unique backup snapshots |
 | `ag-init update` | 3-way hash merge (`base_hash`, current, incoming); preserves local edits and deletions |
 | `ag-init status [--json]` | Read-only summary of runtimes, profile, T3/review settings, packages, drift, and backups |
-| `ag-init doctor [--json]` | Read-only checks for YAML/JSON/TOML validity, markers, duplicates, broken refs, hooks, `t3.json`, and review triggers (offline-safe) |
+| `ag-init doctor [--json]` | Read-only checks for YAML/JSON/TOML validity, markers, duplicates, broken refs, hooks, `t3.json`, and review triggers (offline-safe; reports `static_status` and `live_status`) |
+| `ag-init compatibility check \| sync \| verify` | Offline compatibility checks, ChangePlan repair (restoring missing projections while preserving local edits), and independent YAML/TOML/JSON verification (`live_status: "not_run"`) |
 | `ag-init backups list \| preview <id> \| restore <id>` | Manage preserved `.ag-init-backups/` snapshots (current state backed up before restore) |
 | `ag-init packages list \| install \| update \| remove` | Manage declarative built-in and `.ag-init/packages.yaml` packages with dependency closure |
 | `ag-init migrate [--dry-run] [--json]` | Consolidate legacy `.codex/skills/`, mixed-fork duplicates, and legacy `ag-kit:codex` blocks |
@@ -106,6 +116,14 @@ See [docs/t3code-and-review.md](docs/t3code-and-review.md) for the mode comparis
 - [Configuration Example](docs/config-example.yaml)
 - [Changelog](CHANGELOG.md)
 - [Progress Tracker](docs/plans/ag-init-architecture.md)
+
+## Runtime Compatibility Status
+
+Tested tool versions observed on this machine during development: `agy 1.6.3`, `codex-cli 0.180.0`, and `t3 v0.1.17`.
+
+- **Generated files (offline-verified):** Native Antigravity `.agents/agents/<role>.md` specialists (20 baseline roles), native `.agents/hooks.json` named `ag-init-guard` group with `.agents/hooks/ag-init-guard.mjs` wrapper, Codex `.codex/agents/<role>.toml` specialists, and one shared `.agents/skills/ag-<workflow>/SKILL.md` per selected workflow (with `agents/openai.yaml` owned separately by Codex).
+- **Provider discovery:** `ag-init compatibility verify --json` and `ag-init doctor --json` parse local config, frontmatter, TOML, and hook files offline without launching providers and always report `live_status: "not_run"`.
+- **Live execution:** End-to-end live provider delegation (`agy`, `codex`, `t3`), live hook interception inside a running Antigravity host, and live `t3` worktree handoffs are separate checks and are not executed by offline CLI commands or CI.
 
 ## CI/CD and Releases
 

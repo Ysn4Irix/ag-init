@@ -25,7 +25,7 @@ ag-init review disable
 
 | Aspect | Native mode (`--mode native`) | T3 Code mode (`--mode t3code`) |
 |---|---|---|
-| Trigger | Antigravity workspace `Stop` hook in `.agents/hooks.json` (`ag-init-review`) | Managed `AGENTS.md` block + `.agents/skills/ag-t3-review/SKILL.md` |
+| Trigger | Antigravity workspace `Stop` hook in `.agents/hooks.json` (`ag-init-review`, separate from `ag-init-guard`) | Managed `AGENTS.md` block + `.agents/skills/ag-t3-review/SKILL.md` |
 | Reviewer execution | Local `codex exec -s read-only --ephemeral --output-schema` | In-thread T3 `delegate_task` on the shared checkout (`isolation: "shared"`) |
 | Read-only enforcement | Enforced by Codex sandbox (`-s read-only`) | Host `delegate_task` narrow `runtimeMode` pauses for approval rather than enforcing read-only; blocks when `read_only: true` and `fallback: disabled` |
 | Terminal fallback | Direct `ag-init review` | Explicit opt-in `review.fallback: native` only (never silent) |
@@ -35,7 +35,8 @@ ag-init review disable
 
 - **Derived verdicts:** `APPROVED` requires a fresh matching `repo_root`, `worktree_id`, `fingerprint`, exact `model_observed == model_requested`, `source_verified: true`, `read_only_enforced: true` (when `read_only: true`), zero unresolved blocking findings, and passing test evidence (when `require_passing_tests: true`).
 - **Advisory results:** Unverified results (including any JSON imported via `ag-init review record`) are labeled `advisory: true` and derive `UNREVIEWED`. Only an actual trusted execution adapter can verify provenance.
-- **Codex CLI version:** Native mode invokes `codex exec -m ... --effort ... -s read-only --ephemeral --output-schema`. Tested against `codex-cli 0.180.0` (`0.179.0` rejects `--effort`).
+- **Codex CLI version:** Native mode invokes `codex exec -m ... --effort ... -s read-only --ephemeral --output-schema`. Tested against `codex-cli 0.180.0` (`0.179.0` rejects `--effort`). Host tool versions noted during compatibility work: `agy 1.6.3`, `codex-cli 0.180.0`, `t3 v0.1.17`.
+- **Static vs live status:** `ag-init doctor --json` and `ag-init compatibility verify --json` report both `static_status` and `live_status: "not_run"`. Static checks validate generated files and wiring offline; live `agy`, `codex`, and `t3` execution stays separate and opt-in.
 - **Budget & safety:** At most `1 + max_fix_rounds` rounds (default 4) per task, per-worktree locking in `.ag-review/locks/`, atomic state updates, secret redaction (including `state.json`), traversal/symlink rejection on `proposed_tests`, and fixed Stop-hook continuation reasons (respecting `auto_fix: false` and never injecting raw model output).
 - **Root `t3.json`:** Uses `https://t3.codes/schema/t3.json`. Adds `Doctor` when `--t3code` is enabled, plus `Review status` and `Review history` when reviews are enabled. Preserves all user scripts and flags slug collisions as conflicts instead of overwriting.
 - **Instruction-driven triggers:** In T3 mode, an agent can skip an instruction-driven trigger; use `ag-init review ci --json` as an optional enforceable CI gate (no mandatory Git hook is installed).
