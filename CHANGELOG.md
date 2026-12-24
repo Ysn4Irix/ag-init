@@ -2,6 +2,30 @@
 
 All notable changes to `ag-init` are documented in this file.
 
+## 0.8.0 - 2026-12-24
+
+### Added
+- Shared dynamic AG Kit catalog (`src/ag_init/kit_catalog.py`) and shared workflow skill renderer (`src/ag_init/workflow_skills.py`) generating one canonical `.agents/skills/ag-<workflow>/SKILL.md` owned by `ag-init-workflows`, keeping Codex `agents/openai.yaml` invocation policies owned separately by `codex-adapter`.
+- Native Antigravity specialist generation in `AntigravityAdapter.project()` emitting `.agents/agents/<role>.md` (20 baseline roles with `subagent: true`, `mainAgent: false`, `model: inherit`, validated 9-tool capability map, and `//.agents/skills/<skill>` references).
+- Native Antigravity `PreToolUse` guard group (`ag-init-guard`) and packaged wrapper (`src/ag_init/templates/antigravity/ag-init-guard.mjs`) reading `toolCall.args.CommandLine`, delegating to `evaluateCommand` in `./validate-tool-call.mjs`, printing one stdout JSON decision, and exiting `0`.
+- Offline compatibility CLI commands (`ag-init compatibility check|sync|verify`, `src/ag_init/compatibility.py`) reusing `ChangePlan`, backup snapshots, and exit codes `0..3`, plus `static_status` and `live_status: "not_run"` fields in `ag-init doctor --json`.
+
+### Fixed
+- Single-writer `.agents/hooks.json` reconciliation supporting pure legacy flat-to-named migration (preserving `enabled: false`) while refusing mixed/ambiguous flat layouts.
+- Preserved shared workflow semantics (`ag-plan` artifacts, `ag-debug` root cause, `ag-orchestrate` requiring at least 3 distinct participating agents with `ag-coordinate` as the lightweight alternative) without literal `$ARGUMENTS` placeholders.
+- Kept `migrate` run 1 and run 2 byte-identical by passing planned `.agents/skills/*/SKILL.md` entries into `CodexAdapter.project()` and recording shared workflows under `ag-init-workflows`.
+- Updated `packages remove ag-kit` to remove unmodified derived `ag-init-workflows` skills and `.agents/agents/*` files alongside `codex-adapter` artifacts.
+- Fixed OpenAI strict JSON Schema compliance in `src/ag_init/templates/review/verdict_schema.json` (`additionalProperties: false` on every object and all properties listed in `required`), caught during live `codex-cli 0.180.0` verification.
+- Updated `run_native_codex_review` to stamp `source_verified`, `read_only_enforced`, and `model_observed` from actual `codex exec` `model:` and `sandbox:` header lines while preserving mismatched `source_mode` for request-binding rejection.
+- Separated `generated_antigravity_agents_count` from `generated_agents_count` so Workspace Summary reports Antigravity and Codex role counts accurately instead of summing both under Codex.
+
+### Verified
+- Offline tests: `compatibility`, runtime compatibility, request binding, migration/removal regressions, and isolated wheel smoke test (details in release report).
+- Live `codex-cli 0.180.0` (`gpt-6.3-astra`): `AG_INIT_LIVE_NATIVE=1` passed end-to-end (`CHANGES_REQUESTED` on planted bug, `APPROVED` after fix, invalidated after edit).
+- Live `node v24.24.0`: packaged `ag-init-guard.mjs` denied `rm -rf /` and allowed `echo hello` with exit `0`.
+- Live `t3 v0.1.17`: `t3 status` ran cleanly and `AG_INIT_LIVE_T3=1` passed (reporting read-only boundary as `BLOCKED` when `fallback: disabled`).
+- Not verified live: standalone `agy 1.6.3` CLI execution requires interactive OAuth login on this host; `agy agents` returned empty output without registered global agents.
+
 ## 0.7.2 - 2026-12-23
 
 ### Fixed

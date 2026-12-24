@@ -9,11 +9,11 @@ Deliver full Antigravity and Codex compatibility on `ag-init` (working guard hoo
 - [x] Phase 3 (P1): Implement `AntigravityAdapter.project()` generating `.agents/agents/<role>.md` (`subagent: true`, `mainAgent: false`, `//.agents/skills/...` refs, validated 9-tool capability map, collision checks, no privilege escalation) alongside `.codex/agents/<role>.toml` → Committed `7d897ea`; offline YAML/TOML round-trip and ref checks passed (live delegation not run).
 - [x] Phase 4 (P1): Preserve workflow semantics (`ag-plan` artifacts, `ag-debug` root cause, `ag-orchestrate` 3-distinct-agent requirement vs `ag-coordinate`, neutral invocation docs, no literal `$ARGUMENTS`), shared `AGENTS.md` rules, and `antislop` block/modes → Committed `7d897ea`; workflow selection and profile pruning tests passed.
 - [x] Phase 5 (P2): Add `src/ag_init/compatibility.py` and `ag-init compatibility check|sync|verify` CLI commands reusing `ChangePlan`/backups/exit codes `0..3` and exposing concise `static_status` vs `live_status` findings in `doctor --json` → Committed `cc67e71`; `tests/test_compatibility_cli.py` and targeted suite passed.
-- [ ] Phase 6 (P2): Keep `t3.json` additive (reusing `Doctor`, `Review status`, `Review history`), run full offline CI matrix tests + wheel install smoke test + backup restore rollback check, and update docs (live `agy`/`codex`/`t3` provider execution remains unverified until explicitly run in a live host).
+- [x] Phase 6 (P2): Keep `t3.json` additive (reusing `Doctor`, `Review status`, `Review history`), run full offline CI matrix tests + wheel install smoke test + backup restore rollback check, and update docs/`CHANGELOG.md` → Offline verified, live `codex-cli 0.180.0` (`AG_INIT_LIVE_NATIVE=1`) and `t3 v0.1.17` (`t3 status` + `AG_INIT_LIVE_T3=1`) and `node v24.24.0` guard wrapper passed; standalone `agy 1.6.3` CLI live run blocked by unauthenticated OAuth login on this host.
 
 ## Done When
-- [ ] One shared source inventory, zero duplicate workflow skills, no silent privilege expansion, no lost user edits, at most one active review trigger, and empty second `compatibility sync --dry-run`.
-- [ ] Release notes clearly separate generated files, provider discovery, and demonstrated live execution.
+- [x] One shared source inventory, zero duplicate workflow skills, no silent privilege expansion, no lost user edits, at most one active review trigger, and empty second `compatibility sync --dry-run`.
+- [x] Release notes clearly separate generated files, provider discovery, and demonstrated live execution.
 
 ## Notes
 - Baseline `0.7.2` (`895d836`): 20 specialists, 13 workflows, 47 AG Kit skills, 6 bundled `antislop-ai` skills; all 9 tool labels confirmed (`Read`, `Grep`, `Glob`, `Bash`, `Edit`, `Write`, `ViewCodeItem`, `FindByName`, `Agent`).
