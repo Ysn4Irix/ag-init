@@ -115,12 +115,18 @@ def test_mode_switching_preserves_user_hooks_and_keeps_single_trigger(tmp_path: 
 
     # Repeated enable is idempotent
     _run(root, "review", "enable", "--mode", "native")
-    assert list(json.loads(ag_hooks.read_text(encoding="utf-8")).keys()) == ["user-hook", "ag-init-review"]
+    assert set(json.loads(ag_hooks.read_text(encoding="utf-8")).keys()) == {
+        "user-hook",
+        "ag-init-guard",
+        "ag-init-review",
+    }
 
-    # Disable removes managed Stop hook and review actions, preserving user hook, Test, and Doctor
+    # Disable removes managed Stop hook and review actions, preserving user hook, guard, Test, and Doctor
     _run(root, "review", "disable")
     hooks_after = json.loads(ag_hooks.read_text(encoding="utf-8"))
-    assert hooks_after == {"user-hook": user_hook}
+    assert hooks_after["user-hook"] == user_hook
+    assert "ag-init-guard" in hooks_after
+    assert "ag-init-review" not in hooks_after
     t3_after = [s["name"] for s in json.loads((root / "t3.json").read_text(encoding="utf-8"))["scripts"]]
     assert "Test" in t3_after and "Doctor" in t3_after
     assert "Review status" not in t3_after

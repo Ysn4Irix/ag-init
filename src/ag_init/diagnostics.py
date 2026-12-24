@@ -505,17 +505,118 @@ def run_doctor(project_dir: Path) -> Dict[str, Any]:
     if t3_json.is_file():
         _check_json_file(t3_json, "t3.json", findings)
 
-    from ag_init.adapters.antigravity import antigravity_hooks_has_review
+    from ag_init.adapters.antigravity import (
+        ANTIGRAVITY_GUARD_WRAPPER_REL,
+        ANTIGRAVITY_VALIDATOR_REL,
+        antigravity_hooks_has_review,
+        inspect_antigravity_hooks,
+    )
 
     ag_hooks = root / ".agents" / "hooks.json"
     ag_hooks_has_review = False
+    ag_hooks_info: Optional[Dict[str, Any]] = None
     if ag_hooks.is_file():
         _check_json_file(ag_hooks, ".agents/hooks.json", findings)
         try:
             ag_data = json.loads(ag_hooks.read_text(encoding="utf-8", errors="replace"))
             ag_hooks_has_review = antigravity_hooks_has_review(ag_data)
+            ag_hooks_info = inspect_antigravity_hooks(ag_data)
         except (json.JSONDecodeError, OSError):
             pass
+
+        if ag_hooks_info is not None:
+            layout = ag_hooks_info["layout"]
+            if layout == "legacy_flat":
+                findings.append(
+                    DoctorFinding(
+                        severity="warning",
+                        code="legacy_antigravity_hooks",
+                        message=(
+                            "`.agents/hooks.json` uses the legacy flat AG Kit schema, which does not match "
+                            "Antigravity's native named-group hook format; command guard protection may fail open."
+                        ),
+                        path=".agents/hooks.json",
+                        fix="Run `ag-init update` to project the native `ag-init-guard` group and wrapper.",
+                    )
+                )
+            elif layout == "mixed":
+                findings.append(
+                    DoctorFinding(
+                        severity="warning",
+                        code="mixed_antigravity_hooks",
+                        message=(
+                            "`.agents/hooks.json` mixes flat keys with custom or named hook groups; "
+                            "automatic migration is paused to preserve your edits."
+                        ),
+                        path=".agents/hooks.json",
+                        fix="Convert custom entries into native named groups (`enabled`, `PreToolUse[]`/`Stop[]` with nested `hooks[]`).",
+                    )
+                )
+            if ag_hooks_info["has_guard"]:
+                if not ag_hooks_info["guard_enabled"]:
+                    findings.append(
+                        DoctorFinding(
+                            severity="info",
+                            code="antigravity_guard_disabled",
+                            message="Antigravity command guard `ag-init-guard` is present but disabled (`enabled: false`).",
+                            path=".agents/hooks.json",
+                            fix="Set `ag-init-guard.enabled` to `true` only if you want command-guard checks active.",
+                        )
+                    )
+                else:
+                    if not prereqs.node_available:
+                        findings.append(
+                            DoctorFinding(
+                                severity="warning",
+                                code="antigravity_guard_missing_node",
+                                message=(
+                                    "Antigravity `ag-init-guard` requires Node.js, which is not on PATH; "
+                                    "workspace hooks that fail to launch can fail open."
+                                ),
+                                path=".agents/hooks.json",
+                                fix="Install Node.js LTS or verify `node` is on PATH in the Antigravity host.",
+                            )
+                        )
+                    wrapper_path = root / Path(*ANTIGRAVITY_GUARD_WRAPPER_REL.split("/"))
+                    validator_path = root / Path(*ANTIGRAVITY_VALIDATOR_REL.split("/"))
+                    if layout == "native_named" and not wrapper_path.is_file():
+                        findings.append(
+                            DoctorFinding(
+                                severity="warning",
+                                code="antigravity_guard_missing_wrapper",
+                                message=(
+                                    f"Antigravity `ag-init-guard` wrapper `{ANTIGRAVITY_GUARD_WRAPPER_REL}` is missing; "
+                                    "a hook failing to launch can fail open."
+                                ),
+                                path=ANTIGRAVITY_GUARD_WRAPPER_REL,
+                                fix="Run `ag-init update` to regenerate the guard wrapper.",
+                            )
+                        )
+                    if not validator_path.is_file():
+                        findings.append(
+                            DoctorFinding(
+                                severity="warning",
+                                code="antigravity_guard_missing_evaluator",
+                                message=(
+                                    f"AG Kit evaluator `{ANTIGRAVITY_VALIDATOR_REL}` is missing; "
+                                    "command guard enforcement is degraded."
+                                ),
+                                path=ANTIGRAVITY_VALIDATOR_REL,
+                                fix="Run `ag-init update` to restore the evaluator.",
+                            )
+                        )
+                    findings.append(
+                        DoctorFinding(
+                            severity="info",
+                            code="antigravity_guard_unverified_live",
+                            message=(
+                                "Static hook JSON and script checks passed, but valid JSON does not prove "
+                                "runtime enforcement (timeouts/launch errors can fail open); verify denial in a live session."
+                            ),
+                            path=".agents/hooks.json",
+                            fix="Run a sentinel denial check inside a disposable trusted Antigravity workspace.",
+                        )
+                    )
 
     if cfg:
         if cfg.review.enabled:

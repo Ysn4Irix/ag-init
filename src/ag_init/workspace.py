@@ -615,9 +615,17 @@ def execute_workspace_operation(
             )
         extra_blocks_by_file.setdefault("AGENTS.md", []).append(render_t3_review_block(config))
 
-    # Native Antigravity workspace Stop hook (.agents/hooks.json).
-    # Reconcile directly with any staged `ag-kit` entry for `.agents/hooks.json` so there is
-    # never a duplicate PlanEntry or false conflict against user-owned hooks.
+    # Single writer for Antigravity workspace hooks (`.agents/hooks.json`).
+    # Reconciles `ag-kit` flat template, native `ag-init-guard` PreToolUse wrapper, and
+    # native `ag-init-review` Stop hook into one planned write without emitting flat top-level keys.
+    enable_ag_guard = bool(
+        "antigravity" in config.runtimes
+        and ag_kit_enabled
+        and (
+            ".agents/hooks/validate-tool-call.mjs" in staged_agents_files
+            or (root / ".agents" / "hooks" / "validate-tool-call.mjs").is_file()
+        )
+    )
     ag_hooks_path = resolve_safe_path(root, ANTIGRAVITY_HOOKS_REL)
     existing_ag_hooks = ag_hooks_path.read_text(encoding="utf-8") if ag_hooks_path.is_file() else None
     staged_ag_entry_idx: Optional[int] = None
@@ -630,8 +638,6 @@ def execute_workspace_operation(
     if existing_ag_hooks is None and staged_ag_entry_idx is not None and plan.entries[staged_ag_entry_idx].content is not None:
         base_ag_hooks_text = plan.entries[staged_ag_entry_idx].content.decode("utf-8", errors="replace")
 
-    # If user already has a custom `.agents/hooks.json` (not managed by ag-kit), preserve it
-    # instead of raising an ag-kit conflict.
     if (
         existing_ag_hooks is not None
         and staged_ag_entry_idx is not None
@@ -645,42 +651,50 @@ def execute_workspace_operation(
         )
         next_state.remove_file(ANTIGRAVITY_HOOKS_REL)
 
-    if native_review_active or base_ag_hooks_text is not None:
+    if native_review_active or enable_ag_guard or base_ag_hooks_text is not None:
+        projected_rel_paths.add(ANTIGRAVITY_HOOKS_REL)
         merged_ag, ag_changed, ag_warnings, _ag_owns = merge_antigravity_hooks_json(
             base_ag_hooks_text,
             enable_review_hook=native_review_active,
+            enable_guard_hook=enable_ag_guard,
         )
         warnings.extend(ag_warnings)
         if ag_warnings and merged_ag is None:
-            plan.entries.append(
-                PlanEntry(
+            if staged_ag_entry_idx is not None:
+                plan.entries[staged_ag_entry_idx] = PlanEntry(
                     rel_path=ANTIGRAVITY_HOOKS_REL,
                     action="conflict",
                     reason=ag_warnings[0],
-                    owner="ag-init-review",
+                    owner="antigravity-adapter",
                 )
-            )
-        elif not ag_changed and staged_ag_entry_idx is not None and existing_ag_hooks is not None:
-            # Keep the merged hooks.json intact when ag-kit stages its unmodified template over it
-            from ag_init.adapters.antigravity import antigravity_hooks_has_review
-
-            try:
-                if antigravity_hooks_has_review(json.loads(existing_ag_hooks)):
-                    plan.entries[staged_ag_entry_idx] = PlanEntry(
+            else:
+                plan.entries.append(
+                    PlanEntry(
                         rel_path=ANTIGRAVITY_HOOKS_REL,
-                        action="noop",
-                        reason="Up to date (includes managed review Stop hook)",
-                        owner="ag-init-review",
+                        action="conflict",
+                        reason=ag_warnings[0],
+                        owner="antigravity-adapter",
                     )
-                    next_state.record_file(
-                        ANTIGRAVITY_HOOKS_REL,
-                        sha256_bytes(existing_ag_hooks.encode("utf-8")),
-                        owner="ag-init-review",
-                        source_package="runtime:antigravity-review",
-                        managed=False,
-                    )
-            except (json.JSONDecodeError, ValueError):
-                pass
+                )
+            prev_ag_meta = existing_state.managed_files.get(ANTIGRAVITY_HOOKS_REL)
+            if prev_ag_meta is not None:
+                next_state.managed_files[ANTIGRAVITY_HOOKS_REL] = prev_ag_meta
+            else:
+                next_state.remove_file(ANTIGRAVITY_HOOKS_REL)
+        elif not ag_changed and staged_ag_entry_idx is not None and existing_ag_hooks is not None:
+            plan.entries[staged_ag_entry_idx] = PlanEntry(
+                rel_path=ANTIGRAVITY_HOOKS_REL,
+                action="noop",
+                reason="Up to date (native Antigravity hook groups reconciled)",
+                owner="antigravity-adapter",
+            )
+            next_state.record_file(
+                ANTIGRAVITY_HOOKS_REL,
+                sha256_bytes(existing_ag_hooks.encode("utf-8")),
+                owner="antigravity-adapter",
+                source_package="runtime:antigravity",
+                managed=bool(existing_state.managed_files.get(ANTIGRAVITY_HOOKS_REL) and existing_state.managed_files[ANTIGRAVITY_HOOKS_REL].managed),
+            )
         elif ag_changed and merged_ag is not None:
             if staged_ag_entry_idx is not None:
                 plan.entries.pop(staged_ag_entry_idx)
@@ -689,33 +703,40 @@ def execute_workspace_operation(
                     PlanEntry(
                         rel_path=ANTIGRAVITY_HOOKS_REL,
                         action="remove",
-                        reason="Removed ag-init-only native Stop hook",
-                        owner="ag-init-review",
+                        reason="Removed ag-init-only Antigravity hooks",
+                        owner="antigravity-adapter",
                     )
                 )
                 next_state.remove_file(ANTIGRAVITY_HOOKS_REL)
             else:
                 new_action = "update" if existing_ag_hooks is not None else "add"
+                reason_parts = []
+                if enable_ag_guard:
+                    reason_parts.append("native ag-init-guard PreToolUse")
+                if native_review_active:
+                    reason_parts.append("native ag-init-review Stop")
                 plan.entries.append(
                     PlanEntry(
                         rel_path=ANTIGRAVITY_HOOKS_REL,
                         action=new_action,
                         reason=(
-                            "Enable Antigravity native Stop review hook"
-                            if native_review_active
-                            else "Remove managed native Stop review hook"
+                            "Project Antigravity hooks (" + ", ".join(reason_parts) + ")"
+                            if reason_parts
+                            else "Reconcile Antigravity hooks"
                         ),
-                        owner="ag-init-review",
+                        owner="antigravity-adapter",
                         content=merged_ag.encode("utf-8"),
                     )
                 )
-                # Track hash so subsequent ag-kit updates recognize the merged hooks file
                 next_state.record_file(
                     ANTIGRAVITY_HOOKS_REL,
                     sha256_bytes(merged_ag.encode("utf-8")),
-                    owner="ag-init-review",
-                    source_package="runtime:antigravity-review",
-                    managed=existing_ag_hooks is None,
+                    owner="antigravity-adapter",
+                    source_package="runtime:antigravity",
+                    managed=existing_ag_hooks is None or bool(
+                        existing_state.managed_files.get(ANTIGRAVITY_HOOKS_REL)
+                        and existing_state.managed_files[ANTIGRAVITY_HOOKS_REL].managed
+                    ),
                 )
 
     # Root t3.json project actions merge (opt-in; never stores review settings in t3.json)
