@@ -2,6 +2,11 @@
 
 All notable changes to `ag-init` are documented in this file.
 
+## 0.9.2 - 2026-12-25
+
+### Fixed
+- Retired `antislop-ai` during full `ag-init update` runs: removes unmodified managed `antislop-ai` files (and empty dirs) inside the shared backup-aware `ChangePlan`, cleans `antislop-ai` from `state.json["packages"]` and legacy `<!-- antislop:start/end -->` pointers in `AGENTS.md`, preserves locally modified, referenced, or untracked legacy files (including core `antislop` when any specialization remains), and warns if untracked/modified `antislop*` folders remain.
+
 ## 0.9.1 - 2026-12-25
 
 ### Fixed
