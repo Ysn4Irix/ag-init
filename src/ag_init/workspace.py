@@ -43,8 +43,8 @@ from ag_init.runner import (
     StagedPackage,
     check_prerequisites,
     stage_ag_kit,
-    stage_antislop,
     stage_builtin_or_local_skill,
+    stage_impeccable,
 )
 
 ENGINEERING_REFERENCE_REL = "docs/engineering-reference.md"
@@ -357,18 +357,18 @@ def execute_workspace_operation(
             )
         )
     )
-    post_antislop_enabled = "antislop-ai" not in excluded_set and (
-        any(s.id == "antislop-ai" for s in resolved_specs)
+    post_impeccable_enabled = "impeccable" not in excluded_set and (
+        any(s.id == "impeccable" for s in resolved_specs)
         or (
             requested_packages is not None
             and (
-                "antislop-ai" in existing_state.packages
-                or (root / ".agents" / "skills" / "antislop").is_dir()
+                "impeccable" in existing_state.packages
+                or (root / ".agents" / "skills" / "impeccable").is_dir()
             )
         )
     )
     ag_kit_enabled = post_ag_kit_enabled
-    antislop_enabled = post_antislop_enabled
+    impeccable_enabled = post_impeccable_enabled
 
     # Check if already installed (for dry-run unknown upstream reporting)
     staged_agents_files: Dict[str, bytes] = {}
@@ -429,13 +429,14 @@ def execute_workspace_operation(
             )
             continue
 
-        if spec.id == "antislop-ai":
-            staged = stage_antislop(
-                dest_skills_rel=".agents/skills",
+        if spec.id == "impeccable":
+            staged = stage_impeccable(
+                dest_skill_rel=spec.destination or ".agents/skills/impeccable",
                 skip_upstream=skip_upstream,
                 expected_integrity=spec.integrity,
                 installed_version=installed_pkg.version if installed_pkg else None,
                 pinned_version=pinned,
+                archive_url=spec.github_archive or "https://github.com/pbakaus/impeccable/archive/refs/heads/main.tar.gz",
             )
         elif spec.id == "ag-kit":
             staged = stage_ag_kit(
@@ -542,7 +543,7 @@ def execute_workspace_operation(
             staged_agents_files=staged_agents_files,
             selected_workflows=selected_wfs,
             known_workflows=existing_state.known_workflows,
-            antislop_enabled=antislop_enabled,
+            impeccable_enabled=impeccable_enabled,
             ag_kit_enabled=ag_kit_enabled,
             codex_hooks=config.codex_hooks,
             codex_mcp=config.codex_mcp,
@@ -1199,7 +1200,7 @@ def execute_workspace_operation(
         active_rules,
         config=config,
         ag_kit_enabled=ag_kit_enabled,
-        antislop_enabled=antislop_enabled,
+        impeccable_enabled=impeccable_enabled,
         extra_blocks=extra_blocks_by_file.get("AGENTS.md"),
         remove_rule_ids=config.excluded_rules,
     )
@@ -1216,7 +1217,7 @@ def execute_workspace_operation(
             rendered_agents_md, T3_REVIEW_START, T3_REVIEW_END
         )
 
-    if not antislop_enabled:
+    if "antislop-ai" not in existing_state.packages:
         planned_removed_set = {e.rel_path for e in plan.entries if e.action == "remove"}
         rendered_agents_md, as_warns = _reconcile_antislop_pointer_block(
             rendered_agents_md, root, removed_paths=planned_removed_set
@@ -1268,7 +1269,7 @@ def execute_workspace_operation(
             [],
             config=config,
             ag_kit_enabled=ag_kit_enabled,
-            antislop_enabled=antislop_enabled,
+            impeccable_enabled=impeccable_enabled,
             extra_blocks=blocks,
         )
         if rendered_md != existing_md:
@@ -1759,8 +1760,8 @@ def remove_packages_from_workspace(
     post_ag_kit_enabled = "ag-kit" not in config.excluded_packages and (
         "ag-kit" in next_state.packages or (root / ".agents" / "agent").is_dir()
     )
-    post_antislop_enabled = "antislop-ai" not in config.excluded_packages and (
-        "antislop-ai" in next_state.packages or (root / ".agents" / "skills" / "antislop").is_dir()
+    post_impeccable_enabled = "impeccable" not in config.excluded_packages and (
+        "impeccable" in next_state.packages or (root / ".agents" / "skills" / "impeccable").is_dir()
     )
 
     # Reconcile instruction blocks (AGENTS.md / GEMINI.md) inside the same ChangePlan
@@ -1772,7 +1773,7 @@ def remove_packages_from_workspace(
             staged_agents_files={},
             selected_workflows=config.effective_workflows(),
             known_workflows=next_state.known_workflows,
-            antislop_enabled=post_antislop_enabled,
+            impeccable_enabled=post_impeccable_enabled,
             ag_kit_enabled=post_ag_kit_enabled,
             codex_hooks=config.codex_hooks,
             codex_mcp=config.codex_mcp,
@@ -1790,11 +1791,11 @@ def remove_packages_from_workspace(
             active_rules,
             config=config,
             ag_kit_enabled=post_ag_kit_enabled,
-            antislop_enabled=post_antislop_enabled,
+            impeccable_enabled=post_impeccable_enabled,
             extra_blocks=extra_blocks_by_file.get("AGENTS.md"),
             remove_rule_ids=config.excluded_rules,
         )
-        if "antislop-ai" in targets or not post_antislop_enabled:
+        if "antislop-ai" in targets or "antislop-ai" not in next_state.packages:
             planned_removed_set = {e.rel_path for e in plan.entries if e.action == "remove"}
             rendered_agents_md, as_warns = _reconcile_antislop_pointer_block(
                 rendered_agents_md, root, removed_paths=planned_removed_set
@@ -1822,7 +1823,7 @@ def remove_packages_from_workspace(
                 [],
                 config=config,
                 ag_kit_enabled=post_ag_kit_enabled,
-                antislop_enabled=post_antislop_enabled,
+                impeccable_enabled=post_impeccable_enabled,
                 extra_blocks=blocks,
             )
             if rendered_md != existing_md:

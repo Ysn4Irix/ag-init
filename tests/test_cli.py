@@ -10,14 +10,14 @@ from ag_init.runner import StagedPackage
 runner = CliRunner()
 
 
-def _fake_staged_antislop(**kwargs) -> StagedPackage:
+def _fake_staged_impeccable(**kwargs) -> StagedPackage:
     return StagedPackage(
-        package_id="antislop-ai",
+        package_id="impeccable",
         ok=True,
         source="bundled",
-        version="1.0.0",
-        files={".agents/skills/antislop/SKILL.md": b"---\nname: antislop\ndescription: filter\n---\n# antislop\n"},
-        skills=["antislop"],
+        version="4.13.20",
+        files={".agents/skills/impeccable/SKILL.md": b"---\nname: impeccable\ndescription: design skill\nmetadata:\n  version: 4.13.20\n---\n# impeccable\n"},
+        skills=["impeccable"],
     )
 
 
@@ -79,7 +79,7 @@ def test_cli_dry_run_side_effect_free(tmp_path: Path):
 
 
 def test_cli_init_full(tmp_path: Path, mocker):
-    mocker.patch("ag_init.workspace.stage_antislop", side_effect=_fake_staged_antislop)
+    mocker.patch("ag_init.workspace.stage_impeccable", side_effect=_fake_staged_impeccable)
     mocker.patch("ag_init.workspace.stage_ag_kit", side_effect=_fake_staged_ag_kit)
     mocker.patch("ag_init.cli.initialize_git_if_requested", return_value=True)
 
@@ -191,7 +191,7 @@ def test_cli_update_workspace_dry_run(tmp_path: Path):
 
 
 def test_cli_update_workspace_mocked(tmp_path: Path, mocker):
-    mocker.patch("ag_init.workspace.stage_antislop", side_effect=_fake_staged_antislop)
+    mocker.patch("ag_init.workspace.stage_impeccable", side_effect=_fake_staged_impeccable)
     mocker.patch("ag_init.workspace.stage_ag_kit", side_effect=_fake_staged_ag_kit)
 
     agents_md = tmp_path / "AGENTS.md"
@@ -231,6 +231,8 @@ def test_cli_update_self_mocked(mocker):
 def test_normalize_package_name_and_parsing():
     from ag_init.cli import normalize_package_name, parse_excluded_packages
 
+    assert normalize_package_name("impeccable") == "impeccable"
+    assert normalize_package_name("pbakaus/impeccable") == "impeccable"
     assert normalize_package_name("antislop") == "antislop-ai"
     assert normalize_package_name("antislop-ai") == "antislop-ai"
     assert normalize_package_name("anti-slop") == "antislop-ai"
@@ -238,49 +240,49 @@ def test_normalize_package_name_and_parsing():
     assert normalize_package_name("agkit") == "ag-kit"
     assert normalize_package_name("ag_kit") == "ag-kit"
 
-    assert parse_excluded_packages(exclude_packages=["antislop-ai", "ag-kit"]) == {"antislop-ai", "ag-kit"}
-    assert parse_excluded_packages(exclude_packages=["antislop,agkit"]) == {"antislop-ai", "ag-kit"}
-    assert parse_excluded_packages(no_antislop=True) == {"antislop-ai"}
+    assert parse_excluded_packages(exclude_packages=["impeccable", "ag-kit"]) == {"impeccable", "ag-kit"}
+    assert parse_excluded_packages(exclude_packages=["pbakaus/impeccable,agkit"]) == {"impeccable", "ag-kit"}
+    assert parse_excluded_packages(no_impeccable=True) == {"impeccable"}
     assert parse_excluded_packages(no_ag_kit=True) == {"ag-kit"}
 
 
 def test_cli_init_exclude_packages(tmp_path: Path, mocker):
-    mock_antislop = mocker.patch("ag_init.workspace.stage_antislop", side_effect=_fake_staged_antislop)
+    mock_impeccable = mocker.patch("ag_init.workspace.stage_impeccable", side_effect=_fake_staged_impeccable)
     mock_ag_kit = mocker.patch("ag_init.workspace.stage_ag_kit", side_effect=_fake_staged_ag_kit)
 
-    target = tmp_path / "exclude_antislop"
-    res1 = runner.invoke(app, ["--path", str(target), "--exclude", "antislop-ai"])
+    target = tmp_path / "exclude_impeccable"
+    res1 = runner.invoke(app, ["--path", str(target), "--exclude", "impeccable"])
     assert res1.exit_code == 0
-    assert not mock_antislop.called
+    assert not mock_impeccable.called
     assert mock_ag_kit.called
-    assert "antislop-ai" in res1.stdout
+    assert "impeccable" in res1.stdout
 
-    mock_antislop.reset_mock()
+    mock_impeccable.reset_mock()
     mock_ag_kit.reset_mock()
     target2 = tmp_path / "exclude_ag_kit"
     res2 = runner.invoke(app, ["--path", str(target2), "--exclude-package", "ag-kit"])
     assert res2.exit_code == 0
-    assert mock_antislop.called
+    assert mock_impeccable.called
     assert not mock_ag_kit.called
 
-    mock_antislop.reset_mock()
+    mock_impeccable.reset_mock()
     mock_ag_kit.reset_mock()
     target3 = tmp_path / "exclude_both"
-    res3 = runner.invoke(app, ["--path", str(target3), "--no-antislop", "--no-ag-kit"])
+    res3 = runner.invoke(app, ["--path", str(target3), "--no-impeccable", "--no-ag-kit"])
     assert res3.exit_code == 0
-    assert not mock_antislop.called
+    assert not mock_impeccable.called
     assert not mock_ag_kit.called
 
 
 def test_cli_init_codex_shared_skills(tmp_path: Path, mocker):
-    mocker.patch("ag_init.workspace.stage_antislop", side_effect=_fake_staged_antislop)
+    mocker.patch("ag_init.workspace.stage_impeccable", side_effect=_fake_staged_impeccable)
     mocker.patch("ag_init.workspace.stage_ag_kit", side_effect=_fake_staged_ag_kit)
 
     target = tmp_path / "codex_project"
     result = runner.invoke(app, ["--path", str(target), "--codex"])
     assert result.exit_code == 0
     # Shared .agents/skills/, NEVER duplicate into .codex/skills/
-    assert (target / ".agents" / "skills" / "antislop" / "SKILL.md").is_file()
+    assert (target / ".agents" / "skills" / "impeccable" / "SKILL.md").is_file()
     assert not (target / ".codex" / "skills").exists()
     # Native subagent TOML and explicit workflow skill
     assert (target / ".codex" / "agents" / "orchestrator.toml").is_file()
@@ -302,7 +304,7 @@ def test_cli_init_codex_dry_run(tmp_path: Path):
 
 
 def test_cli_update_codex_preserves_runtime_without_flag(tmp_path: Path, mocker):
-    mocker.patch("ag_init.workspace.stage_antislop", side_effect=_fake_staged_antislop)
+    mocker.patch("ag_init.workspace.stage_impeccable", side_effect=_fake_staged_impeccable)
     mocker.patch("ag_init.workspace.stage_ag_kit", side_effect=_fake_staged_ag_kit)
 
     target = tmp_path / "codex_persist"

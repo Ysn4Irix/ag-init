@@ -91,6 +91,8 @@ class PackageSpec:
 def normalize_package_id(name: str) -> str:
     """Normalize package ID aliases to canonical registry IDs."""
     cleaned = name.strip().lower().replace("_", "-")
+    if cleaned in ("impeccable", "pbakaus/impeccable", "pbakaus-impeccable"):
+        return "impeccable"
     if cleaned in ("antislop", "antislop-ai", "anti-slop"):
         return "antislop-ai"
     if cleaned in ("ag-kit", "agkit"):

@@ -57,9 +57,22 @@ from ag_init.runner import (
     ANTISLOP_POINTER_END,
     ANTISLOP_POINTER_START,
     get_bundled_agents_dir,
-    get_bundled_skills_dir,
     rewrite_codex_references,
 )
+
+# Historical SHA-256 hashes (raw/LF-normalized) for legacy antislop-ai skills
+# so migrating <=0.5.0 workspaces preserves ownership tracking without shipping antislop files.
+_LEGACY_ANTISLOP_HASHES: Dict[str, Set[str]] = {
+    ".agents/skills/antislop/SKILL.md": {"64a1ff70bafbfb7a105083cdff0026a6f09baf7e19d3aa1bc3e880cf7233f90c"},
+    ".agents/skills/antislop/VERSION": {"849bb24c350da9619a368892a29aba02c699dd6c1dc087da2b649aafad978b78"},
+    ".agents/skills/antislop-code/SKILL.md": {"004933009d352710dcbea7817101d5c188474a442e3ece26a6e0c18d3223898f"},
+    ".agents/skills/antislop-copywriting/SKILL.md": {"2434a6fb0603dea1e62d4c1968382def47af779bd0e43b2130edd49df41ba444"},
+    ".agents/skills/antislop-human/contrast-check.py": {"393e6433d120632aa11184792a16cd7b325924dbc9993477825d9aa67fdbfe6e"},
+    ".agents/skills/antislop-human/contrast-mcp.py": {"185bea237eb28968908915aae32e9c1f043bc9cae5c7a157eec4651bee1fc3e9"},
+    ".agents/skills/antislop-human/SKILL.md": {"cfa37d69600e08d37561163d8b794019204f1db1ccb6127bd2a6da23036401b6"},
+    ".agents/skills/antislop-layoutmobile/SKILL.md": {"8613395a5109f637837f5c24f0ce5e58a96df1c2567a9f7666fcaecc47ff39cd"},
+    ".agents/skills/antislop-ui/SKILL.md": {"47d9892771253f544f7eb2e40af35fd5c31407dcd8c048183bbd1de5a00a4bbe"},
+}
 
 _TEXT_SUFFIXES = {".md", ".txt", ".py", ".sh", ".ps1", ".json", ".toml", ".yaml", ".yml"}
 
@@ -221,22 +234,9 @@ def _load_known_historical_hashes() -> Tuple[Dict[str, Set[str]], Dict[str, Set[
                         pass
                 ag_kit_hashes[rel] = candidates
 
-    antislop_hashes: Dict[str, Set[str]] = {}
-    bundled_as = get_bundled_skills_dir()
-    if bundled_as.is_dir():
-        for dirpath, _dirnames, filenames in os.walk(bundled_as):
-            for fname in filenames:
-                src = Path(dirpath) / fname
-                rel = f".agents/skills/{src.relative_to(bundled_as).as_posix()}"
-                raw = src.read_bytes()
-                candidates = {sha256_bytes(raw)}
-                if src.suffix.lower() in _TEXT_SUFFIXES:
-                    try:
-                        txt = raw.decode("utf-8")
-                        candidates.add(sha256_bytes(txt.replace("\r\n", "\n").encode("utf-8")))
-                    except UnicodeDecodeError:
-                        pass
-                antislop_hashes[rel] = candidates
+    antislop_hashes: Dict[str, Set[str]] = {
+        rel: set(vals) for rel, vals in _LEGACY_ANTISLOP_HASHES.items()
+    }
 
     return ag_kit_hashes, antislop_hashes
 
@@ -628,12 +628,19 @@ def build_migration_plan(project_dir: Path) -> ChangePlan:
             adapter_staged[rel_k] = rel_v
 
     adapter = CodexAdapter()
+    impeccable_present = (
+        "impeccable" not in cfg.excluded_packages
+        and (
+            "impeccable" in existing_state.packages
+            or (root / ".agents" / "skills" / "impeccable").is_dir()
+        )
+    )
     proj = adapter.project(
         root,
         staged_agents_files=adapter_staged,
         selected_workflows=cfg.effective_workflows(),
         known_workflows=existing_state.known_workflows,
-        antislop_enabled="antislop-ai" not in cfg.excluded_packages,
+        impeccable_enabled=impeccable_present,
         ag_kit_enabled="ag-kit" not in cfg.excluded_packages,
         codex_hooks=cfg.codex_hooks,
         codex_mcp=cfg.codex_mcp,

@@ -22,12 +22,13 @@ packages:
     prerequisites:
       - "Node.js / npx (optional; falls back to GitHub archive or bundled templates)"
 
-  antislop-ai:
-    id: antislop-ai
-    name: Antislop AI
-    description: Six quality-filter skills for UI, copy, people, responsive layout, and code comments.
-    source_type: npm_bundled
-    source: "antislop-ai"
+  impeccable:
+    id: impeccable
+    name: Impeccable
+    description: Frontend design craft, UX critique, audit, polish, and anti-pattern detection skill (pbakaus/impeccable).
+    source_type: npm_github_bundled
+    source: "impeccable"
+    github_archive: "https://github.com/pbakaus/impeccable/archive/refs/heads/main.tar.gz"
     version: "latest"
     runtimes:
       - antigravity
@@ -35,19 +36,15 @@ packages:
       - codex
     dependencies: []
     conflicts: []
-    destination: ".agents/skills"
+    destination: ".agents/skills/impeccable"
     default_installed: true
     opt_in: false
     skills:
-      - antislop
-      - antislop-ui
-      - antislop-copywriting
-      - antislop-human
-      - antislop-layoutmobile
-      - antislop-code
+      - impeccable
     integrity: null
+    verify_url: "https://github.com/pbakaus/impeccable"
     prerequisites:
-      - "npm (optional; falls back to bundled templates)"
+      - "Node.js 18.19+ / npx (optional; falls back to GitHub archive or bundled template)"
 
   context7-mcp:
     id: context7-mcp

@@ -10,7 +10,7 @@
 | `src/ag_init/fs_ops.py` | Exit codes, symlink/junction & traversal guard, SHA-256 helpers, unique backup snapshots, restore-with-prebackup, 3-way hash merge classifier, atomic `ChangePlan` + `apply_plan` with full rollback |
 | `src/ag_init/config.py` | Versioned `.ag-init/config.yaml` and generated `.ag-init/state.json`, CLI > config > legacy > defaults precedence (omitted vs explicit `False`), reliable `project_profile` inference |
 | `src/ag_init/registry.py` | Built-in (`templates/registry.yaml`) + project-local (`.ag-init/packages.yaml`) declarative package registry, topological dependency closure, cycle/conflict/skill-collision/runtime validation, integrity checks, downgrade guard |
-| `src/ag_init/runner.py` | Out-of-target staging for `ag-kit` (`npm`/`npx` → GitHub tarball → bundled) and `antislop-ai` (`npm pack` → bundled), safe archive validation, local runtime & git-policy memory adaptation |
+| `src/ag_init/runner.py` | Out-of-target staging for `ag-kit` and `impeccable` (always syncs `impeccable@latest` via `npx --yes --prefer-online` on online `init`, falling back to GitHub tarball → bundled), safe archive validation, local runtime & git-policy memory adaptation |
 | `src/ag_init/kit_catalog.py` | Shared dynamic AG Kit inventory (`agent/*.md`, `workflows/*.md`, skills) with duplicate/collision checks and dependency validation |
 | `src/ag_init/workflow_skills.py` | Shared renderer for `.agents/skills/ag-<workflow>/SKILL.md` (owned by `ag-init-workflows`) and Codex `agents/openai.yaml` invocation policy |
 | `src/ag_init/adapters/` | Runtime projection adapters for **Antigravity** (`.agents/agents/*.md`, native named-group `.agents/hooks.json` + `ag-init-guard.mjs` wrapper, `AGENTS.md`), **Gemini CLI** (`GEMINI.md` + shared `.agents/skills/`), and **OpenAI Codex** (shared `.agents/skills/`, 20 `.codex/agents/*.toml`, 13 explicit `$ag-<workflow>` skills + `agents/openai.yaml`, single-owner `AGENTS.md` block, opt-in `.codex/hooks.json` & `.codex/config.toml`) |
@@ -38,7 +38,7 @@
   - Single-writer reconciliation in `workspace.py` handles pure legacy flat-to-named migration (preserving `enabled: false`) and refuses mixed/ambiguous flat layouts
 - **Gemini CLI**: `GEMINI.md` (managed `ag-init:runtime:gemini` block) + shared `.agents/skills/`
 - **OpenAI Codex**:
-  - Shared `.agents/skills/` (AG Kit + 6 Antislop skills + explicit `ag-<workflow>` skills owned by `ag-init-workflows`)
+  - Shared `.agents/skills/` (AG Kit + `impeccable` + explicit `ag-<workflow>` skills owned by `ag-init-workflows`)
   - `.codex/agents/<role>.toml` (20 baseline roles derived from installed `agent/*.md`; omits model overrides to inherit session settings)
   - `.agents/skills/ag-<workflow>/agents/openai.yaml` (`policy.allow_implicit_invocation: false`, owned by `codex-adapter`) for all 13 baseline workflows; new upstream workflows are detected and surfaced
   - Single-owner `<!-- ag-init:runtime:codex:start/end -->` block in `AGENTS.md`

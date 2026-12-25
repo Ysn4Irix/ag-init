@@ -136,7 +136,10 @@ def test_unreadable_historical_payload_is_isolated(root, monkeypatch, command):
     ids=["no-dependent", "relative-link", "root-link"],
 )
 def test_antislop_removal_keeps_retained_ui_usable(root, ref):
+    from conftest import seed_legacy_antislop
+
     run(root, "--codex", "--skip-upstream")
+    seed_legacy_antislop(root)
     team = root / ".agents/skills/team-review/SKILL.md"
     if ref:
         team.parent.mkdir()

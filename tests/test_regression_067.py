@@ -131,7 +131,10 @@ def test_unknown_hook_ownership_still_warns_on_disable(root, first):
 
 @pytest.mark.parametrize("opts", [("--dry-run",), ()], ids=["preview", "apply"])
 def test_retained_team_skill_references_antislop_ui(root, opts):
+    from conftest import seed_legacy_antislop
+
     run(root, "--codex", "--skip-upstream")
+    seed_legacy_antislop(root)
     assert (root / UI).is_file()
     wrapper = root / ".agents/skills/team-review/SKILL.md"
     wrapper.parent.mkdir()

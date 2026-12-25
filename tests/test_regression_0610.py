@@ -29,6 +29,8 @@ def invoke(root, *args, allowed=(0,)):
 
 @pytest.fixture
 def root(tmp_path, monkeypatch):
+    from conftest import seed_legacy_antislop
+
     home = tmp_path / "home"
     home.mkdir()
     for name in ("HOME", "USERPROFILE", "CODEX_HOME"):
@@ -37,6 +39,7 @@ def root(tmp_path, monkeypatch):
     project.mkdir()
     monkeypatch.chdir(project)
     invoke(project, "--codex", "--skip-upstream")
+    seed_legacy_antislop(project)
     return project
 
 

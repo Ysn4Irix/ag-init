@@ -69,6 +69,9 @@ def test_guide_target_is_a_local_filename(project, operation, filename):
         encoding="utf-8",
     )
     if operation == "remove":
+        from conftest import seed_legacy_antislop
+
+        seed_legacy_antislop(project)
         target = "antislop-ui"
         args = ("packages", "remove", "antislop-ai")
     else:

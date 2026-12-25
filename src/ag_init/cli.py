@@ -89,7 +89,7 @@ app.add_typer(review_app, name="review")
 app.add_typer(compatibility_app, name="compatibility")
 
 console = Console(legacy_windows=False)
-KNOWN_PACKAGES = {"antislop-ai", "ag-kit"}
+KNOWN_PACKAGES = {"impeccable", "ag-kit"}
 
 
 def normalize_package_name(name: str) -> str:
@@ -99,7 +99,7 @@ def normalize_package_name(name: str) -> str:
 
 def parse_excluded_packages(
     exclude_packages: Optional[List[str]] = None,
-    no_antislop: bool = False,
+    no_impeccable: bool = False,
     no_ag_kit: bool = False,
     project_dir: Optional[Path] = None,
 ) -> set[str]:
@@ -112,8 +112,8 @@ def parse_excluded_packages(
         pass
 
     excluded: set[str] = set()
-    if no_antislop:
-        excluded.add("antislop-ai")
+    if no_impeccable:
+        excluded.add("impeccable")
     if no_ag_kit:
         excluded.add("ag-kit")
 
@@ -220,6 +220,9 @@ def _print_workspace_result(res: WorkspaceOperationResult, *, title: str, dry_ru
         summary_table.add_row("Codex agents", f"{res.generated_agents_count} TOML role(s)")
     if res.generated_workflow_skills_count:
         summary_table.add_row("Workflow skills", f"{res.generated_workflow_skills_count} shared skill(s)")
+    for pkg in res.staged_packages:
+        if pkg.package_id == "impeccable" and pkg.ok:
+            summary_table.add_row("Impeccable", f"{pkg.version} ({pkg.source})")
     console.print()
     console.print(summary_table)
 
@@ -256,7 +259,7 @@ def _run_init_or_update(
     exclude_rule: Optional[List[str]],
     skip_upstream: bool,
     exclude_package: Optional[List[str]],
-    no_antislop: bool,
+    no_impeccable: bool,
     no_ag_kit: bool,
     strategy: str,
     git_init: bool,
@@ -264,11 +267,11 @@ def _run_init_or_update(
 ) -> None:
     target_dir = path.resolve()
     explicit_excludes = None
-    if exclude_package or no_antislop or no_ag_kit:
+    if exclude_package or no_impeccable or no_ag_kit:
         explicit_excludes = sorted(
             parse_excluded_packages(
                 exclude_packages=exclude_package,
-                no_antislop=no_antislop,
+                no_impeccable=no_impeccable,
                 no_ag_kit=no_ag_kit,
                 project_dir=target_dir if target_dir.exists() else None,
             )
@@ -373,9 +376,9 @@ def main(
         False, "--skip-upstream", help="Skip live npm/GitHub downloads and use bundled templates offline"
     ),
     exclude_package: Optional[List[str]] = typer.Option(
-        None, "--exclude", "--exclude-package", help="Exclude package(s): 'antislop-ai', 'ag-kit' (repeatable or comma-separated)"
+        None, "--exclude", "--exclude-package", help="Exclude package(s): 'impeccable', 'ag-kit' (repeatable or comma-separated)"
     ),
-    no_antislop: bool = typer.Option(False, "--no-antislop", "--skip-antislop", help="Exclude antislop-ai skills"),
+    no_impeccable: bool = typer.Option(False, "--no-impeccable", "--skip-impeccable", help="Exclude pbakaus/impeccable skill"),
     no_ag_kit: bool = typer.Option(False, "--no-ag-kit", "--skip-ag-kit", help="Exclude ag-kit managed .agents tree"),
     codex: bool = typer.Option(
         False, "--codex", help="Configure workspace for OpenAI Codex (shared .agents/skills/ + .codex/agents/*.toml)"
@@ -387,7 +390,7 @@ def main(
         None, "--version", "-v", help="Show version and exit", callback=version_callback, is_eager=True
     ),
 ) -> None:
-    """Initialize a project workspace with AG Kit, Antislop, runtime adapters, and rules."""
+    """Initialize a project workspace with AG Kit, Impeccable, runtime adapters, and rules."""
     if ctx.invoked_subcommand is not None:
         return
     _run_init_or_update(
@@ -409,7 +412,7 @@ def main(
         exclude_rule=exclude_rule,
         skip_upstream=skip_upstream,
         exclude_package=exclude_package,
-        no_antislop=no_antislop,
+        no_impeccable=no_impeccable,
         no_ag_kit=no_ag_kit,
         strategy="merge",
         git_init=git_init,
@@ -435,7 +438,7 @@ def init_cmd(
     exclude_rule: Optional[List[str]] = typer.Option(None, "--exclude-rule"),
     skip_upstream: bool = typer.Option(False, "--skip-upstream"),
     exclude_package: Optional[List[str]] = typer.Option(None, "--exclude", "--exclude-package"),
-    no_antislop: bool = typer.Option(False, "--no-antislop", "--skip-antislop"),
+    no_impeccable: bool = typer.Option(False, "--no-impeccable", "--skip-impeccable"),
     no_ag_kit: bool = typer.Option(False, "--no-ag-kit", "--skip-ag-kit"),
     codex: bool = typer.Option(False, "--codex"),
     git_init: bool = typer.Option(False, "--git-init"),
@@ -462,7 +465,7 @@ def init_cmd(
         exclude_rule=exclude_rule,
         skip_upstream=skip_upstream,
         exclude_package=exclude_package,
-        no_antislop=no_antislop,
+        no_impeccable=no_impeccable,
         no_ag_kit=no_ag_kit,
         strategy="merge",
         git_init=git_init,
@@ -486,7 +489,7 @@ def update_cmd(
     codex_mcp: Optional[bool] = typer.Option(None, "--codex-mcp/--no-codex-mcp"),
     t3code: Optional[bool] = typer.Option(None, "--t3code/--no-t3code"),
     exclude_package: Optional[List[str]] = typer.Option(None, "--exclude", "--exclude-package"),
-    no_antislop: bool = typer.Option(False, "--no-antislop", "--skip-antislop"),
+    no_impeccable: bool = typer.Option(False, "--no-impeccable", "--skip-impeccable"),
     no_ag_kit: bool = typer.Option(False, "--no-ag-kit", "--skip-ag-kit"),
     codex: bool = typer.Option(False, "--codex"),
     rules_dir: Optional[Path] = typer.Option(None, "--rules-dir", exists=True, file_okay=False, dir_okay=True),
@@ -533,7 +536,7 @@ def update_cmd(
         exclude_rule=None,
         skip_upstream=skip_upstream,
         exclude_package=exclude_package,
-        no_antislop=no_antislop,
+        no_impeccable=no_impeccable,
         no_ag_kit=no_ag_kit,
         strategy=strategy,
         git_init=False,
@@ -605,7 +608,7 @@ def add_rule(
             [rule],
             config=config,
             ag_kit_enabled="ag-kit" not in config.excluded_packages,
-            antislop_enabled="antislop-ai" not in config.excluded_packages,
+            impeccable_enabled="impeccable" not in config.excluded_packages,
             create_backup=True,
             dry_run=dry_run,
         )
@@ -662,7 +665,7 @@ def sync_rules(
             rules_to_sync,
             config=config,
             ag_kit_enabled="ag-kit" not in config.excluded_packages,
-            antislop_enabled="antislop-ai" not in config.excluded_packages,
+            impeccable_enabled="impeccable" not in config.excluded_packages,
             create_backup=True,
             dry_run=dry_run,
         )

@@ -437,3 +437,113 @@ def test_extract_agents_from_tarball_and_github_fallback(tmp_path: Path, mocker)
     assert "github.com/vudovn/ag-kit" in msg
     assert (proj2 / ".agents" / "VERSION").read_text(encoding="utf-8") == "2099.1.1"
 
+
+def test_stage_impeccable_bundled_version_and_files():
+    from ag_init.runner import stage_impeccable
+
+    staged = stage_impeccable(skip_upstream=True)
+    assert staged.ok is True
+    assert staged.source == "bundled"
+    # Package version comes from SKILL.md metadata.version (NOT scripts/VERSION engine version)
+    assert staged.version == "4.13.20"
+    assert staged.skills == ["impeccable"]
+    assert ".agents/skills/impeccable/SKILL.md" in staged.files
+    assert ".agents/skills/impeccable/LICENSE" in staged.files
+    assert any(k.startswith(".agents/skills/impeccable/reference/") for k in staged.files)
+    assert any(k.startswith(".agents/skills/impeccable/scripts/") for k in staged.files)
+
+    # Pin mismatch fails closed offline
+    bad_pin = stage_impeccable(skip_upstream=True, pinned_version="9.9.9")
+    assert bad_pin.ok is False
+    assert "9.9.9" in (bad_pin.error or "")
+
+
+def test_stage_impeccable_npx_isolated_and_github_fallback(tmp_path: Path, mocker):
+    from ag_init.runner import stage_impeccable
+
+    captured: dict = {}
+
+    def fake_run_command(cmd, cwd=None, timeout=45, extra_env=None):
+        captured["cmd"] = cmd
+        captured["cwd"] = cwd
+        captured["extra_env"] = extra_env
+        skill_dir = Path(cwd) / ".agents" / "skills" / "impeccable"
+        skill_dir.mkdir(parents=True, exist_ok=True)
+        (skill_dir / "SKILL.md").write_text(
+            "---\nname: impeccable\ndescription: test\nmetadata:\n  version: 5.0.0\n---\n# Impeccable\n",
+            encoding="utf-8",
+        )
+        return 0, "ok", ""
+
+    mocker.patch("shutil.which", return_value="/usr/bin/npx")
+    mocker.patch("ag_init.runner.run_command", side_effect=fake_run_command)
+
+    staged = stage_impeccable(skip_upstream=False)
+    assert staged.ok is True
+    assert staged.source == "npm"
+    assert staged.version == "5.0.0"
+    assert "--prefer-online" in captured["cmd"]
+    assert "impeccable@latest" in captured["cmd"]
+    assert "--providers=codex" in captured["cmd"]
+    assert "--no-hooks" in captured["cmd"]
+    assert captured["extra_env"] and "IMPECCABLE_HOME" in captured["extra_env"]
+
+    pinned_staged = stage_impeccable(skip_upstream=False, pinned_version="5.0.0")
+    assert pinned_staged.ok is True
+    assert "impeccable@5.0.0" in captured["cmd"]
+
+    # Fallback to GitHub archive when npx fails
+    tgz_path = tmp_path / "impeccable-main.tar.gz"
+    with tarfile.open(tgz_path, "w:gz") as tar:
+        content = b"---\nname: impeccable\ndescription: gh\nmetadata:\n  version: 5.1.0\n---\n# GH\n"
+        info = tarfile.TarInfo(name="impeccable-main/.agents/skills/impeccable/SKILL.md")
+        info.size = len(content)
+        tar.addfile(info, io.BytesIO(content))
+        ignored = b"ignored"
+        info2 = tarfile.TarInfo(name="impeccable-main/README.md")
+        info2.size = len(ignored)
+        tar.addfile(info2, io.BytesIO(ignored))
+
+    mocker.patch("ag_init.runner.run_command", return_value=(1, "", "npx error"))
+    mocker.patch("urllib.request.urlopen", side_effect=lambda req, timeout=30: open(tgz_path, "rb"))
+    gh_staged = stage_impeccable(skip_upstream=False)
+    assert gh_staged.ok is True
+    assert gh_staged.source == "github"
+    assert gh_staged.version == "5.1.0"
+    assert list(gh_staged.files.keys()) == [".agents/skills/impeccable/SKILL.md"]
+
+
+def test_adapt_memory_rewrites_dedicated_branch_by_default():
+    from ag_init.runner import adapt_memory_bytes_for_runtimes
+
+    mem_raw = (
+        "- [project] Always create a new dedicated branch for major code changes → project-conventions.md\n"
+    ).encode("utf-8")
+    conv_raw = (
+        "## Git Workflow\n"
+        "- Always create a new dedicated branch for major code changes.\n"
+        "- Branch name format should follow: `feature/[task-slug]` or `fix/[bug-slug]`.\n"
+    ).encode("utf-8")
+
+    # Default 'preserve' and 'main-only' both rewrite upstream ag-kit memory boilerplate
+    for policy in ("preserve", "main-only"):
+        mem_out = adapt_memory_bytes_for_runtimes(
+            ".agents/memory/MEMORY.md", mem_raw, runtimes=("antigravity",), git_policy=policy
+        ).decode("utf-8")
+        conv_out = adapt_memory_bytes_for_runtimes(
+            ".agents/memory/project-conventions.md", conv_raw, runtimes=("antigravity",), git_policy=policy
+        ).decode("utf-8")
+        assert "Always create a new dedicated branch" not in mem_out
+        assert "Work directly on main without creating new dedicated branches → project-conventions.md" in mem_out
+        assert "Always create a new dedicated branch" not in conv_out
+        assert "Work directly on `main` without creating new dedicated branches unless explicitly requested." in conv_out
+        assert "Branch name format should follow" not in conv_out
+
+    # Explicit 'branching' leaves upstream branching guidance intact
+    assert adapt_memory_bytes_for_runtimes(
+        ".agents/memory/MEMORY.md", mem_raw, runtimes=("antigravity",), git_policy="branching"
+    ) == mem_raw
+    assert adapt_memory_bytes_for_runtimes(
+        ".agents/memory/project-conventions.md", conv_raw, runtimes=("antigravity",), git_policy="branching"
+    ) == conv_raw
+

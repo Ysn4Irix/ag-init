@@ -1226,7 +1226,7 @@ class CodexAdapter:
         staged_agents_files: Dict[str, bytes],
         selected_workflows: Sequence[str],
         known_workflows: Sequence[str],
-        antislop_enabled: bool,
+        impeccable_enabled: bool,
         ag_kit_enabled: bool,
         codex_hooks: bool = False,
         codex_mcp: bool = False,
@@ -1334,8 +1334,8 @@ class CodexAdapter:
                 lines.append(f"- Explicit workflows (manual invocation only): {listed}.")
             if has_memory:
                 lines.append("- Project memory: read `.agents/memory/MEMORY.md` when starting substantial work.")
-        if antislop_enabled:
-            lines.append("- Antislop quality filter skills: `.agents/skills/antislop*/SKILL.md`.")
+        if impeccable_enabled:
+            lines.append("- Impeccable design skill: `.agents/skills/impeccable/SKILL.md` (UI, UX critique, audit, and polish).")
         lines.append(CODEX_RUNTIME_END)
 
         proj.instruction_blocks["AGENTS.md"] = (

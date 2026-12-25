@@ -23,7 +23,7 @@ class GeminiAdapter:
         staged_agents_files: Dict[str, bytes],
         selected_workflows: Sequence[str],
         known_workflows: Sequence[str],
-        antislop_enabled: bool,
+        impeccable_enabled: bool,
         ag_kit_enabled: bool,
         codex_hooks: bool = False,
         codex_mcp: bool = False,
@@ -43,9 +43,9 @@ class GeminiAdapter:
                 "- Workflows: `.agents/workflows/`.",
                 "- Project memory: read `.agents/memory/MEMORY.md` when starting substantial work.",
             ])
-        if antislop_enabled:
-            lines.append("- Antislop quality filter skills: `.agents/skills/antislop*/SKILL.md`.")
-        if not ag_kit_enabled and not antislop_enabled:
+        if impeccable_enabled:
+            lines.append("- Impeccable design skill: `.agents/skills/impeccable/SKILL.md` (load on demand for UI, UX critique, audit, and polish).")
+        if not ag_kit_enabled and not impeccable_enabled:
             lines.append("- No toolkit packages are currently active; follow `AGENTS.md` directly.")
         lines.append(GEMINI_RUNTIME_END)
 

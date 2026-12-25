@@ -112,7 +112,10 @@ def test_doctor_distinguishes_event_from_script_reference(root, event):
 
 @pytest.mark.parametrize("link", ["none", "direct", "guide"])
 def test_remove_antislop_checks_reachable_guides(root, link):
+    from conftest import seed_legacy_antislop
+
     run(root, *INIT)
+    seed_legacy_antislop(root)
     folder = root / ".agents/skills/team"
     folder.mkdir()
     target = root / ".agents/skills/antislop-ui/SKILL.md"

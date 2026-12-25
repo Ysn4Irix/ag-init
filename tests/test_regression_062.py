@@ -17,9 +17,9 @@ from ag_init.runner import (
     copy_bundled_codex,
     copy_bundled_skills,
     get_bundled_agents_dir,
-    get_bundled_skills_dir,
     update_antislop_pointer,
 )
+from conftest import LEGACY_ANTISLOP_FIXTURE_DIR as get_fixture_dir
 
 
 @pytest.fixture
@@ -49,7 +49,7 @@ def legacy(root: Path) -> None:
 
 def place_ui(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(get_bundled_skills_dir() / "antislop-ui/SKILL.md", path)
+    shutil.copyfile(get_fixture_dir / "antislop-ui/SKILL.md", path)
 
 
 # Review test 1 (P0)

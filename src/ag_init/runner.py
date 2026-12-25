@@ -1,4 +1,4 @@
-"""Subprocess runner and prerequisite checker for Node/npx/ag-kit and antislop."""
+"""Subprocess runner and prerequisite checker for Node/npx/ag-kit and impeccable."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ ANTISLOP_POINTER_END = "<!-- antislop:end -->"
 AG_KIT_CODEX_START = "<!-- ag-kit:codex:start -->"
 AG_KIT_CODEX_END = "<!-- ag-kit:codex:end -->"
 AG_KIT_GITHUB_TARBALL_URL = "https://github.com/vudovn/ag-kit/archive/refs/heads/main.tar.gz"
+IMPECCABLE_GITHUB_TARBALL_URL = "https://github.com/pbakaus/impeccable/archive/refs/heads/main.tar.gz"
 
 _CODEX_SKIP_FILES = {
     "antigravity.json",
@@ -76,10 +77,15 @@ def run_command(
     cmd: List[str],
     cwd: Optional[Path] = None,
     timeout: int = 120,
+    extra_env: Optional[Dict[str, str]] = None,
 ) -> Tuple[int, str, str]:
     """Execute a system command safely with output capture, UTF-8 decoding, and closed stdin."""
     exec_cwd = str(cwd) if cwd else None
     is_windows = os.name == "nt"
+
+    env = dict(os.environ, CI="true", FORCE_COLOR="0", PYTHONIOENCODING="utf-8")
+    if extra_env:
+        env.update(extra_env)
 
     # Always use UTF-8 with replace error handler and closed stdin to prevent
     # character decode crashes on Windows and prompt hangs on redirected pipes.
@@ -94,7 +100,7 @@ def run_command(
             stdin=subprocess.DEVNULL,
             shell=is_windows,
             timeout=timeout,
-            env=dict(os.environ, CI="true", FORCE_COLOR="0", PYTHONIOENCODING="utf-8"),
+            env=env,
         )
         stdout = process.stdout or ""
         stderr = process.stderr or ""
@@ -106,8 +112,13 @@ def run_command(
 
 
 def get_bundled_skills_dir() -> Path:
-    """Return path to bundled antislop skills directory."""
+    """Return path to legacy bundled antislop skills directory (if present)."""
     return Path(__file__).resolve().parent / "templates" / "antislop_skills"
+
+
+def get_bundled_impeccable_dir() -> Path:
+    """Return path to bundled pbakaus/impeccable skills directory."""
+    return Path(__file__).resolve().parent / "templates" / "impeccable_skills"
 
 
 def generate_antislop_pointer(skills_dir: Path, base_dir: Path) -> str:
@@ -758,6 +769,30 @@ def _detect_version_from_files(files: Dict[str, bytes], fallback: str = "unknown
                 pass
         elif text:
             return text.splitlines()[0].strip()
+
+    # Impeccable stores its package version in SKILL.md frontmatter metadata.version
+    # (scripts/VERSION holds the separate engine binary version).
+    for rel, raw in files.items():
+        if rel.endswith("impeccable/SKILL.md"):
+            text = raw.decode("utf-8", errors="replace")
+            if text.startswith("---"):
+                parts = text.split("---", 2)
+                if len(parts) >= 3:
+                    try:
+                        import yaml as _yaml
+
+                        meta = _yaml.safe_load(parts[1])
+                        if isinstance(meta, dict):
+                            ver = (
+                                (meta.get("metadata") or {}).get("version")
+                                if isinstance(meta.get("metadata"), dict)
+                                else None
+                            ) or meta.get("version")
+                            if ver:
+                                return str(ver).strip()
+                    except Exception:
+                        pass
+            break
     return fallback
 
 
@@ -807,8 +842,9 @@ def adapt_memory_bytes_for_runtimes(
                 flags=re.MULTILINE,
             )
 
-    # Respect user git_policy: only rewrite when explicitly main-only
-    if git_policy == "main-only":
+    # Rewrite upstream ag-kit's dedicated-branch boilerplate to main-only on install
+    # unless the user explicitly requested a branching policy.
+    if git_policy != "branching":
         if name == "MEMORY.md":
             updated = re.sub(
                 r"^[ \t]*-[ \t]*\[project\][ \t]+Always create a new dedicated branch[^\n]*$",
@@ -844,6 +880,158 @@ def _pin_matches(pinned_version: Optional[str], actual_version: str) -> bool:
     if not actual_norm or actual_norm.lower() in ("unknown", "npm", "github", "bundled"):
         return False
     return actual_norm == pin_norm
+
+
+def stage_impeccable(
+    *,
+    dest_skill_rel: str = ".agents/skills/impeccable",
+    skip_upstream: bool = False,
+    timeout: int = 60,
+    expected_integrity: Optional[str] = None,
+    installed_version: Optional[str] = None,
+    pinned_version: Optional[str] = None,
+    archive_url: str = IMPECCABLE_GITHUB_TARBALL_URL,
+) -> StagedPackage:
+    """Stage pbakaus/impeccable skill strictly outside the target directory and user home.
+
+    Tries: 1) `npx --yes --prefer-online impeccable@latest install -y --providers=codex --scope=project --no-hooks`,
+           2) GitHub archive (pbakaus/impeccable),
+           3) bundled templates.
+    Enforces safe archive entries, integrity metadata, version pins, and no silent downgrade.
+    """
+    warnings: List[str] = []
+    norm_dest = normalize_rel_path(dest_skill_rel)
+    pkg_tag = pinned_version if pinned_version and pinned_version != "latest" else "latest"
+    pkg_spec = f"impeccable@{pkg_tag}"
+
+    def _finalize(
+        raw_files: Dict[str, bytes],
+        raw_modes: Dict[str, int],
+        source: str,
+        digest: Optional[str] = None,
+    ) -> StagedPackage:
+        ver = _detect_version_from_files(raw_files, fallback=source)
+        if not _pin_matches(pinned_version, ver):
+            return StagedPackage(
+                package_id="impeccable",
+                ok=False,
+                source="error",
+                error=(
+                    f"Pinned version '{pinned_version}' for impeccable could not be satisfied from {source} "
+                    f"(staged version: '{ver}'). Current installation preserved; "
+                    "remove/update the pin or pass `ag-init packages update impeccable --upgrade`."
+                ),
+                warnings=warnings,
+            )
+        if installed_version and source == "bundled" and is_downgrade(installed_version, ver):
+            warnings.append(
+                f"Refusing to downgrade impeccable from {installed_version} to older bundle {ver}; preserving installed files."
+            )
+            return StagedPackage(
+                package_id="impeccable",
+                ok=True,
+                source="preserved",
+                version=installed_version,
+                files={},
+                skills=["impeccable"],
+                warnings=warnings,
+            )
+        return StagedPackage(
+            package_id="impeccable",
+            ok=True,
+            source=source,
+            version=ver,
+            integrity=digest,
+            files=raw_files,
+            file_modes=raw_modes,
+            skills=["impeccable"],
+            warnings=warnings,
+        )
+
+    if not skip_upstream:
+        # 1. Try official impeccable CLI into isolated staging project + isolated IMPECCABLE_HOME
+        if shutil.which("npx") is not None:
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                tmp_root = Path(tmp_dir)
+                staging_dir = tmp_root / "proj"
+                staging_home = tmp_root / "home"
+                staging_dir.mkdir(parents=True, exist_ok=True)
+                staging_home.mkdir(parents=True, exist_ok=True)
+                ret, _out, _err = run_command(
+                    [
+                        "npx",
+                        "--yes",
+                        "--prefer-online",
+                        pkg_spec,
+                        "install",
+                        "-y",
+                        "--providers=codex",
+                        "--scope=project",
+                        "--no-hooks",
+                    ],
+                    cwd=staging_dir,
+                    timeout=timeout,
+                    extra_env={"IMPECCABLE_HOME": str(staging_home)},
+                )
+                staged_skill_dir = staging_dir / ".agents" / "skills" / "impeccable"
+                if ret == 0 and (staged_skill_dir / "SKILL.md").is_file():
+                    files, modes = _read_dir_files_with_modes(staged_skill_dir, norm_dest)
+                    if files:
+                        return _finalize(files, modes, source="npm")
+                warnings.append(f"Upstream impeccable CLI staging failed for {pkg_spec}; trying GitHub archive.")
+        else:
+            warnings.append("npx not available; trying GitHub archive or bundled impeccable template.")
+
+        # 2. Try GitHub tarball archive (extract only */.agents/skills/impeccable/*)
+        try:
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                tgz_path = Path(tmp_dir) / "impeccable.tar.gz"
+                url = archive_url
+                if pinned_version and pinned_version != "latest" and "refs/heads/main" in url:
+                    tag = pinned_version if pinned_version.startswith("v") else f"v{pinned_version}"
+                    url = f"https://github.com/pbakaus/impeccable/archive/refs/tags/{tag}.tar.gz"
+                req = urllib.request.Request(url, headers={"User-Agent": "ag-init"})
+                with urllib.request.urlopen(req, timeout=min(timeout, 30)) as resp, open(tgz_path, "wb") as out:
+                    shutil.copyfileobj(resp, out)
+                digest = f"sha256:{sha256_bytes(tgz_path.read_bytes())}"
+                members = read_safe_tar_members(tgz_path, expected_integrity=expected_integrity, label="impeccable")
+                files: Dict[str, bytes] = {}
+                modes: Dict[str, int] = {}
+                marker = "/.agents/skills/impeccable/"
+                for member_name, data in members:
+                    idx = member_name.find(marker)
+                    if idx == -1:
+                        continue
+                    rel = member_name[idx + len(marker):]
+                    if not rel:
+                        continue
+                    norm = normalize_rel_path(f"{norm_dest}/{rel}")
+                    files[norm] = data
+                if files:
+                    return _finalize(files, modes, source="github", digest=digest)
+        except (PathSafetyError, RegistryError, tarfile.TarError) as exc:
+            return StagedPackage(
+                package_id="impeccable",
+                ok=False,
+                source="error",
+                error=f"Unsafe or invalid impeccable archive: {exc}",
+                warnings=warnings,
+            )
+        except Exception:
+            warnings.append("GitHub archive unavailable; falling back to bundled impeccable template.")
+
+    bundled_dir = get_bundled_impeccable_dir() / "impeccable"
+    if not bundled_dir.is_dir():
+        return StagedPackage(
+            package_id="impeccable",
+            ok=False,
+            source="error",
+            error="Bundled impeccable template is missing.",
+            warnings=warnings,
+        )
+
+    files, modes = _read_dir_files_with_modes(bundled_dir, norm_dest)
+    return _finalize(files, modes, source="bundled")
 
 
 def stage_antislop(

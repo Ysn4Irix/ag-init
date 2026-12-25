@@ -101,7 +101,7 @@ def test_merge_rules_renders_language_and_badges_and_exclusions(tmp_path: Path):
         rules,
         config=cfg,
         ag_kit_enabled=False,
-        antislop_enabled=False,
+        impeccable_enabled=False,
     )
 
     assert len(res.rules_added) == 4
@@ -111,7 +111,7 @@ def test_merge_rules_renders_language_and_badges_and_exclusions(tmp_path: Path):
     assert "Decorative badges, pills, and chips are allowed" in content
     assert "Use feature/fix branches" in content
     assert "No external toolkit packages are enabled" in content
-    assert "antislop skills for UI" not in content
+    assert "impeccable" not in content.lower()
 
 
 def test_merge_rules_preserves_user_project_profile(tmp_path: Path):
@@ -281,5 +281,5 @@ def test_merge_rules_codex_legacy_rewrite_option(tmp_path: Path):
 
     content = agents_md.read_text(encoding="utf-8")
     assert ".codex/memory/MEMORY.md" in content
-    assert ".codex/skills/antislop*/SKILL.md" in content
+    assert ".codex/skills/impeccable/SKILL.md" in content
     assert ".agents/" not in content

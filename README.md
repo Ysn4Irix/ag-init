@@ -1,6 +1,6 @@
 # ag-init
 
-CLI to install, update, validate, migrate, and restore project-local AI tooling for Google Antigravity, Gemini CLI, and OpenAI Codex. Keeps upstream AG Kit and Antislop independently updatable inside one shared `.agents/skills/` tree, with optional T3 Code project actions and an offline-safe code review engine.
+CLI to install, update, validate, migrate, and restore project-local AI tooling for Google Antigravity, Gemini CLI, and OpenAI Codex. Keeps upstream AG Kit and Impeccable (`pbakaus/impeccable`) independently updatable inside one shared `.agents/skills/` tree, with optional T3 Code project actions and an offline-safe code review engine.
 
 Current version: `0.8.1` (Python `>= 3.10`).
 
@@ -93,7 +93,7 @@ See [docs/t3code-and-review.md](docs/t3code-and-review.md) for the mode comparis
 - `--language-in <lang>` / `--language-out <lang>`
 - `--badges` / `--no-badges` (default: prohibit decorative badges)
 - `--git-policy preserve|main-only|branching`
-- `--exclude ag-kit|antislop-ai` (or `--no-ag-kit` / `--no-antislop`)
+- `--exclude ag-kit|impeccable` (or `--no-ag-kit` / `--no-impeccable`)
 - `--include-rule <id>` / `--exclude-rule <id>` / `--rules-dir <dir>`
 - `--codex-hooks` / `--no-codex-hooks` and `--codex-mcp` / `--no-codex-mcp` (opt-in; preserves existing entries; no secrets or global writes)
 - `--t3code` / `--no-t3code` (opt-in root `t3.json` project actions; independent from review enablement)
@@ -129,4 +129,5 @@ Tested tool versions observed on this machine during development: `agy 1.6.3`, `
 
 - Matrix CI runs across Python 3.10 to 3.14 on Linux and Windows ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
 - Built-in integrations (`context7-mcp`, `gh-ci-repair`, `pr-comments`, `ticket-decomposition`) are installed by default through the declarative registry and can be excluded via `--exclude <id>` or removed with `ag-init packages remove <id>`.
+- New `ag-init` / `ag-init init` runs always sync `pbakaus/impeccable` from `impeccable@latest` online (`--prefer-online`, falling back to GitHub `main` then the bundled template if offline or `--skip-upstream` is passed).
 - Development commits stay on `main`. Pushes, tags, releases, and publishing require explicit approval each time.

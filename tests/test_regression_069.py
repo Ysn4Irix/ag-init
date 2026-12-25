@@ -85,17 +85,28 @@ def install_team(root, *, declared, linked):
         "team-review",
         "Follow [UI](../antislop-ui/SKILL.md)." if linked else "Use the registered UI dependency.",
     )
-    spec = dict(
-        source_type="local_skill",
-        source=source,
-        version="1.0.0",
-        runtimes=["codex"],
-        destination=".agents/skills/team-review",
-        skills=["team-review"],
-        dependencies=["antislop-ai"] if declared else [],
-    )
+    pkgs = {
+        "team-review": dict(
+            source_type="local_skill",
+            source=source,
+            version="1.0.0",
+            runtimes=["codex"],
+            destination=".agents/skills/team-review",
+            skills=["team-review"],
+            dependencies=["antislop-ai"] if declared else [],
+        )
+    }
+    if declared:
+        pkgs["antislop-ai"] = dict(
+            source_type="local_skill",
+            source=".agents/skills",
+            version="3.2.21",
+            runtimes=["codex"],
+            destination=".agents/skills",
+            skills=["antislop", "antislop-ui"],
+        )
     (root / ".ag-init/packages.yaml").write_text(
-        json.dumps({"schema_version": 1, "packages": {"team-review": spec}}), encoding="utf-8"
+        json.dumps({"schema_version": 1, "packages": pkgs}), encoding="utf-8"
     )
     run(root, "packages", "install", "team-review", "--skip-upstream")
     team = root / ".agents/skills/team-review/SKILL.md"
@@ -113,7 +124,10 @@ def remove(root, *targets):
 
 @pytest.mark.parametrize("together", [False, True], ids=["keep-dependent", "remove-both"])
 def test_explicit_package_dependency(root, together):
+    from conftest import seed_legacy_antislop
+
     run(root, "--codex", "--skip-upstream")
+    seed_legacy_antislop(root)
     team = install_team(root, declared=True, linked=False)
     targets = ("team-review", "antislop-ai") if together else ("antislop-ai",)
     codes = remove(root, *targets)
@@ -127,7 +141,10 @@ def test_explicit_package_dependency(root, together):
 
 @pytest.mark.parametrize("variant", ["direct", "chain", "edited", "unreadable"])
 def test_retained_skills_keep_ui_and_core(root, monkeypatch, variant):
+    from conftest import seed_legacy_antislop
+
     run(root, "--codex", "--skip-upstream")
+    seed_legacy_antislop(root)
     targets = ["antislop-ai"]
     wrapper = root / ".agents/skills/project-review/SKILL.md"
     if variant == "chain":

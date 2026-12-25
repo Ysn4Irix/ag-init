@@ -277,11 +277,11 @@ def test_finding8_recursive_inventory_and_mixed_fork_dedup(tmp_path: Path):
 
     full_m = json.loads(runner.invoke(app, ["measure", "-p", str(full), "--json"]).stdout)
     lite_m = json.loads(runner.invoke(app, ["measure", "-p", str(lite), "--json"]).stdout)
-    # Exact match to Codex CLI 0.179.0 discovery (47 top + 11 nested + 6 antislop + 3 default builtin + 13/6 workflows)
-    assert full_m["skills"]["discovered_entries"] == 80
-    assert full_m["skills"]["unique_names"] == 80
-    assert lite_m["skills"]["discovered_entries"] == 73
-    assert lite_m["skills"]["unique_names"] == 73
+    # Exact match to Codex CLI discovery (47 top + 11 nested + 1 impeccable + 3 default builtin + 13/6 workflows)
+    assert full_m["skills"]["discovered_entries"] == 75
+    assert full_m["skills"]["unique_names"] == 75
+    assert lite_m["skills"]["discovered_entries"] == 68
+    assert lite_m["skills"]["unique_names"] == 68
 
     # Mixed-fork nested workflow wrapper .agents/skills/codex/custom-dir-name/SKILL.md must be detected and not duplicated
     proj_mf = tmp_path / "f8_mf"

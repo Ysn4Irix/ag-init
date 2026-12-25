@@ -15,10 +15,10 @@ from ag_init.cli import app
 from ag_init.runner import (
     copy_bundled_codex,
     copy_bundled_skills,
-    get_bundled_skills_dir,
     rewrite_codex_references,
     update_antislop_pointer,
 )
+from conftest import LEGACY_ANTISLOP_FIXTURE_DIR
 
 
 @pytest.fixture
@@ -77,7 +77,7 @@ def test_custom_codex_role_is_not_evidence_of_061_import(root: Path) -> None:
     )
     ui = root / ".agents/skills/antislop-ui/SKILL.md"
     ui.parent.mkdir(parents=True)
-    shutil.copyfile(get_bundled_skills_dir() / "antislop-ui/SKILL.md", ui)
+    shutil.copyfile(LEGACY_ANTISLOP_FIXTURE_DIR / "antislop-ui/SKILL.md", ui)
     original = ui.read_bytes()
     run(root, "migrate", allowed=(0, 2))
     state_path = root / ".ag-init/state.json"

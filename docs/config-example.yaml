@@ -21,7 +21,7 @@ badges: false
 # Git branch policy: "preserve" (keep existing conventions), "main-only", or "branching"
 git_policy: preserve
 
-# Packages excluded from default install/update (e.g. "ag-kit", "antislop-ai")
+# Packages excluded from default install/update (e.g. "ag-kit", "impeccable")
 excluded_packages: []
 
 # Rule overrides

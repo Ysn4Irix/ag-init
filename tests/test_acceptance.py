@@ -75,7 +75,7 @@ def test_gate2_edited_profile_flags_and_exclusions_survive_update_and_sync(tmp_p
             "--language-in", "french",
             "--language-out", "spanish",
             "--badges",
-            "--no-antislop",
+            "--no-impeccable",
             "--exclude-rule", "ui-text-management",
         ],
     )
@@ -98,7 +98,7 @@ def test_gate2_edited_profile_flags_and_exclusions_survive_update_and_sync(tmp_p
     assert "The user writes in French. Reply in Spanish" in agents_md
     assert "Decorative badges, pills, and chips are allowed" in agents_md
     assert "ui-text-management" not in agents_md
-    assert not (target / ".agents" / "skills" / "antislop").exists()
+    assert not (target / ".agents" / "skills" / "impeccable").exists()
 
     # rules sync without flags must preserve ALL persisted settings & Codex layout
     res3 = runner.invoke(app, ["rules", "sync", "-p", str(target)])
@@ -119,8 +119,8 @@ def test_gate2_edited_profile_flags_and_exclusions_survive_update_and_sync(tmp_p
 def test_gate3_three_way_merge_update_edit_delete_conflict(tmp_path: Path, mocker):
     target = tmp_path / "proj3"
     mocker.patch(
-        "ag_init.workspace.stage_antislop",
-        return_value=StagedPackage(package_id="antislop-ai", ok=True, source="bundled", version="1.0.0", files={}),
+        "ag_init.workspace.stage_impeccable",
+        return_value=StagedPackage(package_id="impeccable", ok=True, source="bundled", version="4.13.20", files={}),
     )
 
     def _stage_v1(**kwargs):
@@ -266,9 +266,9 @@ def test_gate6_legacy_codex_and_mixed_fork_migration(tmp_path: Path):
     assert "AG Kit only supports Gemini CLI and Google Antigravity" not in mem_text
 
     # Simulate legacy mixed-fork: duplicate identical skill + differing custom skill + legacy block
-    legacy_dir = target / ".codex" / "skills" / "antislop"
+    legacy_dir = target / ".codex" / "skills" / "impeccable"
     legacy_dir.mkdir(parents=True)
-    orig_skill = (target / ".agents" / "skills" / "antislop" / "SKILL.md").read_bytes()
+    orig_skill = (target / ".agents" / "skills" / "impeccable" / "SKILL.md").read_bytes()
     (legacy_dir / "SKILL.md").write_bytes(orig_skill)
 
     fork_dir = target / ".codex" / "skills" / "clean-code"
@@ -488,3 +488,49 @@ def test_default_integrations_and_playwright_removed(tmp_path: Path):
     cfg_ex = yaml.safe_load((excluded_proj / ".ag-init" / "config.yaml").read_text(encoding="utf-8"))
     assert "context7-mcp" in cfg_ex["excluded_packages"]
     assert "context7-mcp" not in cfg_ex["enabled_integrations"]
+
+
+def test_impeccable_replaces_antislop_default_install_and_removal(tmp_path: Path):
+    from ag_init.registry import PackageRegistry
+
+    reg = PackageRegistry()
+    assert reg.get("antislop-ai") is None
+    imp = reg.get("impeccable")
+    assert imp is not None
+    assert imp.default_installed is True
+    assert imp.opt_in is False
+
+    target = tmp_path / "proj_imp"
+    res = runner.invoke(app, ["--path", str(target), "--skip-upstream", "--runtime", "antigravity,gemini,codex"])
+    assert res.exit_code == EXIT_OK, res.output
+    assert (target / ".agents" / "skills" / "impeccable" / "SKILL.md").is_file()
+    assert (target / ".agents" / "skills" / "impeccable" / "LICENSE").is_file()
+    assert not (target / ".agents" / "skills" / "antislop").exists()
+
+    state = json.loads((target / ".ag-init" / "state.json").read_text(encoding="utf-8"))
+    assert "impeccable" in state["packages"]
+    assert state["packages"]["impeccable"]["version"] == "4.13.20"
+    assert "antislop-ai" not in state["packages"]
+
+    agents_md = (target / "AGENTS.md").read_text(encoding="utf-8")
+    gemini_md = (target / "GEMINI.md").read_text(encoding="utf-8")
+    assert ".agents/skills/impeccable/SKILL.md" in agents_md
+    assert "antislop" not in agents_md.lower()
+    assert ".agents/skills/impeccable/SKILL.md" in gemini_md
+    assert "antislop" not in gemini_md.lower()
+
+    # Doctor reports no errors on default workspace with impeccable installed
+    doc = runner.invoke(app, ["doctor", "-p", str(target), "--json"])
+    assert doc.exit_code == EXIT_OK, doc.output
+
+    # Removing impeccable excludes it so update does not reinstall it
+    rem = runner.invoke(app, ["packages", "remove", "impeccable", "-p", str(target)])
+    assert rem.exit_code == EXIT_OK, rem.output
+    assert not (target / ".agents" / "skills" / "impeccable" / "SKILL.md").exists()
+    cfg_after = yaml.safe_load((target / ".ag-init" / "config.yaml").read_text(encoding="utf-8"))
+    assert "impeccable" in cfg_after["excluded_packages"]
+
+    upd = runner.invoke(app, ["update", "-p", str(target), "--skip-upstream"])
+    assert upd.exit_code == EXIT_OK, upd.output
+    assert not (target / ".agents" / "skills" / "impeccable" / "SKILL.md").exists()
+    assert ".agents/skills/impeccable/SKILL.md" not in (target / "AGENTS.md").read_text(encoding="utf-8")

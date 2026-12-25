@@ -84,7 +84,10 @@ def test_checker_input_is_not_a_guard_invocation(project, file_arg):
 
 @pytest.mark.parametrize("form", ["plain", "anchor", "titled", "reference", "unlinked"])
 def test_preserve_antislop_reached_via_guide(project, form):
+    from conftest import seed_legacy_antislop
+
     run(project, *INIT)
+    seed_legacy_antislop(project)
     skill = project / ".agents/skills/team"
     skill.mkdir()
     body = {

@@ -12,7 +12,7 @@ license = { text = "MIT" }
 authors = [
     { name = "Antigravity Team" }
 ]
-keywords = ["antigravity", "gemini", "agents", "antislop", "cli", "scaffolding"]
+keywords = ["antigravity", "gemini", "agents", "impeccable", "cli", "scaffolding"]
 classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",

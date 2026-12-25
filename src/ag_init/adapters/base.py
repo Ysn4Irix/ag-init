@@ -35,7 +35,7 @@ class RuntimeAdapter(Protocol):
         staged_agents_files: Dict[str, bytes],
         selected_workflows: Sequence[str],
         known_workflows: Sequence[str],
-        antislop_enabled: bool,
+        impeccable_enabled: bool,
         ag_kit_enabled: bool,
         codex_hooks: bool = False,
         codex_mcp: bool = False,

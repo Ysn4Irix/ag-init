@@ -237,7 +237,7 @@ def build_render_context(
     config: Optional[ProjectConfig] = None,
     context: Optional[Dict[str, Any]] = None,
     ag_kit_enabled: bool = True,
-    antislop_enabled: bool = True,
+    impeccable_enabled: bool = True,
 ) -> Dict[str, str]:
     """Build deterministic template substitution context honoring config, flags, and exclusions."""
     ctx = dict(context or {})
@@ -292,7 +292,7 @@ def build_render_context(
 
     # Flag availability metadata for toolkit-integration trimming
     rendered_ctx["_ag_kit_enabled"] = "1" if ag_kit_enabled else "0"
-    rendered_ctx["_antislop_enabled"] = "1" if antislop_enabled else "0"
+    rendered_ctx["_impeccable_enabled"] = "1" if impeccable_enabled else "0"
     return rendered_ctx
 
 
@@ -302,7 +302,7 @@ def render_rule_body(
     config: Optional[ProjectConfig] = None,
     context: Optional[Dict[str, Any]] = None,
     ag_kit_enabled: bool = True,
-    antislop_enabled: bool = True,
+    impeccable_enabled: bool = True,
     codex: bool = False,
 ) -> str:
     """Render a single rule body using the shared dynamic renderer."""
@@ -310,7 +310,7 @@ def render_rule_body(
         config=config,
         context=context,
         ag_kit_enabled=ag_kit_enabled,
-        antislop_enabled=antislop_enabled,
+        impeccable_enabled=impeccable_enabled,
     )
 
     body = rule.content
@@ -324,17 +324,17 @@ def render_rule_body(
         extra_notes: List[str] = []
         if ag_kit_enabled:
             extra_notes.append("- AG Kit resources: `.agents/` (load relevant role, workflow, rule, or memory files on demand).")
-        if antislop_enabled:
-            extra_notes.append("- Antislop quality filter: `.agents/skills/antislop*/SKILL.md` (follow active mode rules).")
-        if not ag_kit_enabled and not antislop_enabled:
+        if impeccable_enabled:
+            extra_notes.append("- Impeccable design skill: `.agents/skills/impeccable/SKILL.md` (load on demand for UI, UX, audit, and polish).")
+        if not ag_kit_enabled and not impeccable_enabled:
             extra_notes.append("- No external toolkit packages are enabled; follow `AGENTS.md` directly.")
         if extra_notes:
             body = body.rstrip() + "\n\n### Installed Tooling\n" + "\n".join(extra_notes)
 
     if rule.id == "engineering-standards":
         refs: List[str] = []
-        if antislop_enabled:
-            refs.append("Apply installed `antislop` skills for UI, copy, layout, and code comments.")
+        if impeccable_enabled:
+            refs.append("Apply the installed `impeccable` skill for UI design, UX critique, audit, and polish.")
         if ag_kit_enabled:
             refs.append("Consult `.agents/memory/MEMORY.md` when starting substantial tasks.")
         refs.append("Extended checklists live on demand in `docs/engineering-reference.md` when installed.")
@@ -392,7 +392,7 @@ def build_merged_markdown(
     config: Optional[ProjectConfig] = None,
     context: Optional[Dict[str, Any]] = None,
     ag_kit_enabled: bool = True,
-    antislop_enabled: bool = True,
+    impeccable_enabled: bool = True,
     extra_blocks: Optional[List[Tuple[str, str, str]]] = None,
     remove_rule_ids: Optional[Sequence[str]] = None,
     codex: bool = False,
@@ -439,7 +439,7 @@ def build_merged_markdown(
             config=config,
             context=context,
             ag_kit_enabled=ag_kit_enabled,
-            antislop_enabled=antislop_enabled,
+            impeccable_enabled=impeccable_enabled,
             codex=codex,
         )
         tagged_block = f"{start_tag}\n{rendered_body}\n{end_tag}"
@@ -494,7 +494,7 @@ def merge_rules_into_agents_md(
     codex: bool = False,
     config: Optional[ProjectConfig] = None,
     ag_kit_enabled: bool = True,
-    antislop_enabled: bool = True,
+    impeccable_enabled: bool = True,
 ) -> MergeResult:
     """Merge rules into AGENTS.md idempotently with marker validation, atomic writes, and unique backups."""
     root = agents_md_path.parent
@@ -511,7 +511,7 @@ def merge_rules_into_agents_md(
         config=config,
         context=context,
         ag_kit_enabled=ag_kit_enabled,
-        antislop_enabled=antislop_enabled,
+        impeccable_enabled=impeccable_enabled,
         codex=codex,
     )
     result.target_path = safe_target
