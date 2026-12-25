@@ -2,6 +2,17 @@
 
 All notable changes to `ag-init` are documented in this file.
 
+## 0.9.0 - 2026-12-25
+
+### Changed
+- Replaced `antislop-ai` with `pbakaus/impeccable` (`4.13.20`, Apache-2.0) as the default design skill package in `src/ag_init/templates/registry.yaml`, bundling the shared `.agents/skills/impeccable/` tree and `LICENSE` (69 files) and moving legacy `antislop_skills` to `tests/fixtures/`.
+- Always sync `impeccable@latest` online via `npx --yes --prefer-online impeccable@latest install -y --providers=codex --scope=project --no-hooks` (with isolated `cwd` and `IMPECCABLE_HOME`, GitHub `main.tar.gz` fallback, then bundled template fallback when offline or `--skip-upstream` is passed), and display the synced version and source in `Workspace Summary`.
+- Switched CLI exclusion flags and runtime/rule references to `impeccable` (`--no-impeccable` / `--skip-impeccable` / `--exclude impeccable`, `.agents/skills/impeccable/SKILL.md`), while keeping embedded legacy SHA-256 hashes and marker reconciliation for older `<= 0.5.0` workspaces migrating off `antislop-ai`.
+- Changed `adapt_memory_bytes_for_runtimes()` to rewrite upstream `ag-kit`'s dedicated-branch boilerplate in `MEMORY.md` and `project-conventions.md` to `main`-only on every new init and online update unless `--git-policy branching` is explicitly configured.
+
+### Removed
+- Removed `antislop-ai` from the built-in registry and shipped package wheel.
+
 ## 0.8.1 - 2026-12-25
 
 ### Changed
