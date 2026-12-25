@@ -2,6 +2,11 @@
 
 All notable changes to `ag-init` are documented in this file.
 
+## 0.9.1 - 2026-12-25
+
+### Fixed
+- Extracted `rewrite_main_branch_memory_bytes()` in `src/ag_init/runner.py` and reconciled on-disk `.agents/memory/MEMORY.md` and `.agents/memory/project-conventions.md` in `src/ag_init/workspace.py` so `ag-init update` (when `git_policy != "branching"`) rewrites upstream dedicated-branch boilerplate to `main`-only even on unmanaged, customized, or preserved memory files without adopting untracked files.
+
 ## 0.9.0 - 2026-12-25
 
 ### Changed
