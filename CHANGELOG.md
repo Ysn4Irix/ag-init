@@ -2,6 +2,11 @@
 
 All notable changes to `ag-init` are documented in this file.
 
+## 0.9.3 - 2026-12-25
+
+### Fixed
+- Updated `_reconcile_antislop_pointer_block()` in `src/ag_init/workspace.py` to match optional whitespace inside `<!-- antislop:start/end -->` markers (e.g. `<!-- antislop:end-->`) and remove empty, whitespace-only, or boilerplate-only marker blocks while preserving custom instructions.
+
 ## 0.9.2 - 2026-12-25
 
 ### Fixed
