@@ -2,6 +2,15 @@
 
 All notable changes to `ag-init` are documented in this file.
 
+## 0.8.1 - 2026-12-25
+
+### Changed
+- Installed `context7-mcp`, `gh-ci-repair`, `pr-comments`, and `ticket-decomposition` by default (`default_installed: true`, `opt_in: false`) in the built-in registry (`src/ag_init/templates/registry.yaml`).
+- Derived workspace default installs directly from `default_installed` registry entries instead of hardcoding `ag-kit` and `antislop-ai`, and recorded removed default packages in `excluded_packages` so subsequent `ag-init update` runs do not reinstall them.
+
+### Removed
+- Removed the `playwright-cli` entry from the built-in registry.
+
 ## 0.8.0 - 2026-12-24
 
 ### Added
