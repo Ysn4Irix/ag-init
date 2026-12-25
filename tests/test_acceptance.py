@@ -534,3 +534,79 @@ def test_impeccable_replaces_antislop_default_install_and_removal(tmp_path: Path
     assert upd.exit_code == EXIT_OK, upd.output
     assert not (target / ".agents" / "skills" / "impeccable" / "SKILL.md").exists()
     assert ".agents/skills/impeccable/SKILL.md" not in (target / "AGENTS.md").read_text(encoding="utf-8")
+
+
+def test_update_rewrites_unmanaged_and_custom_memory_branch_policy(tmp_path: Path):
+    target = tmp_path / "proj_mem_update"
+    mem_dir = target / ".agents" / "memory"
+    mem_dir.mkdir(parents=True)
+    mem_md = mem_dir / "MEMORY.md"
+    conv_md = mem_dir / "project-conventions.md"
+    mem_md.write_text(
+        "# Memory Index\n\n## Project\n"
+        "- [project] Always create a new dedicated branch for major code changes → project-conventions.md\n"
+        "- [project] Custom team note stays intact\n",
+        encoding="utf-8",
+    )
+    conv_md.write_text(
+        "## Git Workflow\n"
+        "- Always create a new dedicated branch for major code changes.\n"
+        "- Branch name format should follow: `feature/[task-slug]` or `fix/[bug-slug]`.\n"
+        "- Custom convention stays intact.\n",
+        encoding="utf-8",
+    )
+
+    # Dry run previews the rewrite without modifying disk
+    dry = runner.invoke(app, ["update", "-p", str(target), "--skip-upstream", "--dry-run"])
+    assert dry.exit_code == EXIT_OK, dry.output
+    assert "Always create a new dedicated branch" in mem_md.read_text(encoding="utf-8")
+
+    # Apply rewrites boilerplate while preserving custom lines and without adopting untracked files
+    upd = runner.invoke(app, ["update", "-p", str(target), "--skip-upstream"])
+    assert upd.exit_code == EXIT_OK, upd.output
+    mem_text = mem_md.read_text(encoding="utf-8")
+    conv_text = conv_md.read_text(encoding="utf-8")
+    assert "Always create a new dedicated branch" not in mem_text
+    assert "Work directly on main without creating new dedicated branches → project-conventions.md" in mem_text
+    assert "Custom team note stays intact" in mem_text
+    assert "Always create a new dedicated branch" not in conv_text
+    assert "Work directly on `main` without creating new dedicated branches unless explicitly requested." in conv_text
+    assert "Branch name format should follow" not in conv_text
+    assert "Custom convention stays intact." in conv_text
+    state = json.loads((target / ".ag-init" / "state.json").read_text(encoding="utf-8"))
+    assert ".agents/memory/MEMORY.md" not in state["managed_files"]
+    assert ".agents/memory/project-conventions.md" not in state["managed_files"]
+
+    # Second update leaves both rewritten files unchanged (exit 2: custom lines remain unmanaged)
+    upd2 = runner.invoke(app, ["update", "-p", str(target), "--skip-upstream"])
+    assert upd2.exit_code == EXIT_CONFLICT, upd2.output
+    assert mem_md.read_text(encoding="utf-8") == mem_text
+    assert conv_md.read_text(encoding="utf-8") == conv_text
+
+    # Unmanaged file matching incoming upstream after branch rewrite exits 0 cleanly on repeat update
+    exact_target = tmp_path / "proj_mem_exact"
+    exact_mem_dir = exact_target / ".agents" / "memory"
+    exact_mem_dir.mkdir(parents=True)
+    bundled_mem = (
+        Path(__file__).resolve().parent.parent
+        / "src/ag_init/templates/agents_template/memory/MEMORY.md"
+    ).read_text(encoding="utf-8")
+    (exact_mem_dir / "MEMORY.md").write_text(
+        bundled_mem.replace(
+            "Work directly on main without creating new dedicated branches → project-conventions.md",
+            "Always create a new dedicated branch for major code changes → project-conventions.md",
+        ),
+        encoding="utf-8",
+    )
+    assert runner.invoke(app, ["update", "-p", str(exact_target), "--skip-upstream"]).exit_code == EXIT_OK
+    assert "Always create a new dedicated branch" not in (exact_mem_dir / "MEMORY.md").read_text(encoding="utf-8")
+    assert runner.invoke(app, ["update", "-p", str(exact_target), "--skip-upstream"]).exit_code == EXIT_OK
+
+    # Explicit --git-policy branching leaves upstream lines untouched
+    br_target = tmp_path / "proj_mem_branching"
+    br_mem = br_target / ".agents" / "memory" / "MEMORY.md"
+    br_mem.parent.mkdir(parents=True)
+    orig = "- [project] Always create a new dedicated branch for major code changes → project-conventions.md\n"
+    br_mem.write_text(orig, encoding="utf-8")
+    runner.invoke(app, ["update", "-p", str(br_target), "--skip-upstream", "--git-policy", "branching"])
+    assert br_mem.read_text(encoding="utf-8") == orig

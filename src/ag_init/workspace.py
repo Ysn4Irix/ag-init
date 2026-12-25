@@ -42,6 +42,7 @@ from ag_init.runner import (
     SKILL_LINES,
     StagedPackage,
     check_prerequisites,
+    rewrite_main_branch_memory_bytes,
     stage_ag_kit,
     stage_builtin_or_local_skill,
     stage_impeccable,
@@ -516,6 +517,53 @@ def execute_workspace_operation(
             destination=spec.destination,
             skills=list(staged.skills or spec.skills),
         )
+
+    # Reconcile existing .agents/memory/{MEMORY.md,project-conventions.md} so upstream
+    # dedicated-branch boilerplate is rewritten to main-only on update/init even when
+    # files are unmanaged/legacy, carry custom notes, or staging returned 'preserved'.
+    if ag_kit_enabled and config.git_policy != "branching":
+        for mem_rel in (".agents/memory/MEMORY.md", ".agents/memory/project-conventions.md"):
+            entry_idx = next((i for i, e in enumerate(plan.entries) if e.rel_path == mem_rel), None)
+            if entry_idx is not None and plan.entries[entry_idx].action in ("add", "update", "replace"):
+                continue
+            mem_target = resolve_safe_path(root, mem_rel)
+            if not mem_target.is_file():
+                continue
+            cur_bytes = mem_target.read_bytes()
+            rewritten = rewrite_main_branch_memory_bytes(mem_rel, cur_bytes)
+            if rewritten == cur_bytes:
+                continue
+            prev_meta = existing_state.managed_files.get(mem_rel)
+            if entry_idx is not None:
+                prev_entry = plan.entries[entry_idx]
+                if prev_entry.action == "conflict":
+                    warnings.append(
+                        f"Rewrote upstream dedicated-branch boilerplate in {mem_rel} to main-only "
+                        "while preserving other diverging lines; review against upstream manually."
+                    )
+                plan.entries[entry_idx] = PlanEntry(
+                    rel_path=mem_rel,
+                    action="update",
+                    reason="Rewrote upstream dedicated-branch boilerplate to main-only (preserving all other lines)",
+                    owner=prev_entry.owner,
+                    content=rewritten,
+                    base_hash=prev_entry.base_hash,
+                    is_managed=prev_entry.is_managed,
+                    current_hash=sha256_bytes(cur_bytes),
+                )
+            else:
+                plan.entries.append(
+                    PlanEntry(
+                        rel_path=mem_rel,
+                        action="update",
+                        reason="Rewrote upstream dedicated-branch boilerplate to main-only (preserving all other lines)",
+                        owner=prev_meta.owner if prev_meta else "ag-kit-memory-policy",
+                        content=rewritten,
+                        base_hash=prev_meta.sha256 if prev_meta else None,
+                        is_managed=bool(prev_meta and prev_meta.managed),
+                        current_hash=sha256_bytes(cur_bytes),
+                    )
+                )
 
     # 2. Project active runtime adapters (antigravity, gemini, codex)
     extra_blocks_by_file: Dict[str, List[Tuple[str, str, str]]] = {}

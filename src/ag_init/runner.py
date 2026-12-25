@@ -796,6 +796,44 @@ def _detect_version_from_files(files: Dict[str, bytes], fallback: str = "unknown
     return fallback
 
 
+def rewrite_main_branch_memory_bytes(rel_path: str, raw_bytes: bytes) -> bytes:
+    """Rewrite upstream ag-kit dedicated-branch boilerplate to main-only, preserving all other lines and EOLs."""
+    name = Path(rel_path).name
+    if name not in ("MEMORY.md", "project-conventions.md"):
+        return raw_bytes
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw_bytes
+
+    had_crlf = "\r\n" in text
+    updated = text.replace("\r\n", "\n")
+    if name == "MEMORY.md":
+        updated = re.sub(
+            r"^[ \t]*-[ \t]*\[project\][ \t]+Always create a new dedicated branch[^\n]*$",
+            "- [project] Work directly on main without creating new dedicated branches → project-conventions.md",
+            updated,
+            flags=re.MULTILINE,
+        )
+    elif name == "project-conventions.md":
+        updated = re.sub(
+            r"^[ \t]*-[ \t]*Always create a new dedicated branch for major code changes\.?[ \t]*$",
+            "- Work directly on `main` without creating new dedicated branches unless explicitly requested.",
+            updated,
+            flags=re.MULTILINE,
+        )
+        updated = re.sub(
+            r"^[ \t]*-[ \t]*Branch name format should follow:[ \t]*`feature/\[task-slug\]` or `fix/\[bug-slug\]`\.?[ \t]*(?:\n)?",
+            "",
+            updated,
+            flags=re.MULTILINE,
+        )
+
+    if had_crlf:
+        updated = updated.replace("\n", "\r\n")
+    return updated.encode("utf-8") if updated != text else raw_bytes
+
+
 def adapt_memory_bytes_for_runtimes(
     rel_path: str,
     raw_bytes: bytes,
@@ -842,33 +880,15 @@ def adapt_memory_bytes_for_runtimes(
                 flags=re.MULTILINE,
             )
 
+    if had_crlf:
+        updated = updated.replace("\n", "\r\n")
+    out_bytes = updated.encode("utf-8") if updated != text else raw_bytes
+
     # Rewrite upstream ag-kit's dedicated-branch boilerplate to main-only on install
     # unless the user explicitly requested a branching policy.
     if git_policy != "branching":
-        if name == "MEMORY.md":
-            updated = re.sub(
-                r"^[ \t]*-[ \t]*\[project\][ \t]+Always create a new dedicated branch[^\n]*$",
-                "- [project] Work directly on main without creating new dedicated branches → project-conventions.md",
-                updated,
-                flags=re.MULTILINE,
-            )
-        elif name == "project-conventions.md":
-            updated = re.sub(
-                r"^[ \t]*-[ \t]*Always create a new dedicated branch for major code changes\.?[ \t]*$",
-                "- Work directly on `main` without creating new dedicated branches unless explicitly requested.",
-                updated,
-                flags=re.MULTILINE,
-            )
-            updated = re.sub(
-                r"^[ \t]*-[ \t]*Branch name format should follow:[ \t]*`feature/\[task-slug\]` or `fix/\[bug-slug\]`\.?[ \t]*(?:\n)?",
-                "",
-                updated,
-                flags=re.MULTILINE,
-            )
-
-    if had_crlf:
-        updated = updated.replace("\n", "\r\n")
-    return updated.encode("utf-8") if updated != text else raw_bytes
+        out_bytes = rewrite_main_branch_memory_bytes(rel_path, out_bytes)
+    return out_bytes
 
 
 def _pin_matches(pinned_version: Optional[str], actual_version: str) -> bool:
