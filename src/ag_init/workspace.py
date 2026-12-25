@@ -91,15 +91,19 @@ def _reconcile_antislop_pointer_block(
     import re
 
     pattern = re.compile(
-        rf"({re.escape(ANTISLOP_POINTER_START)})(.*?)({re.escape(ANTISLOP_POINTER_END)})",
+        r"(<!--\s*antislop:start\s*-->)(.*?)(<!--\s*antislop:end\s*-->)",
         re.DOTALL,
     )
     match = pattern.search(md_text)
     if not match:
         return md_text, []
 
-    body = match.group(2)
+    start_marker, body, end_marker = match.group(1), match.group(2), match.group(3)
+    has_custom_lines = any(not _is_known_antislop_pointer_line(ln) for ln in body.splitlines())
     refs = re.findall(r"`(\.(?:agents|codex)/skills/antislop[a-zA-Z0-9_.-]*/SKILL\.md)`", body)
+    if not body.strip() or (not refs and not has_custom_lines):
+        cleaned, _ = remove_marked_block_text(md_text, start_marker, end_marker)
+        return cleaned, []
     if not refs:
         return md_text, []
 
@@ -107,11 +111,10 @@ def _reconcile_antislop_pointer_block(
         return rel not in removed_paths and (root / rel).is_file()
 
     surviving = [r for r in refs if _still_exists(r)]
-    has_custom_lines = any(not _is_known_antislop_pointer_line(ln) for ln in body.splitlines())
     warnings: list[str] = []
 
     if not surviving and not has_custom_lines:
-        cleaned, _ = remove_marked_block_text(md_text, ANTISLOP_POINTER_START, ANTISLOP_POINTER_END)
+        cleaned, _ = remove_marked_block_text(md_text, start_marker, end_marker)
         return cleaned, warnings
 
     if len(surviving) == len(refs):

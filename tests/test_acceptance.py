@@ -676,3 +676,33 @@ def test_update_retires_legacy_antislop_managed_skills_safely(tmp_path: Path):
     upd_u = runner.invoke(app, ["update", "-p", str(untracked), "--skip-upstream"])
     assert upd_u.exit_code == EXIT_OK, upd_u.output
     assert u_skill.read_text(encoding="utf-8") == "---\nname: antislop\ndescription: custom\n---\n# keep\n"
+
+    # 5. Empty/whitespace-only and non-canonical marker spacing (e.g. <!-- antislop:end-->) are removed
+    from ag_init.workspace import _reconcile_antislop_pointer_block
+
+    for raw_block in (
+        "<!-- antislop:start --><!-- antislop:end-->\n\n# Project\n",
+        "<!-- antislop:start -->\n   \n<!-- antislop:end -->\n\n# Project\n",
+        "<!-- antislop:start -->\n## antislop\nTo update antislop later: `npx antislop-ai --update`, or run `npx antislop-ai` and pick Overwrite them.\n<!-- antislop:end-->\n\n# Project\n",
+    ):
+        cleaned, warns = _reconcile_antislop_pointer_block(raw_block, tmp_path, removed_paths=set())
+        assert "antislop:start" not in cleaned
+        assert "antislop:end" not in cleaned
+        assert "# Project" in cleaned
+        assert warns == []
+
+    # Custom text inside markers without skill refs is preserved untouched
+    custom_block = "<!-- antislop:start -->\nKeep custom team note.\n<!-- antislop:end-->\n"
+    kept, _ = _reconcile_antislop_pointer_block(custom_block, tmp_path, removed_paths=set())
+    assert kept == custom_block
+
+    # End-to-end via `ag-init update`
+    empty_proj = tmp_path / "empty_marker_proj"
+    empty_proj.mkdir()
+    (empty_proj / "AGENTS.md").write_text("<!-- antislop:start --><!-- antislop:end-->\n\n# Rules\n", encoding="utf-8")
+    res_empty = runner.invoke(app, ["update", "-p", str(empty_proj), "--skip-upstream"])
+    assert res_empty.exit_code == EXIT_OK, res_empty.output
+    updated_md = (empty_proj / "AGENTS.md").read_text(encoding="utf-8")
+    assert "antislop:start" not in updated_md
+    assert "antislop:end" not in updated_md
+    assert "# Rules" in updated_md
