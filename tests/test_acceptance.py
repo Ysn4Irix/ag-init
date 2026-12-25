@@ -444,3 +444,47 @@ def test_codex_hooks_mcp_and_handoff(tmp_path: Path):
     assert ho.exit_code == EXIT_OK
     assert "Ship P3" in ho.stdout
     assert "Review docs" in ho.stdout
+
+
+def test_default_integrations_and_playwright_removed(tmp_path: Path):
+    from ag_init.registry import PackageRegistry
+
+    reg = PackageRegistry()
+    assert reg.get("playwright-cli") is None
+
+    for pkg_id in ("context7-mcp", "gh-ci-repair", "pr-comments", "ticket-decomposition"):
+        spec = reg.get(pkg_id)
+        assert spec is not None, f"Missing built-in package {pkg_id}"
+        assert spec.default_installed is True
+        assert spec.opt_in is False
+
+    # Fresh init installs all 3 bundled skills and registers context7-mcp by default
+    target = tmp_path / "proj_defaults"
+    res = runner.invoke(app, ["--path", str(target), "--skip-upstream", "--codex", "--codex-mcp"])
+    assert res.exit_code == EXIT_OK, res.output
+    for skill in ("gh-ci-repair", "pr-comments", "ticket-decomposition"):
+        assert (target / ".agents" / "skills" / skill / "SKILL.md").is_file()
+    merged_cfg = _toml.loads((target / ".codex" / "config.toml").read_text(encoding="utf-8"))
+    assert "context7" in merged_cfg["mcp_servers"]
+
+    # Removing a default integration excludes it so update does not reinstall it
+    rem = runner.invoke(app, ["packages", "remove", "gh-ci-repair", "-p", str(target)])
+    assert rem.exit_code == EXIT_OK, rem.output
+    assert not (target / ".agents" / "skills" / "gh-ci-repair" / "SKILL.md").exists()
+    cfg_after_rem = yaml.safe_load((target / ".ag-init" / "config.yaml").read_text(encoding="utf-8"))
+    assert "gh-ci-repair" in cfg_after_rem["excluded_packages"]
+
+    upd = runner.invoke(app, ["update", "-p", str(target), "--skip-upstream"])
+    assert upd.exit_code == EXIT_OK, upd.output
+    assert not (target / ".agents" / "skills" / "gh-ci-repair" / "SKILL.md").exists()
+
+    # --exclude prevents default installation of an integration
+    excluded_proj = tmp_path / "proj_excluded"
+    res_ex = runner.invoke(
+        app,
+        ["--path", str(excluded_proj), "--skip-upstream", "--exclude", "context7-mcp"],
+    )
+    assert res_ex.exit_code == EXIT_OK, res_ex.output
+    cfg_ex = yaml.safe_load((excluded_proj / ".ag-init" / "config.yaml").read_text(encoding="utf-8"))
+    assert "context7-mcp" in cfg_ex["excluded_packages"]
+    assert "context7-mcp" not in cfg_ex["enabled_integrations"]

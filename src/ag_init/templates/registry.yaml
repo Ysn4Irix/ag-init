@@ -49,34 +49,10 @@ packages:
     prerequisites:
       - "npm (optional; falls back to bundled templates)"
 
-  playwright-cli:
-    id: playwright-cli
-    name: Playwright CLI
-    description: Official Microsoft Playwright CLI for browser automation and end-to-end testing (opt-in).
-    source_type: external_npm
-    source: "@playwright/cli"
-    version: "latest"
-    runtimes:
-      - antigravity
-      - gemini
-      - codex
-    dependencies: []
-    conflicts: []
-    destination: ".agents/skills/playwright-cli"
-    default_installed: false
-    opt_in: true
-    skills:
-      - playwright-cli
-    integrity: null
-    prerequisites:
-      - "Node.js 18+ and npm"
-    verify_url: "https://github.com/microsoft/playwright"
-    install_command: "npm install -D @playwright/cli"
-
   context7-mcp:
     id: context7-mcp
     name: Context7 MCP
-    description: Up-to-date library documentation lookup via Upstash Context7 MCP server (opt-in).
+    description: Up-to-date library documentation lookup via Upstash Context7 MCP server.
     source_type: external_mcp
     source: "@upstash/context7-mcp"
     version: "latest"
@@ -87,8 +63,8 @@ packages:
     dependencies: []
     conflicts: []
     destination: ".ag-init/integrations/context7-mcp"
-    default_installed: false
-    opt_in: true
+    default_installed: true
+    opt_in: false
     skills: []
     integrity: null
     prerequisites:
@@ -104,7 +80,7 @@ packages:
   gh-ci-repair:
     id: gh-ci-repair
     name: GitHub CI Repair Skill
-    description: On-demand project-local skill for diagnosing and repairing failing GitHub Actions checks (opt-in).
+    description: On-demand project-local skill for diagnosing and repairing failing GitHub Actions checks.
     source_type: builtin_skill
     source: "builtin:integrations/gh-ci-repair"
     version: "1.0.0"
@@ -115,8 +91,8 @@ packages:
     dependencies: []
     conflicts: []
     destination: ".agents/skills/gh-ci-repair"
-    default_installed: false
-    opt_in: true
+    default_installed: true
+    opt_in: false
     skills:
       - gh-ci-repair
     integrity: null
@@ -126,7 +102,7 @@ packages:
   pr-comments:
     id: pr-comments
     name: PR Comments Triage Skill
-    description: On-demand project-local skill for fetching, categorizing, and addressing pull request review comments (opt-in).
+    description: On-demand project-local skill for fetching, categorizing, and addressing pull request review comments.
     source_type: builtin_skill
     source: "builtin:integrations/pr-comments"
     version: "1.0.0"
@@ -137,8 +113,8 @@ packages:
     dependencies: []
     conflicts: []
     destination: ".agents/skills/pr-comments"
-    default_installed: false
-    opt_in: true
+    default_installed: true
+    opt_in: false
     skills:
       - pr-comments
     integrity: null
@@ -148,7 +124,7 @@ packages:
   ticket-decomposition:
     id: ticket-decomposition
     name: Ticket Decomposition Skill
-    description: On-demand project-local skill for breaking large specs into ordered, verifiable implementation tasks (opt-in).
+    description: On-demand project-local skill for breaking large specs into ordered, verifiable implementation tasks.
     source_type: builtin_skill
     source: "builtin:integrations/ticket-decomposition"
     version: "1.0.0"
@@ -159,8 +135,8 @@ packages:
     dependencies: []
     conflicts: []
     destination: ".agents/skills/ticket-decomposition"
-    default_installed: false
-    opt_in: true
+    default_installed: true
+    opt_in: false
     skills:
       - ticket-decomposition
     integrity: null

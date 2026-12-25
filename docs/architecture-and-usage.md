@@ -67,8 +67,7 @@ packages:
     opt_in: true
 ```
 
-Optional verified integrations included in the built-in registry (all `opt_in: true`):
-- `playwright-cli` (`@playwright/cli`, https://github.com/microsoft/playwright — external npm install notice)
+Default integrations included in the built-in registry (`default_installed: true`, `opt_in: false`):
 - `context7-mcp` (`@upstash/context7-mcp`, https://github.com/upstash/context7 — MCP config snippet for `--codex-mcp`)
 - `gh-ci-repair`, `pr-comments`, `ticket-decomposition` (bundled on-demand skills)
 

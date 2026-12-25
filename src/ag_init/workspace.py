@@ -329,7 +329,12 @@ def execute_workspace_operation(
     if requested_packages is not None:
         req_ids = [normalize_package_id(p) for p in requested_packages]
     else:
-        req_ids = ["ag-kit", "antislop-ai"] + [normalize_package_id(p) for p in config.enabled_integrations]
+        default_ids = [p.id for p in pkg_registry.list_packages(include_opt_in=True) if p.default_installed]
+        req_ids = list(
+            dict.fromkeys(
+                default_ids + [normalize_package_id(p) for p in config.enabled_integrations]
+            )
+        )
 
     # Separate explicit installs from excluded defaults
     effective_requests = [p for p in req_ids if p not in excluded_set or (force_install_packages and p in force_install_packages)]
@@ -1744,7 +1749,8 @@ def remove_packages_from_workspace(
 
     for pid in sorted(effective_targets):
         next_state.packages.pop(pid, None)
-        if pid in ("ag-kit", "antislop-ai"):
+        spec = pkg_reg.get(pid)
+        if pid in ("ag-kit", "antislop-ai") or (spec and spec.default_installed):
             if pid not in config.excluded_packages:
                 config.excluded_packages.append(pid)
         if pid in config.enabled_integrations:

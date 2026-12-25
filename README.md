@@ -128,5 +128,5 @@ Tested tool versions observed on this machine during development: `agy 1.6.3`, `
 ## CI/CD and Releases
 
 - Matrix CI runs across Python 3.10 to 3.14 on Linux and Windows ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
-- Optional integrations (`playwright-cli`, `context7-mcp`, `gh-ci-repair`, `pr-comments`, `ticket-decomposition`) are opt-in through the declarative registry and are not auto-installed on your machine.
+- Built-in integrations (`context7-mcp`, `gh-ci-repair`, `pr-comments`, `ticket-decomposition`) are installed by default through the declarative registry and can be excluded via `--exclude <id>` or removed with `ag-init packages remove <id>`.
 - Development commits stay on `main`. Pushes, tags, releases, and publishing require explicit approval each time.
