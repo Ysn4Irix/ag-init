@@ -610,3 +610,69 @@ def test_update_rewrites_unmanaged_and_custom_memory_branch_policy(tmp_path: Pat
     br_mem.write_text(orig, encoding="utf-8")
     runner.invoke(app, ["update", "-p", str(br_target), "--skip-upstream", "--git-policy", "branching"])
     assert br_mem.read_text(encoding="utf-8") == orig
+
+
+def test_update_retires_legacy_antislop_managed_skills_safely(tmp_path: Path):
+    from conftest import seed_legacy_antislop
+    from ag_init.runner import update_antislop_pointer
+
+    # 1. Clean unmodified managed antislop-ai workspace: dry-run previews, update removes files, dirs, state, pointer
+    clean = tmp_path / "old_clean"
+    assert runner.invoke(app, ["--path", str(clean), "--skip-upstream"]).exit_code == EXIT_OK
+    seed_legacy_antislop(clean)
+    update_antislop_pointer(clean / "AGENTS.md", clean / ".agents" / "skills")
+    assert (clean / ".agents" / "skills" / "antislop" / "SKILL.md").is_file()
+    assert (clean / ".agents" / "skills" / "antislop-ui" / "SKILL.md").is_file()
+    assert "<!-- antislop:start -->" in (clean / "AGENTS.md").read_text(encoding="utf-8")
+
+    dry = runner.invoke(app, ["update", "-p", str(clean), "--skip-upstream", "--dry-run"])
+    assert dry.exit_code == EXIT_OK, dry.output
+    assert (clean / ".agents" / "skills" / "antislop" / "SKILL.md").is_file()
+
+    upd = runner.invoke(app, ["update", "-p", str(clean), "--skip-upstream"])
+    assert upd.exit_code == EXIT_OK, upd.output
+    assert not list((clean / ".agents" / "skills").glob("antislop*"))
+    assert (clean / ".agents" / "skills" / "impeccable" / "SKILL.md").is_file()
+    state = json.loads((clean / ".ag-init" / "state.json").read_text(encoding="utf-8"))
+    assert "antislop-ai" not in state["packages"]
+    assert not any(k.startswith(".agents/skills/antislop") for k in state["managed_files"])
+    assert "<!-- antislop:start -->" not in (clean / "AGENTS.md").read_text(encoding="utf-8")
+
+    # 2. Modified antislop-ui preserves both the modified skill and core 'antislop', removes the rest
+    mod = tmp_path / "old_modified"
+    assert runner.invoke(app, ["--path", str(mod), "--skip-upstream"]).exit_code == EXIT_OK
+    seed_legacy_antislop(mod)
+    ui_md = mod / ".agents" / "skills" / "antislop-ui" / "SKILL.md"
+    ui_md.write_text(ui_md.read_text(encoding="utf-8") + "\n# Team tweak\n", encoding="utf-8")
+    upd_mod = runner.invoke(app, ["update", "-p", str(mod), "--skip-upstream"])
+    assert upd_mod.exit_code == EXIT_OK, upd_mod.output
+    assert ui_md.is_file() and "# Team tweak" in ui_md.read_text(encoding="utf-8")
+    assert (mod / ".agents" / "skills" / "antislop" / "SKILL.md").is_file()
+    assert not (mod / ".agents" / "skills" / "antislop-code").exists()
+    assert not (mod / ".agents" / "skills" / "antislop-copywriting").exists()
+    assert "remain under" in upd_mod.stdout
+
+    # 3. Retained team skill referencing antislop-ui preserves both UI and core
+    ref_proj = tmp_path / "old_referenced"
+    assert runner.invoke(app, ["--path", str(ref_proj), "--skip-upstream"]).exit_code == EXIT_OK
+    seed_legacy_antislop(ref_proj)
+    team = ref_proj / ".agents" / "skills" / "team-design" / "SKILL.md"
+    team.parent.mkdir(parents=True)
+    team.write_text(
+        "---\nname: team-design\ndescription: Team\n---\nRead [UI](../antislop-ui/SKILL.md).\n",
+        encoding="utf-8",
+    )
+    upd_ref = runner.invoke(app, ["update", "-p", str(ref_proj), "--skip-upstream"])
+    assert upd_ref.exit_code == EXIT_OK, upd_ref.output
+    assert (ref_proj / ".agents" / "skills" / "antislop-ui" / "SKILL.md").is_file()
+    assert (ref_proj / ".agents" / "skills" / "antislop" / "SKILL.md").is_file()
+
+    # 4. Untracked pre-existing antislop dir is preserved with a warning
+    untracked = tmp_path / "old_untracked"
+    u_skill = untracked / ".agents" / "skills" / "antislop" / "SKILL.md"
+    u_skill.parent.mkdir(parents=True)
+    u_skill.write_text("---\nname: antislop\ndescription: custom\n---\n# keep\n", encoding="utf-8")
+    assert runner.invoke(app, ["--path", str(untracked), "--skip-upstream"]).exit_code == EXIT_OK
+    upd_u = runner.invoke(app, ["update", "-p", str(untracked), "--skip-upstream"])
+    assert upd_u.exit_code == EXIT_OK, upd_u.output
+    assert u_skill.read_text(encoding="utf-8") == "---\nname: antislop\ndescription: custom\n---\n# keep\n"

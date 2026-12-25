@@ -565,6 +565,171 @@ def execute_workspace_operation(
                     )
                 )
 
+    # Retire removed built-in package 'antislop-ai' (replaced by 'impeccable') during full workspace updates.
+    # Only removes unmodified managed files not referenced by any retained skill/agent, preserving local edits
+    # and untracked pre-existing files with actionable warnings.
+    if requested_packages is None and "antislop-ai" not in pkg_registry.packages:
+        retired_id = "antislop-ai"
+        retired_entries = [
+            (rel, meta)
+            for rel, meta in sorted(existing_state.managed_files.items())
+            if meta.source_package == retired_id
+        ]
+        if retired_entries or retired_id in existing_state.packages:
+            cand_removals: List[PlanEntry] = []
+            cand_preserved: List[PlanEntry] = []
+            missing_managed: List[str] = []
+            for rel_path, meta in retired_entries:
+                target = resolve_safe_path(root, rel_path)
+                if not target.is_file():
+                    missing_managed.append(rel_path)
+                    continue
+                cur_bytes = target.read_bytes()
+                if meta.managed and sha256_bytes(cur_bytes) == meta.sha256:
+                    cand_removals.append(
+                        PlanEntry(
+                            rel_path=rel_path,
+                            action="remove",
+                            reason="Retired package 'antislop-ai' replaced by 'impeccable'",
+                            owner=meta.owner,
+                            base_hash=meta.sha256,
+                        )
+                    )
+                else:
+                    cand_preserved.append(
+                        PlanEntry(
+                            rel_path=rel_path,
+                            action="preserve_local",
+                            reason="User-modified legacy 'antislop-ai' file preserved during retirement",
+                            owner=meta.owner,
+                            base_hash=meta.sha256,
+                        )
+                    )
+
+            # Protect any retired file still referenced by retained skills/agents or reachable guides
+            blocked_retired: set[str] = set()
+            ref_by: Dict[str, List[str]] = {}
+            planned_rem_set = {e.rel_path for e in cand_removals}
+            if planned_rem_set:
+                from ag_init.registry import scan_skill_inventory
+
+                skill_roots = {
+                    label: root / label
+                    for label in (".agents/skills", ".codex/skills", ".gemini/skills")
+                    if (root / label).is_dir()
+                }
+                all_wrappers: set[str] = set()
+                skill_names: Dict[str, str] = {}
+                scan_failed = False
+                if (root / ".codex" / "agents").is_dir():
+                    for p in sorted((root / ".codex" / "agents").glob("*.toml")):
+                        all_wrappers.add(p.relative_to(root).as_posix())
+                if skill_roots:
+                    inv = scan_skill_inventory(skill_roots)
+                    if inv.get("scan_errors"):
+                        scan_failed = True
+                    for item in inv["entries"]:
+                        all_wrappers.add(item["skill_md"])
+                        skill_names[item["skill_md"]] = item["name"]
+
+                if scan_failed:
+                    blocked_retired |= planned_rem_set
+                else:
+                    text_cache: Dict[str, str] = {}
+                    refs_cache: Dict[str, set[str]] = {}
+                    while not scan_failed:
+                        changed = False
+                        cur_removed = planned_rem_set - blocked_retired
+                        cur_retained = sorted(all_wrappers - cur_removed)
+                        for w_rel in cur_retained:
+                            if w_rel not in text_cache:
+                                try:
+                                    w_path = resolve_safe_path(root, w_rel)
+                                    w_text = w_path.read_text(encoding="utf-8", errors="replace")
+                                    text_cache[w_rel] = w_text
+                                    refs_cache[w_rel] = _resolve_local_markdown_refs(w_rel, w_text)
+                                except (OSError, PathSafetyError):
+                                    blocked_retired |= planned_rem_set
+                                    scan_failed = True
+                                    break
+                            w_text = text_cache[w_rel]
+                            for t_rel in sorted(refs_cache[w_rel]):
+                                if t_rel.endswith(".md") and t_rel not in all_wrappers and t_rel not in cur_removed:
+                                    try:
+                                        if resolve_safe_path(root, t_rel).is_file():
+                                            all_wrappers.add(t_rel)
+                                            changed = True
+                                    except PathSafetyError:
+                                        pass
+                            for cand in sorted(cur_removed):
+                                if cand in w_text or cand in refs_cache[w_rel]:
+                                    ref_by.setdefault(cand, []).append(w_rel)
+                                    blocked_retired.add(cand)
+                                    changed = True
+                        if scan_failed:
+                            break
+                        # Preserve core 'antislop' SKILL.md if any retained specialization survives
+                        core_rels = [c for c in cur_removed if skill_names.get(c) == "antislop"]
+                        retained_specs = [
+                            r for r in cur_retained if skill_names.get(r, "").startswith("antislop-")
+                        ]
+                        if core_rels and retained_specs:
+                            for c_rel in core_rels:
+                                ref_by.setdefault(c_rel, []).extend(retained_specs[:3])
+                                blocked_retired.add(c_rel)
+                                changed = True
+                        if not changed:
+                            break
+
+            for entry in cand_removals:
+                if entry.rel_path in blocked_retired:
+                    why_refs = ", ".join(dict.fromkeys(ref_by.get(entry.rel_path, [])))[:120]
+                    plan.entries.append(
+                        PlanEntry(
+                            rel_path=entry.rel_path,
+                            action="preserve_local",
+                            reason=(
+                                f"Retired 'antislop-ai' file preserved because retained file(s) reference it: {why_refs}"
+                                if why_refs
+                                else "Retired 'antislop-ai' file preserved (could not verify references safely)"
+                            ),
+                            owner=entry.owner,
+                            base_hash=entry.base_hash,
+                        )
+                    )
+                else:
+                    plan.entries.append(entry)
+                    next_state.remove_file(entry.rel_path)
+            for entry in cand_preserved:
+                plan.entries.append(entry)
+            for rel_path in missing_managed:
+                next_state.remove_file(rel_path)
+
+            if not any(m.source_package == retired_id for m in next_state.managed_files.values()):
+                next_state.packages.pop(retired_id, None)
+            if retired_id in config.enabled_integrations:
+                config.enabled_integrations.remove(retired_id)
+
+            skills_root = root / ".agents" / "skills"
+            if skills_root.is_dir():
+                planned_rem_final = {e.rel_path for e in plan.entries if e.action == "remove"}
+                leftover_dirs = sorted(
+                    d.name
+                    for d in skills_root.iterdir()
+                    if d.is_dir()
+                    and not d.is_symlink()
+                    and d.name.startswith("antislop")
+                    and any(
+                        p.is_file() and p.relative_to(root).as_posix() not in planned_rem_final
+                        for p in d.rglob("*")
+                    )
+                )
+                if leftover_dirs:
+                    warnings.append(
+                        "Legacy untracked/modified skill folder(s) from retired 'antislop-ai' remain under "
+                        f".agents/skills/ ({', '.join(leftover_dirs)}); remove manually if no longer needed."
+                    )
+
     # 2. Project active runtime adapters (antigravity, gemini, codex)
     extra_blocks_by_file: Dict[str, List[Tuple[str, str, str]]] = {}
     new_workflows: List[str] = []
@@ -1265,7 +1430,7 @@ def execute_workspace_operation(
             rendered_agents_md, T3_REVIEW_START, T3_REVIEW_END
         )
 
-    if "antislop-ai" not in existing_state.packages:
+    if "antislop-ai" not in next_state.packages:
         planned_removed_set = {e.rel_path for e in plan.entries if e.action == "remove"}
         rendered_agents_md, as_warns = _reconcile_antislop_pointer_block(
             rendered_agents_md, root, removed_paths=planned_removed_set
