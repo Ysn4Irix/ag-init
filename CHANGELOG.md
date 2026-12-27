@@ -2,6 +2,12 @@
 
 All notable changes to `ag-init` are documented in this file.
 
+## 0.9.4 - 2026-12-27
+
+### Fixed
+- Added `antislop-ai` 4.x pointer lines (including `antislop-pixel` and the updated core/usage-mode copy) to `_KNOWN_ANTISLOP_POINTER_LINES` and `_KNOWN_ANTISLOP_SKILL_LINES` so legacy 4.x blocks are removed cleanly instead of treated as custom instructions.
+- Skipped fenced code blocks when locating `<!-- antislop:start/end -->` markers, removed pruned-to-empty marker pairs instead of emitting empty `start`/`end` tags, and emitted an explicit warning when a block is retained because referenced `antislop` skill files still exist on disk.
+
 ## 0.9.3 - 2026-12-25
 
 ### Fixed
