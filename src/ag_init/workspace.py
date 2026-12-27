@@ -53,17 +53,29 @@ ENGINEERING_REFERENCE_REL = "docs/engineering-reference.md"
 
 _KNOWN_ANTISLOP_POINTER_LINES = {
     "## antislop",
+    # antislop-ai 3.x boilerplate
     "For UI, copy, people, mobile layout, or code comments work, read these installed skill files directly (use these paths even if a same-named global skill exists):",
     'Before starting, follow the core\'s "Two Usage Modes" section in strict order: explicit session instruction first, then global preference, then ask. A session instruction always wins. For a resolved mode, say `antislop active: <mode> (session override).` or `antislop active: <mode> (global preference).` once before presenting findings or making edits, using the actual mode and source. Acknowledging the user\'s request without naming the source does not replace this notice.',
+    # antislop-ai 4.x boilerplate
+    "For UI, copy, people, mobile layout, code comments, or a pixel clone from a reference, read these installed skill files directly (use these paths even if a same-named global skill exists):",
+    'Before starting UI, web, copy, or code comment work, follow the core\'s "Two Usage Modes" section in strict order: explicit session instruction first, then global preference, then ask. A session instruction always wins. For a resolved mode, say `antislop active: <mode> (session override).` or `antislop active: <mode> (global preference).` once before presenting findings or making edits, using the actual mode and source. Acknowledging the user\'s request without naming the source does not replace this notice. For a task with no UI, copy, interface, or comment surface, do not load or apply antislop and do not ask the mode question.',
+    # Shared across 3.x and 4.x
     "Only an explicit choice of antislop during or after selects a session mode. A request to review, audit, or avoid file edits does not select a mode; read the global preference in that case. Another skill's mode does not select antislop's mode.",
     "If the mode is unresolved, ask during/after and end the response; wait for the answer before any UI review, planning, or concept. For read-only tasks, put the active-mode notice only at the start of the final answer, never in progress messages. For editing tasks, announce before the first edit and omit it from the final answer.",
     "To update antislop later: `npx antislop-ai --update`, or run `npx antislop-ai` and pick Overwrite them.",
 }
 
 
+_KNOWN_ANTISLOP_SKILL_LABELS: Dict[str, str] = {
+    **SKILL_LINES,
+    "antislop-pixel": "Pixel clone or measured design spec: `antislop-pixel`",
+}
 _KNOWN_ANTISLOP_SKILL_LINES = {
     f"- {label}: `{prefix}/skills/{skill_name}/SKILL.md`"
-    for skill_name, label in SKILL_LINES.items()
+    for skill_name, label in _KNOWN_ANTISLOP_SKILL_LABELS.items()
+    for prefix in (".agents", ".codex")
+} | {
+    f"- Core filter, UI, copy, or code comments: `antislop`: `{prefix}/skills/antislop/SKILL.md`"
     for prefix in (".agents", ".codex")
 }
 
@@ -77,33 +89,82 @@ def _is_known_antislop_pointer_line(line: str) -> bool:
     return stripped in _KNOWN_ANTISLOP_SKILL_LINES
 
 
+def _find_unfenced_antislop_block(md_text: str) -> Optional[Tuple[int, int, str, str, str]]:
+    """Locate the first <!-- antislop:start/end --> block outside fenced code blocks."""
+    import re
+
+    fence_re = re.compile(r"^\s*(`{3,}|~{3,})")
+    marker_re = re.compile(r"<!--\s*antislop:(start|end)\s*-->")
+
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    start_span: Optional[Tuple[int, int, str]] = None
+    offset = 0
+
+    for line in md_text.splitlines(keepends=True):
+        fence_match = fence_re.match(line)
+        if fence_match:
+            token = fence_match.group(1)
+            if not in_fence:
+                in_fence = True
+                fence_char = token[0]
+                fence_len = len(token)
+            elif token[0] == fence_char and len(token) >= fence_len:
+                in_fence = False
+            offset += len(line)
+            continue
+        if not in_fence:
+            for m in marker_re.finditer(line):
+                kind = m.group(1)
+                abs_start = offset + m.start()
+                abs_end = offset + m.end()
+                if kind == "start" and start_span is None:
+                    start_span = (abs_start, abs_end, m.group(0))
+                elif kind == "end" and start_span is not None:
+                    body = md_text[start_span[1]:abs_start]
+                    return start_span[0], abs_end, start_span[2], body, m.group(0)
+        offset += len(line)
+    return None
+
+
+def _strip_span_with_surrounding_newlines(md_text: str, start_idx: int, end_idx: int) -> str:
+    """Remove md_text[start_idx:end_idx] along with adjacent blank lines cleanly."""
+    while start_idx > 0 and md_text[start_idx - 1] in ("\n", "\r"):
+        start_idx -= 1
+    while end_idx < len(md_text) and md_text[end_idx] in ("\n", "\r"):
+        end_idx += 1
+    before = md_text[:start_idx]
+    after = md_text[end_idx:]
+    if before and after:
+        cleaned = f"{before}\n\n{after}".strip()
+    else:
+        cleaned = f"{before}{after}".strip()
+    return cleaned + "\n" if cleaned else ""
+
+
 def _reconcile_antislop_pointer_block(
     md_text: str,
     root: Path,
     *,
     removed_paths: set[str],
 ) -> tuple[str, list[str]]:
-    """Retire legacy <!-- antislop:start/end --> block ONLY if it matches the known generated template.
+    """Retire legacy <!-- antislop:start/end --> block ONLY if it matches known 3.x/4.x templates.
 
-    Preserves custom project instructions inside or outside markers, keeps `<!-- antislop:end -->`
-    on its own line when pruning lines, and returns (updated_text, warnings).
+    Ignores fenced code examples, preserves custom project instructions inside or outside markers,
+    never emits empty marker pairs, and returns (updated_text, warnings).
     """
     import re
 
-    pattern = re.compile(
-        r"(<!--\s*antislop:start\s*-->)(.*?)(<!--\s*antislop:end\s*-->)",
-        re.DOTALL,
-    )
-    match = pattern.search(md_text)
-    if not match:
+    found = _find_unfenced_antislop_block(md_text)
+    if not found:
         return md_text, []
 
-    start_marker, body, end_marker = match.group(1), match.group(2), match.group(3)
+    blk_start, blk_end, start_marker, body, end_marker = found
     has_custom_lines = any(not _is_known_antislop_pointer_line(ln) for ln in body.splitlines())
     refs = re.findall(r"`(\.(?:agents|codex)/skills/antislop[a-zA-Z0-9_.-]*/SKILL\.md)`", body)
     if not body.strip() or (not refs and not has_custom_lines):
-        cleaned, _ = remove_marked_block_text(md_text, start_marker, end_marker)
-        return cleaned, []
+        return _strip_span_with_surrounding_newlines(md_text, blk_start, blk_end), []
     if not refs:
         return md_text, []
 
@@ -114,10 +175,15 @@ def _reconcile_antislop_pointer_block(
     warnings: list[str] = []
 
     if not surviving and not has_custom_lines:
-        cleaned, _ = remove_marked_block_text(md_text, start_marker, end_marker)
-        return cleaned, warnings
+        return _strip_span_with_surrounding_newlines(md_text, blk_start, blk_end), warnings
 
     if len(surviving) == len(refs):
+        warnings.append(
+            "Legacy <!-- antislop:start/end --> block in AGENTS.md was retained because referenced "
+            f"skill file(s) still exist on disk ({', '.join(surviving[:4])}"
+            + (f", +{len(surviving) - 4} more" if len(surviving) > 4 else "")
+            + ")."
+        )
         return md_text, warnings
 
     missing_set = {r for r in refs if not _still_exists(r)}
@@ -131,9 +197,11 @@ def _reconcile_antislop_pointer_block(
             stale_in_custom.extend(matching_missing)
         kept_lines.append(line)
 
-    # Keep start/end markers on their own lines cleanly
-    inner = "\n".join(kept_lines).strip("\n")
-    new_block = f"{match.group(1)}\n{inner}\n{match.group(3)}" if inner else f"{match.group(1)}\n{match.group(3)}"
+    inner = "\n".join(kept_lines).strip()
+    if not inner:
+        return _strip_span_with_surrounding_newlines(md_text, blk_start, blk_end), warnings
+
+    new_block = f"{start_marker}\n{inner}\n{end_marker}"
     if not surviving and has_custom_lines:
         warnings.append(
             "Custom instructions inside <!-- antislop:start/end --> were preserved after removing antislop-ai; "
@@ -144,7 +212,7 @@ def _reconcile_antislop_pointer_block(
             "Preserved custom line(s) in <!-- antislop:start/end --> still reference removed skill(s): "
             + ", ".join(sorted(set(stale_in_custom)))
         )
-    return md_text[:match.start()] + new_block + md_text[match.end():], warnings
+    return md_text[:blk_start] + new_block + md_text[blk_end:], warnings
 
 
 @dataclass

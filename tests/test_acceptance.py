@@ -706,3 +706,40 @@ def test_update_retires_legacy_antislop_managed_skills_safely(tmp_path: Path):
     assert "antislop:start" not in updated_md
     assert "antislop:end" not in updated_md
     assert "# Rules" in updated_md
+
+    # 6. Official antislop-ai 4.x pointer block (including antislop-pixel) is removed cleanly,
+    #    and fenced examples earlier in AGENTS.md are never stripped.
+    v4_md = (
+        "```md\n<!-- antislop:start --><!-- antislop:end-->\n```\n\n"
+        "<!-- antislop:start -->\n"
+        "## antislop\n"
+        "For UI, copy, people, mobile layout, code comments, or a pixel clone from a reference, read these installed skill files directly (use these paths even if a same-named global skill exists):\n"
+        "- Core filter, UI, copy, or code comments: `antislop`: `.agents/skills/antislop/SKILL.md`\n"
+        "- UI / visual: `antislop-ui`: `.agents/skills/antislop-ui/SKILL.md`\n"
+        "- Pixel clone or measured design spec: `antislop-pixel`: `.agents/skills/antislop-pixel/SKILL.md`\n"
+        "Before starting UI, web, copy, or code comment work, follow the core's \"Two Usage Modes\" section in strict order: explicit session instruction first, then global preference, then ask. A session instruction always wins. For a resolved mode, say `antislop active: <mode> (session override).` or `antislop active: <mode> (global preference).` once before presenting findings or making edits, using the actual mode and source. Acknowledging the user's request without naming the source does not replace this notice. For a task with no UI, copy, interface, or comment surface, do not load or apply antislop and do not ask the mode question.\n"
+        "Only an explicit choice of antislop during or after selects a session mode. A request to review, audit, or avoid file edits does not select a mode; read the global preference in that case. Another skill's mode does not select antislop's mode.\n"
+        "If the mode is unresolved, ask during/after and end the response; wait for the answer before any UI review, planning, or concept. For read-only tasks, put the active-mode notice only at the start of the final answer, never in progress messages. For editing tasks, announce before the first edit and omit it from the final answer.\n"
+        "To update antislop later: `npx antislop-ai --update`, or run `npx antislop-ai` and pick Overwrite them.\n"
+        "<!-- antislop:end-->\n\n"
+        "# Project Rules\n"
+    )
+    cleaned_v4, warns_v4 = _reconcile_antislop_pointer_block(v4_md, tmp_path / "no_skills", removed_paths=set())
+    assert "```md\n<!-- antislop:start --><!-- antislop:end-->\n```" in cleaned_v4
+    assert cleaned_v4.count("antislop:start") == 1
+    assert "# Project Rules" in cleaned_v4
+    assert warns_v4 == []
+
+    # 7. When all referenced skills still exist on disk, block is kept with an explicit warning
+    surv_root = tmp_path / "surv_root"
+    surv_skill = surv_root / ".agents" / "skills" / "antislop" / "SKILL.md"
+    surv_skill.parent.mkdir(parents=True)
+    surv_skill.write_text("---\nname: antislop\ndescription: x\n---\n", encoding="utf-8")
+    surv_md = (
+        "<!-- antislop:start -->\n"
+        "- Core filter, UI, copy, or code comments: `antislop`: `.agents/skills/antislop/SKILL.md`\n"
+        "<!-- antislop:end -->\n"
+    )
+    kept_surv, warns_surv = _reconcile_antislop_pointer_block(surv_md, surv_root, removed_paths=set())
+    assert kept_surv == surv_md
+    assert warns_surv and "still exist on disk" in warns_surv[0]
