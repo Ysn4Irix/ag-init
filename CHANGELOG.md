@@ -2,6 +2,23 @@
 
 All notable changes to `ag-init` are documented in this file.
 
+## 0.10.0 - 2026-12-27
+
+### Added
+- T3 Code host CLI review adapter (`src/ag_init/review_adapters/t3_cli.py`, `transport: t3-cli`) with read-only capability probing, Milestone 1 clean committed checkpoint enforcement, `--worktree <head_commit>` dispatch without unsupported `--local`, stdin prompt delivery, Windows `.cmd`/`.bat` metacharacter validation, host-envelope provenance verification, `transport_evidence.json` persistence, and `ag-init review reconcile`.
+- New `ReviewConfig` fields `transport` (default `legacy-delegate` so existing `t3code` configs never auto-dispatch paid CLI calls), `t3_provider_instance`, and `timeout_seconds` (10-3600, excluded from effective review policy hash), plus machine-local `AG_INIT_T3_BIN` and `AG_INIT_T3_BASE_DIR` environment variables.
+- New CLI options: `ag-init review enable --transport --provider-instance --timeout-seconds` (auto-selecting `t3-cli` when `--provider-instance` is passed in `t3code` mode) and `ag-init review --acceptance`.
+- Offline `t3code` doctor checks: `t3_binary_missing`, `t3_flags_unsupported`, `t3_read_only_unverified`, `t3_provider_instance_missing`, `t3_transport_legacy`, and `t3_pending_uncertain`.
+- Comprehensive offline test suite in `tests/test_t3_review_adapter.py` (including an end-to-end shipping-calculator boundary-bug demo and forgery rejection).
+
+### Changed
+- Tightened `run_native_codex_review()` provenance so missing `model:` or `sandbox:` headers from `codex exec` fail closed (`source_verified: false`, `read_only_enforced: false`, `model_observed: "unobserved"`) instead of defaulting to `True`.
+- Made review dispatch claims atomic (`claim_for_dispatch=True`, `dispatch_attempt_token`, `dispatched_at`, `dispatch_attempts`), preserved active external pending states (`dispatched`, `awaiting_input`, `unknown_remote`) across TTL expiry, blocked manual `review record` imports during active external dispatch, recorded `cancellation_state: "cancelled_local"` with `remote_stop_confirmed: false` on external cancel, pinned `effective_base` to resolved commit SHA, and failed closed on unreadable untracked files in `compute_workspace_snapshot()`.
+- Updated `render_t3_review_block()`, `src/ag_init/templates/review/ag-t3-review/SKILL.md`, `README.md`, `docs/t3code-and-review.md`, `docs/config-example.yaml`, and `runtime-compatibility.md` to document `t3-cli` as primary and `legacy-delegate` as advisory.
+
+### Notes
+- Verified offline (`54 passed, 2 skipped` across review, T3 adapter, T3 integration, regression, and opt-in live test files). Live `t3-cli` execution and live `t3 v0.1.17` JSON output keys were not run (no paid/live model call launched).
+
 ## 0.9.4 - 2026-12-27
 
 ### Fixed
