@@ -18,12 +18,6 @@ from ag_init.fs_ops import sha256_bytes
 LEGACY_ANTISLOP_FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures" / "antislop_skills"
 
 
-@pytest.fixture(autouse=True)
-def _redirect_legacy_antislop_bundled_dir(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Point legacy antislop fixture helpers at tests/fixtures/antislop_skills (not shipped in wheel)."""
-    monkeypatch.setattr("ag_init.runner.get_bundled_skills_dir", lambda: LEGACY_ANTISLOP_FIXTURE_DIR)
-
-
 def seed_legacy_antislop(root: Path) -> None:
     """Seed an already-initialized workspace with managed legacy antislop-ai skills for removal/migration tests."""
     dest_root = root / ".agents" / "skills"

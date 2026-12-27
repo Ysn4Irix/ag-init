@@ -1245,13 +1245,22 @@ def review_history(
 def review_cancel(
     path: Path = typer.Option(Path("."), "--path", "-p", file_okay=False, dir_okay=True),
     reason: str = typer.Option("Cancelled by user", "--reason"),
+    confirm_remote_stopped: bool = typer.Option(
+        False,
+        "--confirm-remote-stopped",
+        help="Explicitly confirm an external T3 thread has stopped so a new review may dispatch",
+    ),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     """Cancel an active pending review request cleanly."""
     from ag_init.review import ReviewError, cancel_pending_review
 
     try:
-        out = cancel_pending_review(path.resolve(), reason=reason)
+        out = cancel_pending_review(
+            path.resolve(),
+            reason=reason,
+            confirm_remote_stopped=confirm_remote_stopped,
+        )
     except ReviewError as exc:
         console.print(f"[bold red]Review error:[/bold red] {exc}")
         raise typer.Exit(code=EXIT_VALIDATION)

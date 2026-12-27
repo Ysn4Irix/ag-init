@@ -23,7 +23,10 @@ from ag_init.fs_ops import (
 from ag_init.registry import scan_skill_inventory
 from ag_init.runner import (
     copy_bundled_codex,
-    copy_bundled_skills,
+)
+from legacy_antislop_helpers import (
+    copy_legacy_antislop_fixture as copy_bundled_skills,
+    write_legacy_antislop_pointer as update_antislop_pointer,
 )
 
 runner = CliRunner()
@@ -154,8 +157,6 @@ def test_finding4_real_050_codex_project_migrates_with_20_roles_13_workflows_and
     # Reproduce 0.5.0 layout directly using legacy helpers
     copy_bundled_codex(proj, strategy="merge")
     copy_bundled_skills(proj / ".codex" / "skills")
-    from ag_init.runner import update_antislop_pointer
-
     update_antislop_pointer(proj / "AGENTS.md", proj / ".codex" / "skills")
 
     # Sanity check pre-migration 0.5.0 state

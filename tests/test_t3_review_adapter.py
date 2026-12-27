@@ -332,6 +332,8 @@ def test_clean_checkpoint_and_unreadable_file_fail_closed(tmp_path: Path, monkey
 def test_dispatch_uses_stdin_no_local_unicode_spaces_and_base_dir_env(tmp_path: Path, monkeypatch):
     t3_cli._CAP_CACHE.clear()
     repo = _init_repo(tmp_path / "repo é spaces")
+    rev_wt = tmp_path / "rev-wt-unicode"
+    _git(repo, "worktree", "add", "--detach", str(rev_wt), "HEAD")
     ctrl = tmp_path / "ctrl.json"
     calls_log = tmp_path / "calls.json"
     base_dir = tmp_path / "t3-data"
@@ -353,6 +355,7 @@ def test_dispatch_uses_stdin_no_local_unicode_spaces_and_base_dir_env(tmp_path: 
             },
             "observed_provider": "codex-main",
             "observed_sandbox": "read-only",
+            "observed_worktree": str(rev_wt),
         },
     )
     fake_t3 = _write_fake_t3(tmp_path, ctrl)
@@ -580,6 +583,13 @@ def test_lifecycle_awaiting_input_timeout_cancel_expiry_manual_record_and_reconc
     assert "warning" in cancel
     with pytest.raises(ReviewError, match="cancelled"):
         record_review_result(repo, cfg, forged, trusted_adapter=True)
+    # R4: cancelled_local blocks new dispatch until remote stop is confirmed
+    blocked_retry = prepare_review_request(repo, cfg, task="life2", checks_passed=True, host_read_only_enforced=True, claim_for_dispatch=True)
+    assert blocked_retry["action"] == "pending_exists"
+    assert blocked_retry["pending_status"] == "cancelled_local"
+    # Explicitly confirm remote stop before retrying in step 4
+    confirmed = cancel_pending_review(repo, reason="confirmed stopped", confirm_remote_stopped=True)
+    assert confirmed["remote_stop_confirmed"] is True
 
     # 4. Timeout during poll -> unknown_remote, expiry does NOT clear active external pending
     _set_ctrl(
@@ -694,6 +704,8 @@ def test_shipping_calculator_end_to_end_demo(tmp_path: Path, monkeypatch):
     )
     _git(repo, "add", "shipping.py")
     _git(repo, "commit", "-m", "feat: document free shipping threshold")
+    rev_wt_1 = tmp_path / "rev-ship-1"
+    _git(repo, "worktree", "add", "--detach", str(rev_wt_1), "HEAD")
 
     ctrl = tmp_path / "ctrl.json"
     _set_ctrl(
@@ -730,6 +742,7 @@ def test_shipping_calculator_end_to_end_demo(tmp_path: Path, monkeypatch):
             },
             "observed_provider": "codex-main",
             "observed_sandbox": "read-only",
+            "observed_worktree": str(rev_wt_1),
         },
     )
     fake_t3 = _write_fake_t3(tmp_path, ctrl)
@@ -766,6 +779,8 @@ def test_shipping_calculator_end_to_end_demo(tmp_path: Path, monkeypatch):
     )
     _git(repo, "add", "shipping.py", "test_shipping.py")
     _git(repo, "commit", "-m", "fix: include 5000-cent boundary in free shipping")
+    rev_wt_2 = tmp_path / "rev-ship-2"
+    _git(repo, "worktree", "add", "--detach", str(rev_wt_2), "HEAD")
 
     # Round 2: APPROVED
     _set_ctrl(
@@ -783,6 +798,7 @@ def test_shipping_calculator_end_to_end_demo(tmp_path: Path, monkeypatch):
             },
             "observed_provider": "codex-main",
             "observed_sandbox": "read-only",
+            "observed_worktree": str(rev_wt_2),
         },
     )
     r2 = CliRunner().invoke(

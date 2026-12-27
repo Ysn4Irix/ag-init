@@ -101,6 +101,8 @@ class T3Capabilities:
     has_title: bool = False
     has_local: bool = False
     has_read_only: bool = False
+    has_read_only_flag: bool = False
+    has_sandbox_flag: bool = False
     has_show: bool = False
     has_configure: bool = False
     has_list: bool = False
@@ -111,6 +113,25 @@ class T3Capabilities:
         return asdict(self)
 
 
+def _drain_stream_bounded(stream: Any, limit: int, out_buf: bytearray) -> None:
+    """Read a subprocess pipe continuously while retaining at most `limit` bytes in memory."""
+    try:
+        while True:
+            chunk = stream.read(8192)
+            if not chunk:
+                break
+            if len(out_buf) < limit:
+                remaining = limit - len(out_buf)
+                out_buf.extend(chunk[:remaining])
+    except OSError:
+        pass
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+
+
 def _run_bounded(
     cmd: List[str],
     *,
@@ -118,23 +139,60 @@ def _run_bounded(
     stdin_text: Optional[str] = None,
     timeout_seconds: float = 30.0,
 ) -> Tuple[int, str, str]:
-    """Run a subprocess with shell=False, UTF-8 decoding, and bounded output capture."""
-    proc = subprocess.run(
+    """Run a subprocess with shell=False, bounded memory capture, and hard timeout."""
+    import threading
+
+    proc = subprocess.Popen(
         cmd,
         cwd=str(cwd) if cwd else None,
-        input=stdin_text,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
+        stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         shell=False,
-        timeout=timeout_seconds,
     )
-    return (
-        proc.returncode,
-        _truncate_text(proc.stdout or ""),
-        _truncate_text(proc.stderr or ""),
-    )
+    out_buf = bytearray()
+    err_buf = bytearray()
+    t_out = threading.Thread(target=_drain_stream_bounded, args=(proc.stdout, MAX_CAPTURE_BYTES, out_buf), daemon=True)
+    t_err = threading.Thread(target=_drain_stream_bounded, args=(proc.stderr, MAX_CAPTURE_BYTES, err_buf), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    if stdin_text is not None and proc.stdin is not None:
+        def _write_stdin() -> None:
+            try:
+                proc.stdin.write(stdin_text.encode("utf-8", errors="replace"))
+            except OSError:
+                pass
+            finally:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+
+        t_in = threading.Thread(target=_write_stdin, daemon=True)
+        t_in.start()
+
+    try:
+        rc = proc.wait(timeout=max(0.05, float(timeout_seconds)))
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            pass
+        t_out.join(timeout=1.0)
+        t_err.join(timeout=1.0)
+        raise
+
+    t_out.join(timeout=2.0)
+    t_err.join(timeout=2.0)
+    out_text = out_buf.decode("utf-8", errors="replace")
+    err_text = err_buf.decode("utf-8", errors="replace")
+    if len(out_buf) >= MAX_CAPTURE_BYTES:
+        out_text += "\n...[truncated]"
+    if len(err_buf) >= MAX_CAPTURE_BYTES:
+        err_text += "\n...[truncated]"
+    return rc, out_text, err_text
 
 
 def _parse_help_flags(help_text: str) -> set[str]:
@@ -217,7 +275,9 @@ def probe_t3_capabilities(t3_bin: Optional[str] = None, *, use_cache: bool = Tru
             caps.has_base_dir = "--base-dir" in flags
             caps.has_title = "--title" in flags
             caps.has_local = "--local" in flags
-            caps.has_read_only = bool(flags & {"--read-only", "--sandbox"})
+            caps.has_read_only_flag = "--read-only" in flags
+            caps.has_sandbox_flag = "--sandbox" in flags
+            caps.has_read_only = caps.has_read_only_flag or caps.has_sandbox_flag
         else:
             caps.errors.append(f"`t3 thread start --help` exited {rc_s}.")
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -315,6 +375,19 @@ def preflight_t3_review(
             "capabilities": caps.to_dict(),
         }
 
+    # Release blocker: writable reviews require verified worktree isolation before dispatch (R1).
+    if not rcfg.read_only and not caps.has_worktree:
+        return {
+            "ok": False,
+            "route": "t3code",
+            "status": "BLOCKED",
+            "reason": (
+                f"Installed T3 CLI ({caps.version}) lacks `--worktree` isolation; refusing to launch "
+                "a writable reviewer inside the shared source checkout."
+            ),
+            "capabilities": caps.to_dict(),
+        }
+
     # Milestone 1 scope boundary: require a clean committed checkpoint (no silent dirty drop or auto-commit).
     snap = compute_workspace_snapshot(project_dir, base_ref=base_ref)
     if snap.unborn:
@@ -382,62 +455,167 @@ def _extract_host_metadata(
     start_data: Optional[Dict[str, Any]],
     show_data: Optional[Dict[str, Any]],
     cfg_data: Optional[Dict[str, Any]],
+    *,
+    expected_thread_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Extract observed host provenance strictly from T3 host envelopes (never from model verdict body)."""
-    sources = [d for d in (cfg_data, show_data, start_data) if isinstance(d, dict)]
+    """Extract and cross-check host provenance strictly from T3 host envelopes.
 
-    def _pick(keys: Tuple[str, ...]) -> Optional[Any]:
-        for src in sources:
+    Contradictions across envelopes (thread ID, provider, model, reasoning effort,
+    worktree, sandbox/read-only) are recorded in `conflicts` instead of silently
+    picking the first present value.
+    """
+    named_sources = [
+        (label, env)
+        for label, env in (("start", start_data), ("show", show_data), ("configure", cfg_data))
+        if isinstance(env, dict)
+    ]
+    conflicts: List[str] = []
+
+    def _collect(keys: Tuple[str, ...]) -> List[Tuple[str, Any]]:
+        found: List[Tuple[str, Any]] = []
+        for label, src in named_sources:
+            seen_for_src = False
             for k in keys:
                 val = src.get(k)
                 if val is not None and val != "":
-                    return val
+                    found.append((label, val))
+                    seen_for_src = True
+                    break
+            if seen_for_src:
+                continue
             for nest_key in ("thread", "config", "providerConfig", "metadata"):
                 nest = src.get(nest_key)
                 if isinstance(nest, dict):
                     for k in keys:
                         val = nest.get(k)
                         if val is not None and val != "":
-                            return val
-        return None
+                            found.append((f"{label}.{nest_key}", val))
+                            seen_for_src = True
+                            break
+                if seen_for_src:
+                    break
+        return found
 
-    options = _pick(("options", "modelOptions"))
-    effort = _pick(("reasoningEffort", "reasoning_effort", "effort"))
-    if effort is None and isinstance(options, dict):
-        effort = options.get("reasoningEffort") or options.get("reasoning_effort") or options.get("effort")
+    def _resolve_consistent(field_name: str, keys: Tuple[str, ...], *, normalize_lower: bool = False) -> Optional[str]:
+        vals = _collect(keys)
+        if not vals:
+            return None
+        normed = [
+            (src, str(v).strip().lower() if normalize_lower else str(v).strip())
+            for src, v in vals
+        ]
+        distinct = {nv for _, nv in normed}
+        if len(distinct) > 1:
+            detail = ", ".join(f"{src}={nv!r}" for src, nv in normed)
+            conflicts.append(f"Conflicting host {field_name}: {detail}")
+            return None
+        return normed[0][1]
 
-    sandbox_val = _pick(("sandbox", "sandboxMode", "sandbox_mode"))
-    read_only_flag = _pick(("readOnlyEnforced", "read_only_enforced"))
-    status_val = _pick(("status", "state", "runStatus", "run_status"))
-    worktree_val = _pick(("worktree", "worktreePath", "worktree_path", "cwd"))
-    provider_val = _pick(("provider", "providerInstance", "provider_instance", "providerId", "provider_id"))
-    model_val = _pick(("model", "modelSlug", "model_slug"))
-    output_val = _pick(("output", "structuredOutput", "structured_output"))
-    if output_val is None and isinstance(show_data, dict):
-        result_obj = show_data.get("result")
-        if isinstance(result_obj, dict) and isinstance(result_obj.get("output"), dict):
-            output_val = result_obj["output"]
-    if output_val is None and isinstance(start_data, dict):
-        result_obj = start_data.get("result")
-        if isinstance(result_obj, dict) and isinstance(result_obj.get("output"), dict):
-            output_val = result_obj["output"]
+    # Verify thread IDs match across every envelope that reports one.
+    thread_vals = _collect(("threadId", "thread_id", "id"))
+    for src_label, raw_tid in thread_vals:
+        tid_str = str(raw_tid).strip()
+        if expected_thread_id and tid_str != expected_thread_id:
+            conflicts.append(
+                f"Conflicting host thread_id in {src_label}: expected {expected_thread_id!r}, got {tid_str!r}"
+            )
+    if len({str(v).strip() for _, v in thread_vals}) > 1 and not expected_thread_id:
+        conflicts.append(
+            "Conflicting host thread_id across envelopes: "
+            + ", ".join(f"{s}={str(v).strip()!r}" for s, v in thread_vals)
+        )
 
-    if isinstance(read_only_flag, bool):
-        ro_observed: Optional[bool] = read_only_flag
-    elif isinstance(sandbox_val, str):
-        ro_observed = sandbox_val.strip().lower() == "read-only"
+    effort_vals: List[Tuple[str, str]] = [
+        (src, str(v).strip()) for src, v in _collect(("reasoningEffort", "reasoning_effort", "effort"))
+    ]
+    for src, opts in _collect(("options", "modelOptions")):
+        if isinstance(opts, dict):
+            ev = opts.get("reasoningEffort") or opts.get("reasoning_effort") or opts.get("effort")
+            if ev is not None and str(ev).strip():
+                effort_vals.append((f"{src}.options", str(ev).strip()))
+    effort_obs: Optional[str] = None
+    if effort_vals:
+        distinct_eff = {ev for _, ev in effort_vals}
+        if len(distinct_eff) > 1:
+            conflicts.append(
+                "Conflicting host reasoning_effort: " + ", ".join(f"{s}={ev!r}" for s, ev in effort_vals)
+            )
+        else:
+            effort_obs = effort_vals[0][1]
+
+    sandbox_val = _resolve_consistent("sandbox", ("sandbox", "sandboxMode", "sandbox_mode"), normalize_lower=True)
+    ro_raw = _collect(("readOnlyEnforced", "read_only_enforced"))
+    ro_bools = [(s, v) for s, v in ro_raw if isinstance(v, bool)]
+    ro_observed: Optional[bool]
+    if ro_bools:
+        if len({v for _, v in ro_bools}) > 1:
+            conflicts.append(
+                "Conflicting host readOnlyEnforced: " + ", ".join(f"{s}={v!r}" for s, v in ro_bools)
+            )
+            ro_observed = False
+        else:
+            ro_observed = ro_bools[0][1]
+            if sandbox_val is not None and (sandbox_val == "read-only") != ro_observed:
+                conflicts.append(
+                    f"Conflicting host sandbox={sandbox_val!r} vs readOnlyEnforced={ro_observed!r}"
+                )
+                ro_observed = False
+    elif sandbox_val is not None:
+        ro_observed = sandbox_val == "read-only"
     else:
         ro_observed = None
 
+    provider_obs = _resolve_consistent(
+        "provider", ("provider", "providerInstance", "provider_instance", "providerId", "provider_id")
+    )
+    model_obs = _resolve_consistent("model", ("model", "modelSlug", "model_slug"))
+    worktree_obs = _resolve_consistent("worktree", ("worktree", "worktreePath", "worktree_path", "cwd"))
+    # `status` progresses over time (e.g. start="running" -> show="completed"), so take the latest state
+    # from show > start > configure rather than treating a normal transition as an identity conflict.
+    status_obs: Optional[str] = None
+    for env in (show_data, start_data, cfg_data):
+        if not isinstance(env, dict):
+            continue
+        for sk in ("status", "state", "runStatus", "run_status"):
+            sv = env.get(sk)
+            if sv is not None and str(sv).strip():
+                status_obs = str(sv).strip().lower()
+                break
+        if status_obs is None and isinstance(env.get("thread"), dict):
+            for sk in ("status", "state", "runStatus", "run_status"):
+                sv = env["thread"].get(sk)
+                if sv is not None and str(sv).strip():
+                    status_obs = str(sv).strip().lower()
+                    break
+        if status_obs is not None:
+            break
+
+    output_candidates: List[Dict[str, Any]] = []
+    for _label, env in named_sources:
+        for ok in ("output", "structuredOutput", "structured_output"):
+            ov = env.get(ok)
+            if isinstance(ov, dict):
+                output_candidates.append(ov)
+                break
+        else:
+            res_obj = env.get("result")
+            if isinstance(res_obj, dict) and isinstance(res_obj.get("output"), dict):
+                output_candidates.append(res_obj["output"])
+    output_val: Optional[Dict[str, Any]] = output_candidates[0] if output_candidates else None
+    if len(output_candidates) > 1 and any(o != output_val for o in output_candidates[1:]):
+        conflicts.append("Conflicting structured output objects across T3 host envelopes.")
+        output_val = None
+
     return {
-        "provider_observed": str(provider_val).strip() if provider_val is not None else None,
-        "model_observed": str(model_val).strip() if model_val is not None else None,
-        "reasoning_effort_observed": str(effort).strip() if effort is not None else None,
-        "worktree_observed": str(worktree_val).strip() if worktree_val is not None else None,
-        "status_observed": str(status_val).strip().lower() if status_val is not None else None,
+        "provider_observed": provider_obs,
+        "model_observed": model_obs,
+        "reasoning_effort_observed": effort_obs,
+        "worktree_observed": worktree_obs,
+        "status_observed": status_obs,
         "read_only_observed": ro_observed,
-        "sandbox_observed": str(sandbox_val).strip() if sandbox_val is not None else None,
-        "output": output_val if isinstance(output_val, dict) else None,
+        "sandbox_observed": sandbox_val,
+        "output": output_val,
+        "conflicts": conflicts,
     }
 
 
@@ -445,7 +623,7 @@ def _classify_terminal_status(status_text: Optional[str]) -> str:
     if not status_text:
         return "running"
     s = status_text.strip().lower()
-    if s in ("completed", "complete", "done", "succeeded", "success", "finished", "idle"):
+    if s in ("completed", "complete", "done", "succeeded", "success", "finished"):
         return "completed"
     if s in ("awaiting_input", "waiting", "waiting_for_input", "needs_input", "input_required", "blocked_input"):
         return "awaiting_input"
@@ -463,6 +641,7 @@ def _query_thread(
     cmd_shim: bool,
     base_dir: Optional[str],
     subcmd: str,
+    timeout_seconds: float = 30.0,
 ) -> Tuple[int, Optional[Dict[str, Any]], str, str]:
     _validate_cli_arg("thread_id", thread_id, cmd_shim=cmd_shim)
     args = [t3_bin, "thread", subcmd]
@@ -470,7 +649,7 @@ def _query_thread(
         _validate_cli_arg("base_dir", base_dir, cmd_shim=cmd_shim)
         args.extend(["--base-dir", base_dir])
     args.extend(["--json", thread_id])
-    rc, out, err = _run_bounded(args, timeout_seconds=30.0)
+    rc, out, err = _run_bounded(args, timeout_seconds=max(0.1, min(30.0, float(timeout_seconds))))
     return rc, _extract_json_obj(out), out, err
 
 
@@ -493,7 +672,7 @@ def _finalize_t3_result(
     rdir = _review_dir(project_dir, rid)
     rdir.mkdir(parents=True, exist_ok=True)
 
-    meta = _extract_host_metadata(start_data, show_data, cfg_data)
+    meta = _extract_host_metadata(start_data, show_data, cfg_data, expected_thread_id=thread_id)
     payload = meta["output"]
     raw_record_obj = {
         "thread_id": thread_id,
@@ -537,12 +716,60 @@ def _finalize_t3_result(
     effort_expected = str(request.get("reasoning_effort") or config.review.reasoning_effort)
     provider_match = bool(meta["provider_observed"] and meta["provider_observed"] == provider_expected)
     model_match = bool(meta["model_observed"] and meta["model_observed"] == model_expected)
-    effort_match = (
-        meta["reasoning_effort_observed"] is None
-        or meta["reasoning_effort_observed"] == effort_expected
+    effort_match = bool(meta["reasoning_effort_observed"] and meta["reasoning_effort_observed"] == effort_expected)
+    envelope_conflicts = list(meta.get("conflicts") or [])
+    ro_enforced = bool(meta["read_only_observed"] is True and caps.has_read_only and not envelope_conflicts)
+
+    # Bind and REQUIRED-verify the actual reviewer workspace (R1).
+    reviewer_snapshot: Dict[str, Any] = {
+        "worktree_observed": meta["worktree_observed"],
+        "isolation_mode": "worktree" if caps.has_worktree else "project",
+        "source_head_commit": src_snap_before.get("head_commit"),
+        "source_unchanged_after": source_unchanged,
+    }
+    reviewer_verified = False
+    wt_obs = meta["worktree_observed"]
+    if not wt_obs:
+        reviewer_snapshot["worktree_error"] = "T3 host did not report an observed reviewer worktree path."
+    elif not Path(wt_obs).is_dir():
+        reviewer_snapshot["worktree_error"] = f"Reported reviewer worktree does not exist: {wt_obs}"
+    else:
+        try:
+            rev_path = Path(wt_obs).resolve()
+            rev_snap = compute_workspace_snapshot(rev_path, base_ref=src_snap_before.get("base_ref"))
+            reviewer_snapshot["worktree_id"] = rev_snap.worktree_id
+            reviewer_snapshot["head_commit"] = rev_snap.head_commit
+            reviewer_snapshot["base_ref"] = rev_snap.base_ref
+            reviewer_snapshot["dirty_after"] = rev_snap.dirty
+            is_distinct = (
+                rev_snap.worktree_id != src_snap_before.get("worktree_id")
+                and rev_path != project_dir.resolve()
+            )
+            reviewer_snapshot["distinct_from_source"] = is_distinct
+            if rev_snap.head_commit != src_snap_before.get("head_commit"):
+                reviewer_snapshot["worktree_error"] = "Reviewer worktree HEAD does not match reviewed commit."
+            elif rev_snap.base_ref != src_snap_before.get("base_ref"):
+                reviewer_snapshot["worktree_error"] = "Reviewer worktree base ref does not match source snapshot."
+            elif rev_snap.dirty:
+                reviewer_snapshot["worktree_error"] = "Reviewer worktree is dirty after review."
+            elif (not config.review.read_only or caps.has_worktree) and not is_distinct:
+                reviewer_snapshot["worktree_error"] = (
+                    "Reviewer worktree reused the source checkout instead of an isolated worktree."
+                )
+            else:
+                reviewer_verified = True
+        except ReviewError as exc:
+            reviewer_snapshot["snapshot_error"] = str(exc)
+
+    host_verified = bool(
+        thread_id
+        and provider_match
+        and model_match
+        and effort_match
+        and source_unchanged
+        and reviewer_verified
+        and not envelope_conflicts
     )
-    ro_enforced = bool(meta["read_only_observed"] is True and caps.has_read_only)
-    host_verified = bool(thread_id and provider_match and model_match and effort_match and source_unchanged)
 
     # Stamp host-verified provenance strictly from observed T3 envelopes — NEVER trust model booleans.
     verdict_payload = dict(payload)
@@ -551,27 +778,6 @@ def _finalize_t3_result(
     verdict_payload["model_observed"] = meta["model_observed"] if meta["model_observed"] else "unobserved"
     verdict_payload["source_verified"] = host_verified
     verdict_payload["read_only_enforced"] = ro_enforced
-
-    # Bind distinct reviewer worktree metadata separately while keeping source identity intact.
-    reviewer_snapshot: Dict[str, Any] = {
-        "worktree_observed": meta["worktree_observed"],
-        "isolation_mode": "worktree" if caps.has_worktree else "project",
-        "source_head_commit": src_snap_before.get("head_commit"),
-        "source_unchanged_after": source_unchanged,
-    }
-    if meta["worktree_observed"] and Path(meta["worktree_observed"]).is_dir():
-        try:
-            rev_snap = compute_workspace_snapshot(Path(meta["worktree_observed"]), base_ref=src_snap_before.get("base_ref"))
-            reviewer_snapshot["worktree_id"] = rev_snap.worktree_id
-            reviewer_snapshot["head_commit"] = rev_snap.head_commit
-            reviewer_snapshot["dirty_after"] = rev_snap.dirty
-            if rev_snap.head_commit != src_snap_before.get("head_commit") or rev_snap.dirty:
-                verdict_payload["source_verified"] = False
-                host_verified = False
-        except ReviewError as exc:
-            reviewer_snapshot["snapshot_error"] = str(exc)
-            verdict_payload["source_verified"] = False
-            host_verified = False
 
     transport_evidence: Dict[str, Any] = {
         "transport": "t3-cli",
@@ -588,6 +794,8 @@ def _finalize_t3_result(
         "reasoning_effort_requested": effort_expected,
         "reasoning_effort_observed": meta["reasoning_effort_observed"],
         "effort_match": effort_match,
+        "envelope_conflicts": envelope_conflicts,
+        "reviewer_verified": reviewer_verified,
         "sandbox_observed": meta["sandbox_observed"],
         "read_only_enforced": ro_enforced,
         "source_verified": host_verified,
@@ -605,6 +813,7 @@ def _finalize_t3_result(
             verdict_payload,
             expected_review_id=rid,
             checks_passed=request.get("checks_passed"),
+            checks_from_request=True,
             route_override="t3code",
             trusted_adapter=True,
             transport_evidence=transport_evidence,
@@ -691,6 +900,21 @@ def run_t3_codex_review(
     cmd.extend(["--provider", rcfg.t3_provider_instance])
     cmd.extend(["--model", rcfg.model])
     cmd.extend(["--option", effort_opt])
+    if rcfg.read_only:
+        if caps.has_read_only_flag:
+            cmd.append("--read-only")
+        elif caps.has_sandbox_flag:
+            cmd.extend(["--sandbox", "read-only"])
+        else:
+            _release_pending_if_matches(project_dir, wt_id, rid)
+            return {
+                "ok": False,
+                "status": "BLOCKED",
+                "reason": (
+                    f"T3 CLI ({caps.version}) advertised read-only capability without a verified "
+                    "`--read-only` or `--sandbox` flag; refusing to launch unguarded."
+                ),
+            }
     if caps.has_worktree and head_commit:
         cmd.extend(["--worktree", head_commit])
     cmd.extend(["--output-schema", str(schema_path)])
@@ -702,8 +926,25 @@ def run_t3_codex_review(
     prompt = build_review_prompt(project_dir, request)
     deadline = time.monotonic() + effective_timeout
 
-    # Guarantee pending is marked dispatched before spawning subprocess.
-    _set_pending_fields(project_dir, wt_id, rid, status="dispatched", transport="t3-cli")
+    # Atomically verify claim ownership and non-cancelled state immediately before spawning.
+    claim_token = request.get("dispatch_attempt_token")
+    with worktree_lock(project_dir, wt_id or compute_workspace_snapshot(project_dir).worktree_id):
+        cur_state = load_review_state(project_dir)
+        cur_pending = cur_state.get("pending_request")
+        if rid in set(cur_state.get("cancelled_review_ids") or []):
+            return {"ok": False, "status": "BLOCKED", "reason": f"Review '{rid}' was cancelled before launch."}
+        if not isinstance(cur_pending, dict) or cur_pending.get("review_id") != rid:
+            return {"ok": False, "status": "BLOCKED", "reason": f"Review '{rid}' lost its dispatch claim before launch."}
+        if claim_token and cur_pending.get("dispatch_attempt_token") not in (None, claim_token):
+            return {"ok": False, "status": "BLOCKED", "reason": f"Review '{rid}' claim token mismatch before launch."}
+        cur_pending["status"] = "dispatched"
+        cur_pending["transport"] = "t3-cli"
+        cur_state["pending_request"] = cur_pending
+        cur_state["dispatch_attempts_total"] = int(cur_state.get("dispatch_attempts_total") or 0) + 1
+        save_review_state(project_dir, cur_state)
+        rdir_pre = _review_dir(project_dir, rid)
+        if rdir_pre.is_dir():
+            atomic_write_text(rdir_pre / "request.json", json.dumps(cur_pending, indent=2) + "\n")
 
     try:
         rc, out, err = _run_bounded(
@@ -746,10 +987,8 @@ def run_t3_codex_review(
         }
 
     if rc != 0:
-        if not thread_id:
-            _release_pending_if_matches(project_dir, wt_id, rid)
-        else:
-            _set_pending_fields(project_dir, wt_id, rid, status="unknown_remote")
+        # Preserve reservation on ambiguous launch failure even without a parsed thread ID (R4).
+        _set_pending_fields(project_dir, wt_id, rid, status="unknown_remote")
         err_msg = redact_secrets((err or out or "").strip()[:500])
         return {
             "ok": False,
@@ -774,7 +1013,7 @@ def run_t3_codex_review(
     poll_mode = "start-poll" if use_start_poll else "start-wait"
 
     if use_start_poll:
-        initial_meta = _extract_host_metadata(start_data, None, None)
+        initial_meta = _extract_host_metadata(start_data, None, None, expected_thread_id=thread_id)
         term = _classify_terminal_status(initial_meta["status_observed"])
         if initial_meta["output"] is not None and term == "completed":
             show_data = start_data
@@ -794,7 +1033,12 @@ def run_t3_codex_review(
                     }
                 try:
                     rc_sh, show_obj, out_sh, err_sh = _query_thread(
-                        t3_bin, thread_id, cmd_shim=shim, base_dir=base_dir, subcmd="show"
+                        t3_bin,
+                        thread_id,
+                        cmd_shim=shim,
+                        base_dir=base_dir,
+                        subcmd="show",
+                        timeout_seconds=remaining,
                     )
                 except (OSError, subprocess.TimeoutExpired) as exc:
                     _set_pending_fields(project_dir, wt_id, rid, status="unknown_remote")
@@ -821,7 +1065,7 @@ def run_t3_codex_review(
                         "reason": f"`t3 thread show` exited {rc_sh}: {redact_secrets((err_sh or out_sh).strip()[:400])}",
                     }
                 show_data = show_obj
-                cur_meta = _extract_host_metadata(start_data, show_data, None)
+                cur_meta = _extract_host_metadata(start_data, show_data, None, expected_thread_id=thread_id)
                 term = _classify_terminal_status(cur_meta["status_observed"])
                 if term == "awaiting_input":
                     _set_pending_fields(project_dir, wt_id, rid, status="awaiting_input")
@@ -852,24 +1096,38 @@ def run_t3_codex_review(
                     break
                 time.sleep(min(poll_interval_seconds, max(0.05, remaining)))
     elif caps.has_show:
-        try:
-            rc_sh, show_obj, _out_sh, _err_sh = _query_thread(
-                t3_bin, thread_id, cmd_shim=shim, base_dir=base_dir, subcmd="show"
-            )
-            if rc_sh == 0:
-                show_data = show_obj
-        except (OSError, subprocess.TimeoutExpired):
-            show_data = None
+        rem_sh = deadline - time.monotonic()
+        if rem_sh > 0.1:
+            try:
+                rc_sh, show_obj, _out_sh, _err_sh = _query_thread(
+                    t3_bin,
+                    thread_id,
+                    cmd_shim=shim,
+                    base_dir=base_dir,
+                    subcmd="show",
+                    timeout_seconds=rem_sh,
+                )
+                if rc_sh == 0:
+                    show_data = show_obj
+            except (OSError, subprocess.TimeoutExpired):
+                show_data = None
 
     if caps.has_configure:
-        try:
-            rc_cf, cf_obj, _out_cf, _err_cf = _query_thread(
-                t3_bin, thread_id, cmd_shim=shim, base_dir=base_dir, subcmd="configure"
-            )
-            if rc_cf == 0:
-                cfg_data = cf_obj
-        except (OSError, subprocess.TimeoutExpired):
-            cfg_data = None
+        rem_cf = deadline - time.monotonic()
+        if rem_cf > 0.1:
+            try:
+                rc_cf, cf_obj, _out_cf, _err_cf = _query_thread(
+                    t3_bin,
+                    thread_id,
+                    cmd_shim=shim,
+                    base_dir=base_dir,
+                    subcmd="configure",
+                    timeout_seconds=rem_cf,
+                )
+                if rc_cf == 0:
+                    cfg_data = cf_obj
+            except (OSError, subprocess.TimeoutExpired):
+                cfg_data = None
 
     return _finalize_t3_result(
         project_dir,
@@ -951,7 +1209,7 @@ def reconcile_t3_review(project_dir: Path, config: ProjectConfig) -> Dict[str, A
             "reason": f"`t3 thread show` exited {rc_sh}: {redact_secrets((err_sh or out_sh).strip()[:400])}",
         }
 
-    meta = _extract_host_metadata(None, show_data, None)
+    meta = _extract_host_metadata(None, show_data, None, expected_thread_id=str(thread_id))
     term = "awaiting_input" if rc_sh == 2 else _classify_terminal_status(meta["status_observed"])
     if term == "running":
         return {

@@ -1,6 +1,10 @@
 """Independent regression checks for ag-init 0.6.4 review findings 1-5."""
 
 from __future__ import annotations
+from legacy_antislop_helpers import (
+    copy_legacy_antislop_fixture as copy_bundled_skills,
+    write_legacy_antislop_pointer as update_antislop_pointer,
+)
 
 import json
 import os
@@ -14,9 +18,7 @@ from typer.testing import CliRunner
 from ag_init.cli import app
 from ag_init.runner import (
     copy_bundled_codex,
-    copy_bundled_skills,
     rewrite_codex_references,
-    update_antislop_pointer,
 )
 from conftest import LEGACY_ANTISLOP_FIXTURE_DIR
 

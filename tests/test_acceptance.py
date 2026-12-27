@@ -614,7 +614,7 @@ def test_update_rewrites_unmanaged_and_custom_memory_branch_policy(tmp_path: Pat
 
 def test_update_retires_legacy_antislop_managed_skills_safely(tmp_path: Path):
     from conftest import seed_legacy_antislop
-    from ag_init.runner import update_antislop_pointer
+    from legacy_antislop_helpers import write_legacy_antislop_pointer as update_antislop_pointer
 
     # 1. Clean unmodified managed antislop-ai workspace: dry-run previews, update removes files, dirs, state, pointer
     clean = tmp_path / "old_clean"
@@ -638,21 +638,24 @@ def test_update_retires_legacy_antislop_managed_skills_safely(tmp_path: Path):
     assert not any(k.startswith(".agents/skills/antislop") for k in state["managed_files"])
     assert "<!-- antislop:start -->" not in (clean / "AGENTS.md").read_text(encoding="utf-8")
 
-    # 2. Modified antislop-ui preserves both the modified skill and core 'antislop', removes the rest
+    # 2. Modified antislop-ui is archived outside discovery roots (zero active coexistence, user edit preserved)
     mod = tmp_path / "old_modified"
     assert runner.invoke(app, ["--path", str(mod), "--skip-upstream"]).exit_code == EXIT_OK
     seed_legacy_antislop(mod)
     ui_md = mod / ".agents" / "skills" / "antislop-ui" / "SKILL.md"
-    ui_md.write_text(ui_md.read_text(encoding="utf-8") + "\n# Team tweak\n", encoding="utf-8")
+    modified_content = ui_md.read_text(encoding="utf-8") + "\n# Team tweak\n"
+    ui_md.write_text(modified_content, encoding="utf-8")
     upd_mod = runner.invoke(app, ["update", "-p", str(mod), "--skip-upstream"])
     assert upd_mod.exit_code == EXIT_OK, upd_mod.output
-    assert ui_md.is_file() and "# Team tweak" in ui_md.read_text(encoding="utf-8")
-    assert (mod / ".agents" / "skills" / "antislop" / "SKILL.md").is_file()
+    archived_ui = mod / ".ag-init-backups" / "retired-antislop" / ".agents" / "skills" / "antislop-ui" / "SKILL.md"
+    assert not ui_md.exists()
+    assert not (mod / ".agents" / "skills" / "antislop" / "SKILL.md").exists()
     assert not (mod / ".agents" / "skills" / "antislop-code").exists()
     assert not (mod / ".agents" / "skills" / "antislop-copywriting").exists()
-    assert "remain under" in upd_mod.stdout
+    assert archived_ui.is_file() and "# Team tweak" in archived_ui.read_text(encoding="utf-8")
+    assert "Archived" in upd_mod.stdout
 
-    # 3. Retained team skill referencing antislop-ui preserves both UI and core
+    # 3. Retained team skill referencing antislop-ui triggers explicit conflict (exit 2) while preserving both
     ref_proj = tmp_path / "old_referenced"
     assert runner.invoke(app, ["--path", str(ref_proj), "--skip-upstream"]).exit_code == EXIT_OK
     seed_legacy_antislop(ref_proj)
@@ -663,7 +666,7 @@ def test_update_retires_legacy_antislop_managed_skills_safely(tmp_path: Path):
         encoding="utf-8",
     )
     upd_ref = runner.invoke(app, ["update", "-p", str(ref_proj), "--skip-upstream"])
-    assert upd_ref.exit_code == EXIT_OK, upd_ref.output
+    assert upd_ref.exit_code == EXIT_CONFLICT, upd_ref.output
     assert (ref_proj / ".agents" / "skills" / "antislop-ui" / "SKILL.md").is_file()
     assert (ref_proj / ".agents" / "skills" / "antislop" / "SKILL.md").is_file()
 

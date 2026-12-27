@@ -5,6 +5,10 @@ The permission test simulates a read error for one retained local skill.
 """
 
 from __future__ import annotations
+from legacy_antislop_helpers import (
+    copy_legacy_antislop_fixture as copy_bundled_skills,
+    write_legacy_antislop_pointer as update_antislop_pointer,
+)
 
 import json
 from pathlib import Path
@@ -13,7 +17,7 @@ import pytest
 from typer.testing import CliRunner
 
 from ag_init.cli import app
-from ag_init.runner import copy_bundled_codex, copy_bundled_skills, update_antislop_pointer
+from ag_init.runner import copy_bundled_codex
 
 UI = ".agents/skills/antislop-ui/SKILL.md"
 CORE = ".agents/skills/antislop/SKILL.md"

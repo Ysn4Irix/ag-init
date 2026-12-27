@@ -1,6 +1,10 @@
 """Independent ag-init 0.6.2 review regression cases plus extended matcher/version/ownership checks."""
 
 from __future__ import annotations
+from legacy_antislop_helpers import (
+    copy_legacy_antislop_fixture as copy_bundled_skills,
+    write_legacy_antislop_pointer as update_antislop_pointer,
+)
 
 import json
 import re
@@ -15,9 +19,7 @@ from ag_init.config import load_project_state
 from ag_init.fs_ops import EXIT_CONFLICT, EXIT_OK
 from ag_init.runner import (
     copy_bundled_codex,
-    copy_bundled_skills,
     get_bundled_agents_dir,
-    update_antislop_pointer,
 )
 from conftest import LEGACY_ANTISLOP_FIXTURE_DIR as get_fixture_dir
 

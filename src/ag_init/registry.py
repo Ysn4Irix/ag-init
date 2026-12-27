@@ -195,6 +195,11 @@ class PackageRegistry:
         # Validate explicit requests exist
         for req in normalized_requests:
             if req not in self.packages:
+                if req == "antislop-ai":
+                    raise RegistryError(
+                        "Package 'antislop-ai' has been retired and replaced by 'impeccable'. "
+                        "Remove 'antislop-ai' from your config or install 'impeccable' instead."
+                    )
                 raise RegistryError(f"Unknown package '{req}'. Run `ag-init packages list` to inspect available packages.")
 
         ordered: List[str] = []

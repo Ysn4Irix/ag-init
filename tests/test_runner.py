@@ -5,16 +5,13 @@ import subprocess
 import tarfile
 from pathlib import Path
 from ag_init.runner import (
-    ANTISLOP_POINTER_END,
-    ANTISLOP_POINTER_START,
     check_prerequisites,
-    copy_bundled_skills,
     run_ag_kit,
     run_ag_kit_update,
-    run_antislop,
     run_command,
-    update_antislop_pointer,
+    stage_impeccable,
 )
+import ag_init.runner as runner_mod
 
 
 def test_check_prerequisites_all_present(monkeypatch):
@@ -42,90 +39,23 @@ def test_check_prerequisites_missing_node(monkeypatch):
     assert "Node.js and/or npx not found" in prereqs.warnings[0]
 
 
-def test_copy_bundled_skills(tmp_path: Path):
-    dest = tmp_path / "skills"
-    count = copy_bundled_skills(dest)
-    assert count == 6
-    assert (dest / "antislop" / "SKILL.md").exists()
-    assert (dest / "antislop" / "VERSION").exists()
-    assert (dest / "antislop-ui" / "SKILL.md").exists()
-    assert (dest / "antislop-copywriting" / "SKILL.md").exists()
-    assert (dest / "antislop-human" / "SKILL.md").exists()
-    assert (dest / "antislop-human" / "contrast-check.py").exists()
-    assert (dest / "antislop-layoutmobile" / "SKILL.md").exists()
-    assert (dest / "antislop-code" / "SKILL.md").exists()
+def test_retired_antislop_helpers_removed_and_impeccable_stages_offline():
+    for name in (
+        "get_bundled_skills_dir",
+        "generate_antislop_pointer",
+        "update_antislop_pointer",
+        "extract_skills_from_tarball",
+        "copy_bundled_skills",
+        "download_and_extract_npm_skills",
+        "run_antislop",
+        "stage_antislop",
+    ):
+        assert not hasattr(runner_mod, name), f"Retired helper still present: {name}"
 
-
-def test_update_antislop_pointer_new_file(tmp_path: Path):
-    skills_dir = tmp_path / ".agents" / "skills"
-    copy_bundled_skills(skills_dir)
-
-    agents_md = tmp_path / "AGENTS.md"
-    update_antislop_pointer(agents_md, skills_dir)
-
-    assert agents_md.exists()
-    content = agents_md.read_text(encoding="utf-8")
-    assert ANTISLOP_POINTER_START in content
-    assert ANTISLOP_POINTER_END in content
-    assert ".agents/skills/antislop/SKILL.md" in content
-    assert ".agents/skills/antislop-ui/SKILL.md" in content
-
-
-def test_update_antislop_pointer_existing_file(tmp_path: Path):
-    skills_dir = tmp_path / ".agents" / "skills"
-    copy_bundled_skills(skills_dir)
-
-    agents_md = tmp_path / "AGENTS.md"
-    agents_md.write_text(
-        "# Existing Project Rules\n\nSome custom notes here.\n",
-        encoding="utf-8",
-    )
-
-    update_antislop_pointer(agents_md, skills_dir)
-    content = agents_md.read_text(encoding="utf-8")
-    assert ANTISLOP_POINTER_START in content
-    assert "Some custom notes here." in content
-
-    # Call it again to verify idempotency
-    update_antislop_pointer(agents_md, skills_dir)
-    content2 = agents_md.read_text(encoding="utf-8")
-    assert content2.count(ANTISLOP_POINTER_START) == 1
-    assert content2.count(ANTISLOP_POINTER_END) == 1
-
-
-def test_run_antislop_bundled(tmp_path: Path):
-    success, msg = run_antislop(tmp_path, prefer_bundled=True)
-    assert success is True
-    assert "bundled templates" in msg
-    assert (tmp_path / ".agents" / "skills" / "antislop" / "SKILL.md").exists()
-    assert (tmp_path / "AGENTS.md").exists()
-
-
-def test_run_antislop_fallback_on_npm_error(tmp_path: Path, mocker):
-    # Simulate npm failing
-    mocker.patch("ag_init.runner.download_and_extract_npm_skills", return_value=0)
-
-    success, msg = run_antislop(tmp_path, prefer_bundled=False)
-    assert success is True
-    assert "bundled templates" in msg
-    assert (tmp_path / ".agents" / "skills" / "antislop" / "SKILL.md").exists()
-
-
-def test_run_antislop_npm_success(tmp_path: Path, mocker):
-    mocker.patch("ag_init.runner.download_and_extract_npm_skills", return_value=6)
-
-    success, msg = run_antislop(tmp_path, prefer_bundled=False)
-    assert success is True
-    assert "npm (6 skills)" in msg
-
-
-def test_run_antislop_total_failure(tmp_path: Path, mocker):
-    mocker.patch("ag_init.runner.download_and_extract_npm_skills", return_value=0)
-    mocker.patch("ag_init.runner.copy_bundled_skills", return_value=0)
-
-    success, msg = run_antislop(tmp_path, prefer_bundled=False)
-    assert success is False
-    assert "Failed to install antislop skills" in msg
+    staged = stage_impeccable(skip_upstream=True)
+    assert staged.ok is True
+    assert ".agents/skills/impeccable/SKILL.md" in staged.files
+    assert any("/reference/" in rel for rel in staged.files)
 
 
 def test_run_ag_kit_global_when_npx_absent(tmp_path: Path, mocker):
@@ -242,19 +172,6 @@ def test_run_ag_kit_update_fallback_bundled(tmp_path: Path, mocker):
     success, msg = run_ag_kit_update(tmp_path)
     assert success is True
     assert (tmp_path / ".agents").is_dir()
-
-
-def test_run_antislop_custom_skills_dir_codex(tmp_path: Path):
-    codex_skills = tmp_path / ".codex" / "skills"
-    success, msg = run_antislop(tmp_path, prefer_bundled=True, skills_dir=codex_skills)
-    assert success is True
-    assert "bundled templates (6 skills)" in msg
-    assert (codex_skills / "antislop" / "SKILL.md").exists()
-    assert not (tmp_path / ".agents").exists()
-
-    agents_md = (tmp_path / "AGENTS.md").read_text(encoding="utf-8")
-    assert ".codex/skills/antislop/SKILL.md" in agents_md
-    assert ".agents/skills/" not in agents_md
 
 
 def test_project_agents_to_codex(tmp_path: Path):

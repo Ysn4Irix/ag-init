@@ -48,7 +48,7 @@ VALID_SOURCE_MODES = ("t3code", "native")
 DEFAULT_LOCK_STALE_SECONDS = 300.0
 DEFAULT_PENDING_EXPIRY_SECONDS = 1800.0
 DEFAULT_CODEX_TIMEOUT_SECONDS = 300.0
-ACTIVE_EXTERNAL_PENDING_STATUSES = ("dispatched", "awaiting_input", "unknown_remote")
+ACTIVE_EXTERNAL_PENDING_STATUSES = ("dispatched", "awaiting_input", "unknown_remote", "cancelled_local")
 
 _REDACT_PATTERNS = [
     (re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----)", re.DOTALL), "[REDACTED_PRIVATE_KEY]"),
@@ -382,7 +382,11 @@ def _default_state() -> Dict[str, Any]:
         "rounds_by_task": {},
         "no_progress_by_task": {},
         "open_findings_by_task": {},
+        "open_finding_records_by_task": {},
         "check_results": {},
+        "check_results_meta": {},
+        "check_seq": 0,
+        "dispatch_attempts_total": 0,
         "pending_request": None,
         "latest_review_id": None,
         "history": [],
@@ -561,11 +565,32 @@ def prepare_review_request(
             state["baseline_ref"] = snap.base_ref
 
         check_results = dict(state.get("check_results") or {})
+        check_meta = dict(state.get("check_results_meta") or {})
         if checks_passed is not None:
+            next_seq = int(state.get("check_seq") or 0) + 1
+            state["check_seq"] = next_seq
             check_results[ckey] = bool(checks_passed)
+            check_meta[ckey] = {"passed": bool(checks_passed), "updated_at": _now_iso(), "seq": next_seq}
             state["check_results"] = check_results
+            state["check_results_meta"] = check_meta
 
         pending = state.get("pending_request")
+        if isinstance(pending, dict) and str(pending.get("status") or "") == "cancelled_local":
+            if checks_passed is not None:
+                save_review_state(project_dir, state)
+            tid = pending.get("reviewer_thread_id")
+            return {
+                "action": "pending_exists",
+                "status": "BLOCKED",
+                "pending_status": "cancelled_local",
+                "reviewer_thread_id": tid,
+                "reason": (
+                    f"Prior external review '{pending.get('review_id')}' was cancelled locally without confirmed remote stop"
+                    + (f" (thread '{tid}')" if tid else "")
+                    + ". Run `ag-init review reconcile` or `ag-init review cancel --confirm-remote-stopped` before starting a new review."
+                ),
+                "request": pending,
+            }
         if isinstance(pending, dict) and pending.get("review_id") not in set(state.get("cancelled_review_ids") or []):
             p_status = str(pending.get("status") or "prepared")
             is_external_active = p_status in ACTIVE_EXTERNAL_PENDING_STATUSES
@@ -721,12 +746,20 @@ def prepare_review_request(
                 "remaining_rounds": max(0, max_total_rounds - completed_for_task),
             }
 
-        prior_findings: List[Dict[str, Any]] = []
+        # Merge latest non-fixed findings with any authoritative unresolved prior blockers (R6)
+        prior_by_id: Dict[str, Dict[str, Any]] = {}
+        stored_open_records = (state.get("open_finding_records_by_task") or {}).get(tkey) or {}
+        if isinstance(stored_open_records, dict):
+            for fid, rec in stored_open_records.items():
+                if isinstance(rec, dict):
+                    prior_by_id[str(fid)] = rec
         if latest_verdict and latest_verdict.get("task_key") == tkey and isinstance(latest_verdict.get("findings"), list):
-            prior_findings = [
-                f for f in latest_verdict["findings"]
-                if isinstance(f, dict) and f.get("status") != "fixed"
-            ]
+            for f in latest_verdict["findings"]:
+                if isinstance(f, dict) and f.get("status") != "fixed":
+                    prior_by_id[str(f.get("id"))] = f
+                elif isinstance(f, dict) and f.get("status") == "fixed":
+                    prior_by_id.pop(str(f.get("id")), None)
+        prior_findings = list(prior_by_id.values())
 
         round_number = completed_for_task + 1
         ts_slug = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -785,8 +818,19 @@ def prepare_review_request(
         }
 
 
-def cancel_pending_review(project_dir: Path, *, reason: str = "Cancelled by user or host") -> Dict[str, Any]:
-    """Cancel an active pending review request cleanly without touching implementation files."""
+def cancel_pending_review(
+    project_dir: Path,
+    *,
+    reason: str = "Cancelled by user or host",
+    confirm_remote_stopped: bool = False,
+) -> Dict[str, Any]:
+    """Cancel an active pending review request cleanly without touching implementation files.
+
+    For active external T3 threads without confirmed remote stop, local cancellation
+    invalidates late verdicts immediately while retaining a `cancelled_local` reservation
+    so no duplicate remote review can launch until termination is reconciled or explicitly
+    confirmed with `confirm_remote_stopped=True`.
+    """
     snap = compute_workspace_snapshot(project_dir)
     with worktree_lock(project_dir, snap.worktree_id):
         state = load_review_state(project_dir)
@@ -797,19 +841,32 @@ def cancel_pending_review(project_dir: Path, *, reason: str = "Cancelled by user
         p_status = str(pending.get("status") or "prepared")
         external_active = p_status in ACTIVE_EXTERNAL_PENDING_STATUSES and pending.get("route") == "t3code"
         thread_id = pending.get("reviewer_thread_id")
-        cancellation_state = "cancelled_local" if external_active else "cancelled_before_dispatch"
-        remote_stop_confirmed = False
-        warning_msg = (
-            "Invalidated locally; T3 Code CLI has no verified remote stop command. "
-            + (f"Stop thread '{thread_id}' manually in T3 Code before retrying." if thread_id else "Verify no thread is still running in T3 Code before retrying.")
-            if external_active
-            else ""
-        )
+        if external_active and not confirm_remote_stopped:
+            cancellation_state = "cancelled_local"
+            remote_stop_confirmed = False
+            warning_msg = (
+                "Invalidated locally; T3 Code CLI has no verified remote stop command. "
+                + (
+                    f"Stop thread '{thread_id}' manually in T3 Code, then run `ag-init review reconcile` "
+                    "or `ag-init review cancel --confirm-remote-stopped` before starting a new review."
+                    if thread_id
+                    else "Verify no thread is still running in T3 Code, then run `ag-init review cancel --confirm-remote-stopped` before retrying."
+                )
+            )
+            pending["status"] = "cancelled_local"
+            pending["cancelled_at"] = _now_iso()
+            pending["remote_stop_confirmed"] = False
+            state["pending_request"] = pending
+        else:
+            cancellation_state = "cancelled_confirmed" if external_active else "cancelled_before_dispatch"
+            remote_stop_confirmed = bool(external_active and confirm_remote_stopped)
+            warning_msg = ""
+            state["pending_request"] = None
+
         cancelled = list(state.get("cancelled_review_ids") or [])
         if rid and rid not in cancelled:
             cancelled.append(rid)
         state["cancelled_review_ids"] = cancelled
-        state["pending_request"] = None
         state.setdefault("history", []).append(
             {
                 "review_id": rid,
@@ -1102,9 +1159,18 @@ def _derive_status_from_verdict(
         fid for fid, fstatus in followup_status_by_id.items()
         if fstatus in ("still_open", "regressed", "unverified") and fid not in fixed_in_findings
     )
+    persisted_unresolved = [str(x) for x in (verdict.get("unresolved_blocking_ids") or [])]
     missing_prior_blockers = sorted(
-        str(pid) for pid in (prior_blocking_ids or ())
-        if str(pid) not in fixed_in_findings and followup_status_by_id.get(str(pid)) != "fixed"
+        {
+            str(pid)
+            for pid in (prior_blocking_ids or ())
+            if str(pid) not in fixed_in_findings and followup_status_by_id.get(str(pid)) != "fixed"
+        }
+        | {
+            pid
+            for pid in persisted_unresolved
+            if pid not in fixed_in_findings and followup_status_by_id.get(pid) != "fixed"
+        }
     )
     if open_blockers:
         blockers.append(
@@ -1151,6 +1217,7 @@ def record_review_result(
     *,
     expected_review_id: Optional[str] = None,
     checks_passed: Optional[bool] = None,
+    checks_from_request: bool = False,
     route_override: Optional[str] = None,
     trusted_adapter: bool = False,
     transport_evidence: Optional[Dict[str, Any]] = None,
@@ -1230,6 +1297,22 @@ def record_review_result(
                 f"source_mode mismatch: expected '{expected_source_mode}' for route '{route}', "
                 f"got '{sanitized['source_mode']}'."
             )
+        # Strictly bind snapshot identity to the pending request (R8).
+        if sanitized["fingerprint"] != pending_snap.get("fingerprint"):
+            raise ReviewError(
+                f"fingerprint mismatch: pending is '{pending_snap.get('fingerprint')}', "
+                f"got '{sanitized['fingerprint']}'."
+            )
+        if sanitized["repo_root"] != pending_snap.get("repo_root"):
+            raise ReviewError(
+                f"repo_root mismatch: pending is '{pending_snap.get('repo_root')}', "
+                f"got '{sanitized['repo_root']}'."
+            )
+        if sanitized["worktree_id"] != pending_snap.get("worktree_id"):
+            raise ReviewError(
+                f"worktree_id mismatch: pending is '{pending_snap.get('worktree_id')}', "
+                f"got '{sanitized['worktree_id']}'."
+            )
 
         # Enforce provenance trust boundary (R1): mutable local files are ALWAYS advisory.
         if not trusted_adapter:
@@ -1238,17 +1321,27 @@ def record_review_result(
         tkey = str(pending.get("task_key") or "default")
         ckey = _check_result_key(tkey, str(pending_snap.get("fingerprint") or current_snap.fingerprint))
         check_results = dict(state.get("check_results") or {})
-        effective_checks = checks_passed if checks_passed is not None else check_results.get(ckey, pending.get("checks_passed"))
-        if checks_passed is not None:
+        check_meta = dict(state.get("check_results_meta") or {})
+        # Never allow an older request's check outcome to overwrite newer recorded checks (R5).
+        if checks_passed is not None and (not checks_from_request or ckey not in check_results):
+            next_seq = int(state.get("check_seq") or 0) + 1
+            state["check_seq"] = next_seq
             check_results[ckey] = bool(checks_passed)
+            check_meta[ckey] = {"passed": bool(checks_passed), "updated_at": _now_iso(), "seq": next_seq}
             state["check_results"] = check_results
+            state["check_results_meta"] = check_meta
+        effective_checks = check_results.get(ckey, pending.get("checks_passed") if checks_passed is None else checks_passed)
 
         blocking_sevs = {s.lower() for s in config.review.blocking_severities}
-        prior_blocking_ids = [
-            str(f.get("id"))
-            for f in (pending.get("prior_findings") or [])
-            if isinstance(f, dict) and str(f.get("severity", "")).lower() in blocking_sevs
-        ]
+        stored_open_by_task = dict(state.get("open_findings_by_task") or {})
+        prior_blocking_ids = sorted(
+            {
+                str(f.get("id"))
+                for f in (pending.get("prior_findings") or [])
+                if isinstance(f, dict) and str(f.get("severity", "")).lower() in blocking_sevs
+            }
+            | {str(fid) for fid in (stored_open_by_task.get(tkey) or [])}
+        )
         effective_policy = _effective_review_policy(config)
         derived_status, blockers, stale = _derive_status_from_verdict(
             {
@@ -1263,23 +1356,51 @@ def record_review_result(
             prior_blocking_ids=prior_blocking_ids,
         )
 
-        # Detect repeated identical open blocking findings scoped per task -> early BLOCKED stop
+        # Track authoritative unresolved blocking IDs including omitted prior blockers (R6).
+        fixed_ids = {
+            str(f.get("id"))
+            for f in (sanitized.get("findings") or [])
+            if isinstance(f, dict) and str(f.get("status", "")).lower() == "fixed"
+        } | {
+            str(row.get("finding_id"))
+            for row in (sanitized.get("followup_table") or [])
+            if isinstance(row, dict)
+            and str(row.get("status", "")).lower() == "fixed"
+            and bool(str(row.get("evidence") or "").strip())
+        }
         open_blocking_ids = sorted(
-            {
-                str(f.get("id"))
-                for f in (sanitized.get("findings") or [])
-                if isinstance(f, dict)
-                and str(f.get("severity", "")).lower() in blocking_sevs
-                and str(f.get("status", "open")).lower() != "fixed"
-            }
-            | {
-                str(row.get("finding_id"))
-                for row in (sanitized.get("followup_table") or [])
-                if isinstance(row, dict)
-                and str(row.get("status", "")).lower() in ("still_open", "regressed", "unverified")
-            }
+            (
+                {
+                    str(f.get("id"))
+                    for f in (sanitized.get("findings") or [])
+                    if isinstance(f, dict)
+                    and str(f.get("severity", "")).lower() in blocking_sevs
+                    and str(f.get("status", "open")).lower() != "fixed"
+                }
+                | {
+                    str(row.get("finding_id"))
+                    for row in (sanitized.get("followup_table") or [])
+                    if isinstance(row, dict)
+                    and str(row.get("status", "")).lower() in ("still_open", "regressed", "unverified")
+                }
+                | set(prior_blocking_ids)
+            )
+            - fixed_ids
         )
         open_by_task = dict(state.get("open_findings_by_task") or {})
+        open_records_by_task = dict(state.get("open_finding_records_by_task") or {})
+        prior_rec_map: Dict[str, Dict[str, Any]] = {
+            str(k): v
+            for k, v in (open_records_by_task.get(tkey) or {}).items()
+            if isinstance(v, dict)
+        }
+        for f in (pending.get("prior_findings") or []):
+            if isinstance(f, dict) and f.get("id"):
+                prior_rec_map.setdefault(str(f["id"]), f)
+        for f in (sanitized.get("findings") or []):
+            if isinstance(f, dict) and f.get("id"):
+                prior_rec_map[str(f["id"])] = f
+        open_records_by_task[tkey] = {fid: prior_rec_map[fid] for fid in open_blocking_ids if fid in prior_rec_map}
         no_progress_by_task = dict(state.get("no_progress_by_task") or {})
         prev_ids = list(open_by_task.get(tkey) or [])
         if open_blocking_ids and open_blocking_ids == prev_ids and derived_status == "CHANGES_REQUESTED":
@@ -1321,6 +1442,8 @@ def record_review_result(
                 "advisory": not bool(sanitized.get("source_verified", False)),
                 "checks_passed": effective_checks,
                 "derived_status": derived_status,
+                "prior_blocking_ids": prior_blocking_ids,
+                "unresolved_blocking_ids": open_blocking_ids,
                 "blockers": blockers,
                 "stale": stale,
                 "evidence_paths": evidence_paths,
@@ -1348,6 +1471,7 @@ def record_review_result(
 
         state["rounds_by_task"] = rounds_by_task
         state["open_findings_by_task"] = open_by_task
+        state["open_finding_records_by_task"] = open_records_by_task
         state["no_progress_by_task"] = no_progress_by_task
         state["pending_request"] = None
         state["latest_review_id"] = rid
@@ -1402,6 +1526,41 @@ def build_review_prompt(project_dir: Path, request: Dict[str, Any]) -> str:
 
 def _build_native_review_prompt(project_dir: Path, request: Dict[str, Any]) -> str:
     return build_review_prompt(project_dir, request)
+
+
+def _parse_codex_stderr_banner(stderr_text: str) -> Tuple[Optional[str], Optional[str]]:
+    """Parse model/sandbox strictly from the leading `codex exec` stderr session banner (R7).
+
+    Never scans stdout (where model/tool output lives) and stops at the first separator,
+    blank line, or non-header line. Duplicate conflicting entries fail closed.
+    """
+    if not stderr_text:
+        return None, None
+    models: set[str] = set()
+    sandboxes: set[str] = set()
+    header_kv_re = re.compile(r"^(model|sandbox|provider|workdir|approval|reasoning[a-z ]*|session id):\s*(.+?)\s*$", re.IGNORECASE)
+    for raw_line in stderr_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            if models or sandboxes:
+                break
+            continue
+        if line.startswith("---") or line.startswith("==="):
+            break
+        if line.lower().startswith("openai codex"):
+            continue
+        m = header_kv_re.match(line)
+        if not m:
+            break
+        key = m.group(1).strip().lower()
+        val = m.group(2).strip()
+        if key == "model" and val:
+            models.add(val)
+        elif key == "sandbox" and val:
+            sandboxes.add(val.lower())
+    model_obs = next(iter(models)) if len(models) == 1 else None
+    sandbox_obs = next(iter(sandboxes)) if len(sandboxes) == 1 else None
+    return model_obs, sandbox_obs
 
 
 def run_native_codex_review(
@@ -1505,14 +1664,10 @@ def run_native_codex_review(
             "reason": "Structured output from `codex exec` was not a JSON object.",
         }
 
-    # Stamp native execution provenance strictly from observed `codex exec` subprocess headers.
-    # Missing authoritative model or sandbox observations remain unverified (never default to True).
+    # Stamp native execution provenance strictly from the leading `codex exec` stderr banner (R7).
+    # Never scan stdout (where tool/model text may appear). Missing or conflicting entries fail closed.
     # Preserve any mismatched `source_mode` so request-binding checks still reject it.
-    header_text = "\n".join(part for part in (proc.stderr, proc.stdout) if part)
-    model_match = re.search(r"(?m)^model:\s*([^\r\n]+?)\s*$", header_text)
-    sandbox_match = re.search(r"(?m)^sandbox:\s*([^\r\n]+?)\s*$", header_text)
-    model_obs = model_match.group(1).strip() if model_match is not None else None
-    sandbox_obs = sandbox_match.group(1).strip().lower() if sandbox_match is not None else None
+    model_obs, sandbox_obs = _parse_codex_stderr_banner(proc.stderr or "")
     payload.setdefault("source_mode", "native")
     payload["source_verified"] = bool(model_obs is not None and sandbox_obs is not None)
     payload["read_only_enforced"] = bool(sandbox_obs == "read-only")
@@ -1538,6 +1693,7 @@ def run_native_codex_review(
             payload,
             expected_review_id=rid,
             checks_passed=request.get("checks_passed"),
+            checks_from_request=True,
             route_override=route_label,
             trusted_adapter=True,
             transport_evidence=transport_evidence,
@@ -1637,6 +1793,33 @@ def derive_review_status(
         }
 
     pending = state.get("pending_request")
+    if isinstance(pending, dict):
+        p_status = str(pending.get("status") or "prepared")
+        if p_status == "cancelled_local":
+            tid = pending.get("reviewer_thread_id")
+            msg = (
+                f"Review '{pending.get('review_id')}' was cancelled locally; remote stop is unconfirmed"
+                + (f" (thread '{tid}')" if tid else "")
+                + ". Run `ag-init review reconcile` or `ag-init review cancel --confirm-remote-stopped` before retrying."
+            )
+            return {
+                "status": "BLOCKED",
+                "exit_code": EXIT_CONFLICT,
+                "enabled": True,
+                "mode": rcfg.mode,
+                "route": pending.get("route"),
+                "pending_status": p_status,
+                "reviewer_thread_id": tid,
+                "model_requested": rcfg.model,
+                "model_observed": None,
+                "fresh": False,
+                "checks_passed": pending.get("checks_passed"),
+                "remaining_attempts": remaining,
+                "blocker_summary": msg,
+                "blockers": [msg],
+                "evidence_paths": [f"{REVIEW_DIR_NAME}/{pending['review_id']}/request.json"],
+                "review_id": pending.get("review_id"),
+            }
     if isinstance(pending, dict) and pending.get("review_id") not in set(state.get("cancelled_review_ids") or []):
         if pending.get("read_only_blocker"):
             return {
@@ -1720,6 +1903,11 @@ def derive_review_status(
         snap,
         checks_passed=effective_checks,
         expected_policy=_effective_review_policy(cfg),
+        prior_blocking_ids=list(
+            set(verdict.get("prior_blocking_ids") or [])
+            | set(verdict.get("unresolved_blocking_ids") or [])
+            | set((state.get("open_findings_by_task") or {}).get(tkey) or [])
+        ),
     )
     no_progress_by_task = state.get("no_progress_by_task") or {}
     if int(no_progress_by_task.get(tkey, state.get("consecutive_no_progress") or 0)) >= 2 and derived == "CHANGES_REQUESTED":
@@ -1801,6 +1989,8 @@ def handle_antigravity_stop_hook(
             cfg,
             task=str(payload.get("conversationId") or "native-turn"),
             checks_passed=checks_passed,
+            allow_claim_prepared=True,
+            claim_for_dispatch=True,
         )
     except ReviewError:
         return {"decision": "allow"}

@@ -888,6 +888,8 @@ def build_migration_plan(project_dir: Path) -> ChangePlan:
             next_state.record_file(rel_path, digest, owner="ag-kit", source_package="ag-kit", managed=True)
             ag_kit_recorded += 1
         elif not antislop_excluded and rel_path in antislop_known and (digest in antislop_known[rel_path] or digest_lf in antislop_known[rel_path]):
+            # Record historical ownership strictly for safe retirement via update/remove;
+            # never register retired 'antislop-ai' as an active entry in next_state.packages (R16).
             next_state.record_file(rel_path, digest, owner="antislop-ai", source_package="antislop-ai", managed=True)
             antislop_recorded += 1
 
@@ -940,14 +942,10 @@ def build_migration_plan(project_dir: Path) -> ChangePlan:
             destination=".agents",
             skills=[],
         )
-    if not antislop_excluded and antislop_recorded > 0 and actual_antislop_skills and "antislop-ai" not in next_state.packages:
-        next_state.packages["antislop-ai"] = InstalledPackageState(
-            id="antislop-ai",
-            version=antislop_version,
-            source="migrated-legacy",
-            installed_at=now_iso,
-            destination=".agents/skills",
-            skills=sorted(actual_antislop_skills),
+    if antislop_recorded > 0 or actual_antislop_skills:
+        plan.warnings.append(
+            "Detected legacy retired 'antislop-ai' skill files; 'antislop-ai' was not re-registered as an active package. "
+            "Run `ag-init update` to replace and retire them in favor of 'impeccable'."
         )
     if generated_workflow_names:
         next_state.known_workflows = sorted(set(next_state.known_workflows) | set(generated_workflow_names))
