@@ -1,3 +1,9 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/ag-init-monogram-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/ag-init-monogram-light.svg" />
+  <img alt="ag-init logo" src="docs/assets/ag-init-monogram-light.svg" width="60" height="60" />
+</picture>
+
 # ag-init
 
 CLI to install, update, validate, migrate, and restore project-local AI tooling for Google Antigravity, Gemini CLI, and OpenAI Codex.

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="ag-init Prompt Monogram logo">
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="#fffbeb" stroke="rgba(31,35,40,0.09)" stroke-width="1.2" />
+  <g transform="translate(32 32) scale(0.84) translate(-32 -32)">
+    <path d="M16 25.5 C16 20 20 17.5 25.5 17.5 C31.5 17.5 34.5 20.5 34.5 26.5 V45.5 H28.8 V42.2 C27.2 44.5 24.4 46 21.2 46 C15.8 46 12.5 42.8 12.5 38 C12.5 32.8 16.4 30 22.8 29.6 L28.8 29.2 V27.4 C28.8 24.4 27.1 22.8 24.4 22.8 C21.8 22.8 20.2 24 19.7 26 Z M28.8 34.4 L23.2 34.7 C19.8 35 18.2 36.2 18.2 38.2 C18.2 40.3 19.9 41.5 22.5 41.5 C26.2 41.5 28.8 39 28.8 35.6 Z" fill="#18181b" fill-rule="evenodd" />
+    <path d="M40.5 24.5 L50.5 32 L40.5 39.5" fill="none" stroke="#d97706" stroke-width="4.4" stroke-linecap="round" stroke-linejoin="round" />
+    <line x1="40.5" y1="45" x2="51.5" y2="45" stroke="#18181b" stroke-width="3.6" stroke-linecap="round" />
+  </g>
+</svg>
