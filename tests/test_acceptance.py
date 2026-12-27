@@ -670,14 +670,16 @@ def test_update_retires_legacy_antislop_managed_skills_safely(tmp_path: Path):
     assert (ref_proj / ".agents" / "skills" / "antislop-ui" / "SKILL.md").is_file()
     assert (ref_proj / ".agents" / "skills" / "antislop" / "SKILL.md").is_file()
 
-    # 4. Untracked pre-existing antislop dir is preserved with a warning
+    # 4. Untracked pre-existing antislop dir triggers explicit conflict (exit 2) while preserving content (N9)
     untracked = tmp_path / "old_untracked"
     u_skill = untracked / ".agents" / "skills" / "antislop" / "SKILL.md"
     u_skill.parent.mkdir(parents=True)
     u_skill.write_text("---\nname: antislop\ndescription: custom\n---\n# keep\n", encoding="utf-8")
-    assert runner.invoke(app, ["--path", str(untracked), "--skip-upstream"]).exit_code == EXIT_OK
+    init_u = runner.invoke(app, ["--path", str(untracked), "--skip-upstream"])
+    assert init_u.exit_code == EXIT_CONFLICT, init_u.output
+    assert "antislop" in init_u.stdout.lower()
     upd_u = runner.invoke(app, ["update", "-p", str(untracked), "--skip-upstream"])
-    assert upd_u.exit_code == EXIT_OK, upd_u.output
+    assert upd_u.exit_code == EXIT_CONFLICT, upd_u.output
     assert u_skill.read_text(encoding="utf-8") == "---\nname: antislop\ndescription: custom\n---\n# keep\n"
 
     # 5. Empty/whitespace-only and non-canonical marker spacing (e.g. <!-- antislop:end-->) are removed

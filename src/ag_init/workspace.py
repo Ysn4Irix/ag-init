@@ -721,6 +721,32 @@ def execute_workspace_operation(
                 if (root / ".codex" / "agents").is_dir():
                     for p in sorted((root / ".codex" / "agents").glob("*.toml")):
                         all_wrappers.add(p.relative_to(root).as_posix())
+                # Protect user-authored references outside the managed <!-- antislop:start/end --> block
+                # in root/runtime instructions, rules, workflows, and agent specs (N10).
+                external_texts: Dict[str, str] = {}
+                for inst_rel in ("AGENTS.md", "GEMINI.md"):
+                    inst_p = root / inst_rel
+                    if inst_p.is_file():
+                        try:
+                            raw_inst = inst_p.read_text(encoding="utf-8", errors="replace")
+                            if inst_rel == "AGENTS.md":
+                                found_blk = _find_unfenced_antislop_block(raw_inst)
+                                if found_blk:
+                                    raw_inst = raw_inst[:found_blk[0]] + raw_inst[found_blk[1]:]
+                            external_texts[inst_rel] = raw_inst
+                            all_wrappers.add(inst_rel)
+                        except OSError:
+                            blocked_retired |= planned_rem_set
+                            scan_failed = True
+                for sub_glob in (
+                    ".agents/agents/*.md",
+                    ".agents/rules/*.md",
+                    ".agents/workflows/*.md",
+                    ".codex/rules/*.md",
+                ):
+                    for p in sorted(root.glob(sub_glob)):
+                        if p.is_file():
+                            all_wrappers.add(p.relative_to(root).as_posix())
                 if skill_roots:
                     inv = scan_skill_inventory(skill_roots)
                     if inv.get("scan_errors"):
@@ -732,8 +758,11 @@ def execute_workspace_operation(
                 if scan_failed:
                     blocked_retired |= planned_rem_set
                 else:
-                    text_cache: Dict[str, str] = {}
-                    refs_cache: Dict[str, set[str]] = {}
+                    text_cache: Dict[str, str] = dict(external_texts)
+                    refs_cache: Dict[str, set[str]] = {
+                        rel: _resolve_local_markdown_refs(rel, txt)
+                        for rel, txt in external_texts.items()
+                    }
                     while not scan_failed:
                         changed = False
                         cur_removed = planned_rem_set - blocked_retired
@@ -844,31 +873,38 @@ def execute_workspace_operation(
             if retired_id in config.enabled_integrations:
                 config.enabled_integrations.remove(retired_id)
 
-            # Check for any remaining discoverable untracked antislop* skills across all roots.
-            planned_rem_final = {e.rel_path for e in plan.entries if e.action == "remove"}
-            remaining_active: List[str] = []
-            for d_root_rel in (".agents/skills", ".codex/skills", ".gemini/skills"):
-                d_root = root / d_root_rel
-                if not d_root.is_dir():
+        # Always scan all skill discovery roots regardless of ownership/package state (N9)
+        # so untracked legacy 'antislop*' skills can never silently coexist with Impeccable.
+        planned_rem_final = {e.rel_path for e in plan.entries if e.action == "remove"}
+        existing_conflict_paths = {e.rel_path for e in plan.entries if e.action == "conflict"}
+        remaining_active: List[str] = []
+        for d_root_rel in (".agents/skills", ".codex/skills", ".gemini/skills"):
+            d_root = root / d_root_rel
+            if not d_root.is_dir():
+                continue
+            for entry_dir in sorted(d_root.iterdir()):
+                if not entry_dir.is_dir() or not entry_dir.name.lower().startswith("antislop"):
                     continue
-                for smd in sorted(d_root.glob("antislop*/SKILL.md")):
-                    rel_s = smd.relative_to(root).as_posix()
-                    if rel_s not in planned_rem_final and rel_s not in blocked_retired:
-                        remaining_active.append(rel_s)
-            if remaining_active:
-                msg = (
-                    "Legacy untracked skill(s) from retired 'antislop-ai' remain active and must be removed "
-                    f"or archived manually: {', '.join(remaining_active)}"
+                smd = entry_dir / "SKILL.md"
+                if not smd.is_file():
+                    continue
+                rel_s = smd.relative_to(root).as_posix()
+                if rel_s not in planned_rem_final and rel_s not in existing_conflict_paths:
+                    remaining_active.append(rel_s)
+        if remaining_active:
+            msg = (
+                "Legacy untracked skill(s) from retired 'antislop-ai' remain active and cannot coexist "
+                f"with 'impeccable'; remove or archive manually: {', '.join(remaining_active)}"
+            )
+            warnings.append(msg)
+            plan.entries.append(
+                PlanEntry(
+                    rel_path=remaining_active[0],
+                    action="conflict",
+                    reason=msg,
+                    owner="retired-antislop",
                 )
-                warnings.append(msg)
-                plan.entries.append(
-                    PlanEntry(
-                        rel_path=remaining_active[0],
-                        action="conflict",
-                        reason=msg,
-                        owner="retired-antislop",
-                    )
-                )
+            )
 
     # 2. Project active runtime adapters (antigravity, gemini, codex)
     extra_blocks_by_file: Dict[str, List[Tuple[str, str, str]]] = {}

@@ -125,11 +125,11 @@ if mode == "fail":
     sys.stderr.write("simulated codex error\\n")
     sys.exit(1)
 if mode == "malformed":
-    sys.stderr.write(f"model: {{model}}\\nsandbox: read-only\\n")
+    sys.stderr.write(f"OpenAI Codex v0.180.0\\n--------\\nworkdir: .\\nmodel: {{model}}\\nprovider: openai\\nsandbox: read-only\\nsession id: fake-1\\n--------\\n")
     open(out_path, "w", encoding="utf-8").write("{{not-json")
     sys.exit(0)
 if mode != "no_headers":
-    sys.stderr.write(f"model: {{model}}\\nsandbox: read-only\\n")
+    sys.stderr.write(f"OpenAI Codex v0.180.0\\n--------\\nworkdir: .\\nmodel: {{model}}\\nprovider: openai\\nsandbox: read-only\\nsession id: fake-1\\n--------\\n")
 if mode == "changes":
     payload = {{
         "review_id": req["review_id"],

@@ -110,10 +110,10 @@ def test_all_20_specialists_and_13_workflows_for_antigravity_and_codex(tmp_path:
     orch_txt = (root / ".agents/skills/ag-orchestrate/SKILL.md").read_text(encoding="utf-8")
     assert "3 distinct" in orch_txt and "ag-coordinate" in orch_txt
 
-    # 5. Extra local skill survives updates
-    extra = root / ".agents/skills/antislop-pixel/SKILL.md"
+    # 5. Extra local custom skill survives updates (do not use retired antislop* prefix, N9)
+    extra = root / ".agents/skills/team-pixel/SKILL.md"
     extra.parent.mkdir(parents=True)
-    extra.write_text("---\nname: antislop-pixel\ndescription: extra\n---\nKeep.\n", encoding="utf-8")
+    extra.write_text("---\nname: team-pixel\ndescription: extra\n---\nKeep.\n", encoding="utf-8")
 
     # 6. Switching from antigravity,codex -> antigravity keeps shared workflow SKILL.md and extra skill
     _run(root, "update", "--runtime", "antigravity", "--skip-upstream")

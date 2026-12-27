@@ -100,7 +100,16 @@ def provider(monkeypatch):
         calls.append(req)
         result = answer(req)
         Path(args[args.index("-o") + 1]).write_text(json.dumps(result))
-        headers = f"model: {req['model_requested']}\nsandbox: read-only\n"
+        headers = (
+            "OpenAI Codex v0.180.0\n"
+            "--------\n"
+            "workdir: .\n"
+            f"model: {req['model_requested']}\n"
+            "provider: openai\n"
+            "sandbox: read-only\n"
+            "session id: fixture-1\n"
+            "--------\n"
+        )
         return subprocess.CompletedProcess(args, 0, "", headers)
 
     monkeypatch.setattr(rv.subprocess, "run", simulate)

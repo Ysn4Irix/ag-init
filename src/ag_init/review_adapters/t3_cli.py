@@ -472,17 +472,13 @@ def _extract_host_metadata(
     conflicts: List[str] = []
 
     def _collect(keys: Tuple[str, ...]) -> List[Tuple[str, Any]]:
+        """Collect ALL occurrences across top-level and nested objects so intra-envelope conflicts are detected (N1)."""
         found: List[Tuple[str, Any]] = []
         for label, src in named_sources:
-            seen_for_src = False
             for k in keys:
                 val = src.get(k)
                 if val is not None and val != "":
                     found.append((label, val))
-                    seen_for_src = True
-                    break
-            if seen_for_src:
-                continue
             for nest_key in ("thread", "config", "providerConfig", "metadata"):
                 nest = src.get(nest_key)
                 if isinstance(nest, dict):
@@ -490,10 +486,6 @@ def _extract_host_metadata(
                         val = nest.get(k)
                         if val is not None and val != "":
                             found.append((f"{label}.{nest_key}", val))
-                            seen_for_src = True
-                            break
-                if seen_for_src:
-                    break
         return found
 
     def _resolve_consistent(field_name: str, keys: Tuple[str, ...], *, normalize_lower: bool = False) -> Optional[str]:
@@ -511,19 +503,25 @@ def _extract_host_metadata(
             return None
         return normed[0][1]
 
-    # Verify thread IDs match across every envelope that reports one.
+    # Verify thread IDs match across every envelope and nested field that reports one (N1/N2).
     thread_vals = _collect(("threadId", "thread_id", "id"))
+    thread_id_set = {str(v).strip() for _, v in thread_vals if str(v).strip()}
     for src_label, raw_tid in thread_vals:
         tid_str = str(raw_tid).strip()
         if expected_thread_id and tid_str != expected_thread_id:
             conflicts.append(
                 f"Conflicting host thread_id in {src_label}: expected {expected_thread_id!r}, got {tid_str!r}"
             )
-    if len({str(v).strip() for _, v in thread_vals}) > 1 and not expected_thread_id:
+    if len(thread_id_set) > 1 and not expected_thread_id:
         conflicts.append(
             "Conflicting host thread_id across envelopes: "
             + ", ".join(f"{s}={str(v).strip()!r}" for s, v in thread_vals)
         )
+    thread_id_observed: Optional[str] = None
+    if len(thread_id_set) == 1:
+        sole_tid = next(iter(thread_id_set))
+        if not expected_thread_id or sole_tid == expected_thread_id:
+            thread_id_observed = sole_tid
 
     effort_vals: List[Tuple[str, str]] = [
         (src, str(v).strip()) for src, v in _collect(("reasoningEffort", "reasoning_effort", "effort"))
@@ -607,6 +605,7 @@ def _extract_host_metadata(
         output_val = None
 
     return {
+        "thread_id_observed": thread_id_observed,
         "provider_observed": provider_obs,
         "model_observed": model_obs,
         "reasoning_effort_observed": effort_obs,
@@ -693,6 +692,25 @@ def _finalize_t3_result(
             "reason": "T3 CLI completed without structured JSON `output` matching verdict_schema.json.",
         }
 
+    # Require authoritative observed terminal status and matching thread ID in host envelopes (N2).
+    term_state = _classify_terminal_status(meta["status_observed"])
+    if term_state != "completed":
+        next_st = "awaiting_input" if term_state == "awaiting_input" else "unknown_remote"
+        _set_pending_fields(project_dir, wt_id, rid, status=next_st, reviewer_thread_id=thread_id)
+        return {
+            "ok": False,
+            "status": "UNREVIEWED",
+            "reviewer_thread_id": thread_id,
+            "reason": (
+                f"T3 thread '{thread_id}' is not in a verified completed state "
+                f"(observed status: {meta['status_observed']!r}); result rejected."
+            ),
+        }
+
+    envelope_conflicts = list(meta.get("conflicts") or [])
+    observed_tid = meta.get("thread_id_observed")
+    tid_verified = bool(observed_tid and observed_tid == thread_id and not envelope_conflicts)
+
     # Verify source checkout was NOT mutated during the review.
     src_snap_before = request.get("snapshot") or {}
     try:
@@ -717,7 +735,6 @@ def _finalize_t3_result(
     provider_match = bool(meta["provider_observed"] and meta["provider_observed"] == provider_expected)
     model_match = bool(meta["model_observed"] and meta["model_observed"] == model_expected)
     effort_match = bool(meta["reasoning_effort_observed"] and meta["reasoning_effort_observed"] == effort_expected)
-    envelope_conflicts = list(meta.get("conflicts") or [])
     ro_enforced = bool(meta["read_only_observed"] is True and caps.has_read_only and not envelope_conflicts)
 
     # Bind and REQUIRED-verify the actual reviewer workspace (R1).
@@ -762,7 +779,7 @@ def _finalize_t3_result(
             reviewer_snapshot["snapshot_error"] = str(exc)
 
     host_verified = bool(
-        thread_id
+        tid_verified
         and provider_match
         and model_match
         and effort_match
@@ -926,20 +943,28 @@ def run_t3_codex_review(
     prompt = build_review_prompt(project_dir, request)
     deadline = time.monotonic() + effective_timeout
 
-    # Atomically verify claim ownership and non-cancelled state immediately before spawning.
+    # Atomically verify and CONSUME the single-use dispatch claim before spawning (N4).
     claim_token = request.get("dispatch_attempt_token")
     with worktree_lock(project_dir, wt_id or compute_workspace_snapshot(project_dir).worktree_id):
         cur_state = load_review_state(project_dir)
         cur_pending = cur_state.get("pending_request")
+        consumed_tokens = set(cur_state.get("consumed_dispatch_tokens") or [])
         if rid in set(cur_state.get("cancelled_review_ids") or []):
             return {"ok": False, "status": "BLOCKED", "reason": f"Review '{rid}' was cancelled before launch."}
         if not isinstance(cur_pending, dict) or cur_pending.get("review_id") != rid:
             return {"ok": False, "status": "BLOCKED", "reason": f"Review '{rid}' lost its dispatch claim before launch."}
-        if claim_token and cur_pending.get("dispatch_attempt_token") not in (None, claim_token):
+        if cur_pending.get("launch_consumed"):
+            return {"ok": False, "status": "BLOCKED", "reason": f"Review '{rid}' dispatch claim was already consumed."}
+        if not claim_token or cur_pending.get("dispatch_attempt_token") != claim_token:
             return {"ok": False, "status": "BLOCKED", "reason": f"Review '{rid}' claim token mismatch before launch."}
+        if claim_token in consumed_tokens:
+            return {"ok": False, "status": "BLOCKED", "reason": f"Review '{rid}' dispatch token was already consumed."}
         cur_pending["status"] = "dispatched"
         cur_pending["transport"] = "t3-cli"
+        cur_pending["launch_consumed"] = True
+        cur_pending["launched_at"] = _now_iso()
         cur_state["pending_request"] = cur_pending
+        cur_state["consumed_dispatch_tokens"] = sorted(consumed_tokens | {str(claim_token)})
         cur_state["dispatch_attempts_total"] = int(cur_state.get("dispatch_attempts_total") or 0) + 1
         save_review_state(project_dir, cur_state)
         rdir_pre = _review_dir(project_dir, rid)
@@ -1210,6 +1235,18 @@ def reconcile_t3_review(project_dir: Path, config: ProjectConfig) -> Dict[str, A
         }
 
     meta = _extract_host_metadata(None, show_data, None, expected_thread_id=str(thread_id))
+    # Verify envelope identity and absence of conflicts BEFORE any lifecycle transition (N3).
+    if meta.get("conflicts") or meta.get("thread_id_observed") != str(thread_id):
+        detail = "; ".join(meta.get("conflicts") or []) or (
+            f"expected thread_id {str(thread_id)!r}, observed {meta.get('thread_id_observed')!r}"
+        )
+        return {
+            "action": "pending_unknown",
+            "status": "UNREVIEWED",
+            "review_id": rid,
+            "reviewer_thread_id": thread_id,
+            "reason": f"T3 response identity mismatch during reconciliation ({detail}); pending reservation retained.",
+        }
     term = "awaiting_input" if rc_sh == 2 else _classify_terminal_status(meta["status_observed"])
     if term == "running":
         return {
