@@ -24,6 +24,7 @@ SUPPORTED_RUNTIMES = ("antigravity", "gemini", "codex")
 SUPPORTED_PROFILES = ("full", "lite")
 SUPPORTED_GIT_POLICIES = ("main-only", "branching", "preserve")
 SUPPORTED_REVIEW_MODES = ("t3code", "native")
+SUPPORTED_REVIEW_TRANSPORTS = ("t3-cli", "legacy-delegate")
 SUPPORTED_REVIEW_FALLBACKS = ("disabled", "native")
 SUPPORTED_REVIEW_SEVERITIES = ("critical", "high", "medium", "low", "info")
 DEFAULT_BLOCKING_SEVERITIES = ("critical", "high", "medium")
@@ -154,8 +155,10 @@ class ReviewConfig:
 
     enabled: bool = False
     mode: str = "t3code"
+    transport: str = "legacy-delegate"
     implementer: str = "antigravity"
     reviewer: str = "codex"
+    t3_provider_instance: str = ""
     model: str = "gpt-6.3-astra"
     reasoning_effort: str = "high"
     read_only: bool = True
@@ -165,11 +168,16 @@ class ReviewConfig:
     blocking_severities: List[str] = field(default_factory=lambda: list(DEFAULT_BLOCKING_SEVERITIES))
     require_passing_tests: bool = True
     fallback: str = "disabled"
+    timeout_seconds: int = 300
 
     def validate(self) -> None:
         if self.mode not in SUPPORTED_REVIEW_MODES:
             raise ConfigError(
                 f"Unsupported review.mode '{self.mode}'. Allowed: {', '.join(SUPPORTED_REVIEW_MODES)}."
+            )
+        if self.transport not in SUPPORTED_REVIEW_TRANSPORTS:
+            raise ConfigError(
+                f"Unsupported review.transport '{self.transport}'. Allowed: {', '.join(SUPPORTED_REVIEW_TRANSPORTS)}."
             )
         if self.fallback not in SUPPORTED_REVIEW_FALLBACKS:
             raise ConfigError(
@@ -177,6 +185,13 @@ class ReviewConfig:
             )
         if not isinstance(self.max_fix_rounds, int) or isinstance(self.max_fix_rounds, bool) or self.max_fix_rounds < 0 or self.max_fix_rounds > 10:
             raise ConfigError("review.max_fix_rounds must be an integer between 0 and 10.")
+        if (
+            not isinstance(self.timeout_seconds, int)
+            or isinstance(self.timeout_seconds, bool)
+            or self.timeout_seconds < 10
+            or self.timeout_seconds > 3600
+        ):
+            raise ConfigError("review.timeout_seconds must be an integer between 10 and 3600.")
         if self.reasoning_effort and self.reasoning_effort not in SUPPORTED_REASONING_EFFORTS:
             raise ConfigError(
                 f"Unsupported review.reasoning_effort '{self.reasoning_effort}'. "
@@ -195,9 +210,13 @@ class ReviewConfig:
             if not str(val).strip():
                 raise ConfigError(f"review.{fname} must not be empty.")
             _sanitize_value(str(val), f"review.{fname}")
+        if self.t3_provider_instance:
+            if any(ch.isspace() or ord(ch) < 32 for ch in self.t3_provider_instance):
+                raise ConfigError("review.t3_provider_instance must not contain whitespace or control characters.")
+            _sanitize_value(self.t3_provider_instance, "review.t3_provider_instance")
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        payload: Dict[str, Any] = {
             "enabled": bool(self.enabled),
             "mode": self.mode,
             "implementer": self.implementer,
@@ -212,6 +231,13 @@ class ReviewConfig:
             "require_passing_tests": bool(self.require_passing_tests),
             "fallback": self.fallback,
         }
+        if self.transport != "legacy-delegate":
+            payload["transport"] = self.transport
+        if self.t3_provider_instance:
+            payload["t3_provider_instance"] = self.t3_provider_instance
+        if self.timeout_seconds != 300:
+            payload["timeout_seconds"] = int(self.timeout_seconds)
+        return payload
 
     def is_default(self) -> bool:
         return self.to_dict() == ReviewConfig().to_dict()
@@ -233,11 +259,22 @@ class ReviewConfig:
         raw_rounds = data.get("max_fix_rounds", defaults.max_fix_rounds)
         if isinstance(raw_rounds, bool) or not isinstance(raw_rounds, int):
             raise ConfigError("review.max_fix_rounds must be an integer between 0 and 10.")
+        raw_timeout = data.get("timeout_seconds", defaults.timeout_seconds)
+        if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, int):
+            raise ConfigError("review.timeout_seconds must be an integer between 10 and 3600.")
+        raw_transport = data.get("transport")
+        transport_val = (
+            str(raw_transport).strip().lower()
+            if raw_transport is not None and str(raw_transport).strip()
+            else defaults.transport
+        )
         cfg = cls(
             enabled=_parse_bool(data.get("enabled"), "review.enabled", defaults.enabled),
             mode=str(data.get("mode", defaults.mode)).strip().lower(),
+            transport=transport_val,
             implementer=str(data.get("implementer", defaults.implementer)).strip().lower(),
             reviewer=str(data.get("reviewer", defaults.reviewer)).strip().lower(),
+            t3_provider_instance=str(data.get("t3_provider_instance") or "").strip(),
             model=str(data.get("model", defaults.model)).strip(),
             reasoning_effort=str(data.get("reasoning_effort", defaults.reasoning_effort)).strip().lower(),
             read_only=_parse_bool(data.get("read_only"), "review.read_only", defaults.read_only),
@@ -247,6 +284,7 @@ class ReviewConfig:
             blocking_severities=sevs,
             require_passing_tests=_parse_bool(data.get("require_passing_tests"), "review.require_passing_tests", defaults.require_passing_tests),
             fallback=str(data.get("fallback", defaults.fallback)).strip().lower(),
+            timeout_seconds=raw_timeout,
         )
         cfg.validate()
         return cfg
@@ -816,11 +854,14 @@ def resolve_effective_config(
     t3code: Optional[bool] = None,
     review_enabled: Optional[bool] = None,
     review_mode: Optional[str] = None,
+    review_transport: Optional[str] = None,
+    review_t3_provider_instance: Optional[str] = None,
     review_model: Optional[str] = None,
     review_reasoning_effort: Optional[str] = None,
     review_fallback: Optional[str] = None,
     review_max_fix_rounds: Optional[int] = None,
     review_read_only: Optional[bool] = None,
+    review_timeout_seconds: Optional[int] = None,
 ) -> tuple[ProjectConfig, bool]:
     """Resolve effective config using strict precedence: CLI > project config > personal defaults > legacy > defaults.
 
@@ -887,6 +928,10 @@ def resolve_effective_config(
         cfg.review.enabled = review_enabled
     if review_mode is not None:
         cfg.review.mode = review_mode.strip().lower()
+    if review_transport is not None:
+        cfg.review.transport = review_transport.strip().lower()
+    if review_t3_provider_instance is not None:
+        cfg.review.t3_provider_instance = review_t3_provider_instance.strip()
     if review_model is not None:
         cfg.review.model = review_model.strip()
     if review_reasoning_effort is not None:
@@ -897,6 +942,8 @@ def resolve_effective_config(
         cfg.review.max_fix_rounds = review_max_fix_rounds
     if review_read_only is not None:
         cfg.review.read_only = review_read_only
+    if review_timeout_seconds is not None:
+        cfg.review.timeout_seconds = review_timeout_seconds
 
     cfg.validate()
     return cfg, existed_on_disk

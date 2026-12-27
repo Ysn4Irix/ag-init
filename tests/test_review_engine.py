@@ -125,8 +125,11 @@ if mode == "fail":
     sys.stderr.write("simulated codex error\\n")
     sys.exit(1)
 if mode == "malformed":
+    sys.stderr.write(f"model: {{model}}\\nsandbox: read-only\\n")
     open(out_path, "w", encoding="utf-8").write("{{not-json")
     sys.exit(0)
+if mode != "no_headers":
+    sys.stderr.write(f"model: {{model}}\\nsandbox: read-only\\n")
 if mode == "changes":
     payload = {{
         "review_id": req["review_id"],
@@ -326,6 +329,26 @@ def test_native_fallback_runs_fake_codex_read_only(tmp_path: Path, monkeypatch):
     data = json.loads(res.output)
     assert data["status_info"]["status"] == "APPROVED"
     assert data["status_info"]["route"] == "native-fallback"
+
+
+def test_native_missing_headers_fails_closed(tmp_path: Path, monkeypatch):
+    repo = _init_git_repo(tmp_path / "repo")
+    fake = _write_fake_codex(tmp_path, mode="no_headers")
+    monkeypatch.setenv("AG_INIT_CODEX_BIN", str(fake))
+
+    cfg = ProjectConfig(
+        runtimes=["antigravity", "codex"],
+        review=ReviewConfig(enabled=True, mode="native", read_only=True),
+    )
+    save_project_config(repo, cfg)
+
+    res = CliRunner().invoke(app, ["review", "--task", "no-hdr", "--tests-passed", "--json", "-p", str(repo)])
+    assert res.exit_code != 0, res.output
+    data = json.loads(res.output)
+    assert data["status_info"]["status"] == "UNREVIEWED"
+    assert data["result"]["record"]["source_verified"] is False
+    assert data["result"]["record"]["read_only_enforced"] is False
+    assert data["result"]["record"]["model_observed"] == "unobserved"
 
 
 def test_invalid_tampered_wrong_model_unverified_and_traversal_rejected(tmp_path: Path):

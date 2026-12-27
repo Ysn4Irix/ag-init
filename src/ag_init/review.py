@@ -48,6 +48,7 @@ VALID_SOURCE_MODES = ("t3code", "native")
 DEFAULT_LOCK_STALE_SECONDS = 300.0
 DEFAULT_PENDING_EXPIRY_SECONDS = 1800.0
 DEFAULT_CODEX_TIMEOUT_SECONDS = 300.0
+ACTIVE_EXTERNAL_PENDING_STATUSES = ("dispatched", "awaiting_input", "unknown_remote")
 
 _REDACT_PATTERNS = [
     (re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----)", re.DOTALL), "[REDACTED_PRIVATE_KEY]"),
@@ -193,7 +194,8 @@ def compute_workspace_snapshot(
             raise ReviewError(
                 f"Invalid or nonexistent base ref '{base_ref}': {base_err.strip() or 'commit not found'}."
             )
-        effective_base = base_ref
+        # Pin the resolved immutable commit SHA rather than a moving branch/tag label.
+        effective_base = base_commit_out.strip()
     elif base_ref == "UNBORN":
         effective_base = "UNBORN"
     elif unborn:
@@ -279,32 +281,36 @@ def compute_workspace_snapshot(
                     changed_set.add(rel)
 
     # Staged diff (works even on unborn HEAD)
-    _, staged_diff, _ = _run_git(
+    rc_st, staged_diff, staged_err = _run_git(
         worktree_path,
         ["diff", "--cached", "--binary", "--", ".", ":(exclude).ag-review", ":(exclude).ag-init-backups", ":(exclude).ag-kit-backups"],
         text=False,
     )
+    if rc_st != 0:
+        raise ReviewError(f"git diff --cached failed: {staged_err.decode('utf-8', errors='replace').strip()}")
     hasher.update(b"staged_diff:\n")
     hasher.update(staged_diff)
 
     # Unstaged diff
-    _, unstaged_diff, _ = _run_git(
+    rc_us, unstaged_diff, unstaged_err = _run_git(
         worktree_path,
         ["diff", "--binary", "--", ".", ":(exclude).ag-review", ":(exclude).ag-init-backups", ":(exclude).ag-kit-backups"],
         text=False,
     )
+    if rc_us != 0:
+        raise ReviewError(f"git diff failed: {unstaged_err.decode('utf-8', errors='replace').strip()}")
     hasher.update(b"unstaged_diff:\n")
     hasher.update(unstaged_diff)
 
-    # Untracked file contents
+    # Untracked file contents (fail closed on unreadable or unsafe paths)
     for rel in sorted(untracked_files):
         try:
             target = resolve_safe_path(worktree_path, rel)
             if target.is_file():
                 hasher.update(f"untracked:{rel}\n".encode("utf-8"))
                 hasher.update(hashlib.sha256(target.read_bytes()).digest())
-        except (PathSafetyError, OSError):
-            hasher.update(f"untracked-unreadable:{rel}\n".encode("utf-8"))
+        except (PathSafetyError, OSError) as exc:
+            raise ReviewError(f"Cannot hash untracked file '{rel}': {exc}") from exc
 
     changed_files = sorted(changed_set)
     dirty = bool(filtered_status_records)
@@ -439,7 +445,7 @@ def capture_baseline(project_dir: Path, *, ref: Optional[str] = None) -> str:
 
 def _effective_review_policy(config: ProjectConfig) -> Dict[str, Any]:
     r = config.review
-    return {
+    policy: Dict[str, Any] = {
         "mode": r.mode,
         "implementer": r.implementer,
         "reviewer": r.reviewer,
@@ -453,6 +459,13 @@ def _effective_review_policy(config: ProjectConfig) -> Dict[str, Any]:
         "require_passing_tests": bool(r.require_passing_tests),
         "fallback": r.fallback,
     }
+    # Include transport & instance ID only when configured for external T3 CLI
+    # (timeout_seconds is intentionally excluded so tuning timeout does not invalidate approvals).
+    if r.mode == "t3code" and r.transport != "legacy-delegate":
+        policy["transport"] = r.transport
+    if r.t3_provider_instance:
+        policy["t3_provider_instance"] = r.t3_provider_instance
+    return policy
 
 
 def _load_verdict_file(project_dir: Path, review_id: str) -> Optional[Dict[str, Any]]:
@@ -470,14 +483,23 @@ def _check_result_key(task_key: str, fingerprint: str) -> str:
     return f"{task_key}:{fingerprint}"
 
 
-def _set_pending_status(project_dir: Path, worktree_id: str, review_id: str, status: str) -> None:
+def _set_pending_fields(project_dir: Path, worktree_id: str, review_id: str, **fields: Any) -> Optional[Dict[str, Any]]:
     with worktree_lock(project_dir, worktree_id):
         state = load_review_state(project_dir)
         pending = state.get("pending_request")
         if isinstance(pending, dict) and pending.get("review_id") == review_id:
-            pending["status"] = status
+            pending.update(fields)
             state["pending_request"] = pending
             save_review_state(project_dir, state)
+            rdir = _review_dir(project_dir, review_id)
+            if rdir.is_dir():
+                atomic_write_text(rdir / "request.json", json.dumps(pending, indent=2) + "\n")
+            return pending
+        return None
+
+
+def _set_pending_status(project_dir: Path, worktree_id: str, review_id: str, status: str) -> None:
+    _set_pending_fields(project_dir, worktree_id, review_id, status=status)
 
 
 def _release_pending_if_matches(project_dir: Path, worktree_id: str, review_id: str) -> None:
@@ -501,6 +523,7 @@ def prepare_review_request(
     host_read_only_enforced: Optional[bool] = None,
     force: bool = False,
     allow_claim_prepared: bool = False,
+    claim_for_dispatch: bool = False,
 ) -> Dict[str, Any]:
     """Prepare and persist a pending review request for the current checkout.
 
@@ -544,18 +567,55 @@ def prepare_review_request(
 
         pending = state.get("pending_request")
         if isinstance(pending, dict) and pending.get("review_id") not in set(state.get("cancelled_review_ids") or []):
+            p_status = str(pending.get("status") or "prepared")
+            is_external_active = p_status in ACTIVE_EXTERNAL_PENDING_STATUSES
+            if is_external_active:
+                if _pending_is_expired(pending) and p_status == "dispatched":
+                    pending["status"] = "unknown_remote"
+                    state["pending_request"] = pending
+                    save_review_state(project_dir, state)
+                if checks_passed is not None:
+                    save_review_state(project_dir, state)
+                return {
+                    "action": "pending_exists",
+                    "status": "UNREVIEWED",
+                    "pending_status": pending.get("status"),
+                    "reviewer_thread_id": pending.get("reviewer_thread_id"),
+                    "reason": (
+                        f"Pending review '{pending['review_id']}' is in state '{pending.get('status')}'; "
+                        "do not start a duplicate review or switch providers while it may still be running. "
+                        "Use `ag-init review reconcile` or `ag-init review cancel`."
+                    ),
+                    "request": pending,
+                }
             if not _pending_is_expired(pending):
-                if (
+                req_criteria = [redact_secrets(a) for a in (acceptance_criteria or [])]
+                pending_snap_d = pending.get("snapshot") or {}
+                claim_matches = (
                     allow_claim_prepared
-                    and pending.get("status") == "prepared"
+                    and p_status == "prepared"
                     and not pending.get("read_only_blocker")
-                    and (pending.get("snapshot") or {}).get("fingerprint") == snap.fingerprint
+                    and pending_snap_d.get("fingerprint") == snap.fingerprint
+                    and pending_snap_d.get("base_ref") == snap.base_ref
+                    and pending.get("task_key") == tkey
                     and pending.get("policy") == effective_policy
-                ):
+                    and (not req_criteria or list(pending.get("acceptance_criteria") or []) == req_criteria)
+                )
+                if claim_matches:
                     if checks_passed is not None:
                         pending["checks_passed"] = bool(checks_passed)
                     if checks_commands:
                         pending["checks_commands"] = [redact_secrets(c) for c in checks_commands]
+                    if claim_for_dispatch:
+                        pending["status"] = "dispatched"
+                        pending["dispatch_attempt_token"] = uuid.uuid4().hex
+                        pending["dispatched_at"] = _now_iso()
+                        pending["dispatch_attempts"] = int(pending.get("dispatch_attempts") or 0) + 1
+                        pending["transport"] = rcfg.transport if rcfg.mode == "t3code" else "native-exec"
+                        pending["t3_thread_title"] = f"ag-init review {pending['review_id']}"
+                        rdir_claim = _review_dir(project_dir, str(pending["review_id"]))
+                        rdir_claim.mkdir(parents=True, exist_ok=True)
+                        atomic_write_text(rdir_claim / "request.json", json.dumps(pending, indent=2) + "\n")
                     state["pending_request"] = pending
                     save_review_state(project_dir, state)
                     return {
@@ -572,13 +632,15 @@ def prepare_review_request(
                 return {
                     "action": "pending_exists",
                     "status": "UNREVIEWED",
+                    "pending_status": p_status,
+                    "reviewer_thread_id": pending.get("reviewer_thread_id"),
                     "reason": (
                         f"Pending review '{pending['review_id']}' is still active; "
                         "do not start a duplicate review or switch providers while it may still be running."
                     ),
                     "request": pending,
                 }
-            # Mark expired pending request as abandoned before allowing a new request
+            # Mark expired pre-dispatch prepared request as abandoned before allowing a new request
             state["pending_request"] = None
 
         latest_id = state.get("latest_review_id")
@@ -671,10 +733,11 @@ def prepare_review_request(
         review_id = f"rev-{ts_slug}-r{round_number}-{uuid.uuid4().hex[:6]}"
         safe_task = redact_secrets(task)
 
+        initial_status = "dispatched" if claim_for_dispatch else "prepared"
         request: Dict[str, Any] = {
             "schema_version": 1,
             "review_id": review_id,
-            "status": "prepared",
+            "status": initial_status,
             "created_at": _now_iso(),
             "task": safe_task,
             "task_key": tkey,
@@ -683,6 +746,9 @@ def prepare_review_request(
             "remaining_rounds_after": max(0, max_total_rounds - round_number),
             "mode": rcfg.mode,
             "route": route,
+            "transport": rcfg.transport if route == "t3code" else "native-exec",
+            "t3_provider_instance": rcfg.t3_provider_instance if route == "t3code" else "",
+            "t3_thread_title": f"ag-init review {review_id}",
             "read_only_required": bool(rcfg.read_only),
             "read_only_blocker": None,
             "model_requested": rcfg.model,
@@ -695,6 +761,10 @@ def prepare_review_request(
             "checks_commands": [redact_secrets(c) for c in (checks_commands or [])],
             "acceptance_criteria": [redact_secrets(a) for a in (acceptance_criteria or [])],
             "prior_findings": _redact_obj(prior_findings),
+            "dispatch_attempt_token": uuid.uuid4().hex if claim_for_dispatch else None,
+            "dispatched_at": _now_iso() if claim_for_dispatch else None,
+            "dispatch_attempts": 1 if claim_for_dispatch else 0,
+            "reviewer_thread_id": None,
         }
 
         rdir = _review_dir(project_dir, review_id)
@@ -724,6 +794,17 @@ def cancel_pending_review(project_dir: Path, *, reason: str = "Cancelled by user
         if not isinstance(pending, dict):
             return {"cancelled": False, "reason": "No pending review request."}
         rid = str(pending.get("review_id") or "")
+        p_status = str(pending.get("status") or "prepared")
+        external_active = p_status in ACTIVE_EXTERNAL_PENDING_STATUSES and pending.get("route") == "t3code"
+        thread_id = pending.get("reviewer_thread_id")
+        cancellation_state = "cancelled_local" if external_active else "cancelled_before_dispatch"
+        remote_stop_confirmed = False
+        warning_msg = (
+            "Invalidated locally; T3 Code CLI has no verified remote stop command. "
+            + (f"Stop thread '{thread_id}' manually in T3 Code before retrying." if thread_id else "Verify no thread is still running in T3 Code before retrying.")
+            if external_active
+            else ""
+        )
         cancelled = list(state.get("cancelled_review_ids") or [])
         if rid and rid not in cancelled:
             cancelled.append(rid)
@@ -736,6 +817,9 @@ def cancel_pending_review(project_dir: Path, *, reason: str = "Cancelled by user
                 "status": "BLOCKED",
                 "verdict": "BLOCKED",
                 "reason": redact_secrets(reason),
+                "cancellation_state": cancellation_state,
+                "remote_stop_confirmed": remote_stop_confirmed,
+                "reviewer_thread_id": thread_id,
                 "round_number": pending.get("round_number"),
                 "fingerprint": (pending.get("snapshot") or {}).get("fingerprint"),
                 "mode": pending.get("mode"),
@@ -745,7 +829,17 @@ def cancel_pending_review(project_dir: Path, *, reason: str = "Cancelled by user
             }
         )
         save_review_state(project_dir, state)
-        return {"cancelled": True, "review_id": rid, "reason": reason}
+        out: Dict[str, Any] = {
+            "cancelled": True,
+            "review_id": rid,
+            "reason": reason,
+            "cancellation_state": cancellation_state,
+            "remote_stop_confirmed": remote_stop_confirmed,
+            "reviewer_thread_id": thread_id,
+        }
+        if warning_msg:
+            out["warning"] = warning_msg
+        return out
 
 
 def _validate_verdict_payload(payload: Any) -> Tuple[Optional[Dict[str, Any]], List[str]]:
@@ -1059,6 +1153,7 @@ def record_review_result(
     checks_passed: Optional[bool] = None,
     route_override: Optional[str] = None,
     trusted_adapter: bool = False,
+    transport_evidence: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Validate, bind, redact, render, persist, and derive status for a reviewer JSON payload.
 
@@ -1084,7 +1179,13 @@ def record_review_result(
             raise ReviewError(f"No pending review request matches '{rid}'.")
         if pending.get("read_only_blocker") or pending.get("status") == "blocked":
             raise ReviewError(f"Review request '{pending.get('review_id')}' is blocked and cannot accept a verdict.")
-        if _pending_is_expired(pending):
+        p_status = str(pending.get("status") or "prepared")
+        if p_status in ACTIVE_EXTERNAL_PENDING_STATUSES and not trusted_adapter:
+            raise ReviewError(
+                f"Cannot import advisory result for active dispatched review '{pending.get('review_id')}' "
+                f"(status='{p_status}'). Use `ag-init review reconcile` or `ag-init review cancel`."
+            )
+        if _pending_is_expired(pending) and p_status not in ACTIVE_EXTERNAL_PENDING_STATUSES:
             state["pending_request"] = None
             save_review_state(project_dir, state)
             raise ReviewError(f"Pending review request '{pending.get('review_id')}' has expired.")
@@ -1092,6 +1193,11 @@ def record_review_result(
             raise ReviewError(f"Review ID mismatch: expected '{expected_review_id}', got '{rid}'.")
         if pending.get("review_id") != rid:
             raise ReviewError(f"Stale/mismatched review_id '{rid}'; pending is '{pending.get('review_id')}'.")
+        if pending.get("reviewer_thread_id") and sanitized.get("reviewer_thread_id") != pending.get("reviewer_thread_id"):
+            raise ReviewError(
+                f"reviewer_thread_id mismatch: pending is '{pending.get('reviewer_thread_id')}', "
+                f"got '{sanitized.get('reviewer_thread_id')}'."
+            )
 
         pending_snap = pending.get("snapshot") or {}
         pending_base = str(pending_snap.get("base_ref") or "UNBORN")
@@ -1196,6 +1302,15 @@ def record_review_result(
             saved_test_paths.append(f"{REVIEW_DIR_NAME}/{rid}/checklist.md")
 
         record = dict(sanitized)
+        evidence_paths = [
+            f"{REVIEW_DIR_NAME}/{rid}/request.json",
+            f"{REVIEW_DIR_NAME}/{rid}/verdict.json",
+            f"{REVIEW_DIR_NAME}/{rid}/review.md",
+            *saved_test_paths,
+        ]
+        redacted_evidence = _redact_obj(transport_evidence) if transport_evidence is not None else None
+        if redacted_evidence is not None:
+            evidence_paths.append(f"{REVIEW_DIR_NAME}/{rid}/transport_evidence.json")
         record.update(
             {
                 "recorded_at": _now_iso(),
@@ -1208,12 +1323,7 @@ def record_review_result(
                 "derived_status": derived_status,
                 "blockers": blockers,
                 "stale": stale,
-                "evidence_paths": [
-                    f"{REVIEW_DIR_NAME}/{rid}/request.json",
-                    f"{REVIEW_DIR_NAME}/{rid}/verdict.json",
-                    f"{REVIEW_DIR_NAME}/{rid}/review.md",
-                    *saved_test_paths,
-                ],
+                "evidence_paths": evidence_paths,
             }
         )
         rendered_md = _render_review_markdown(record)
@@ -1225,6 +1335,8 @@ def record_review_result(
             atomic_write_text(dest, content)
         if checklist_md is not None:
             atomic_write_text(rdir / "checklist.md", checklist_md)
+        if redacted_evidence is not None:
+            atomic_write_text(rdir / "transport_evidence.json", json.dumps(redacted_evidence, indent=2) + "\n")
         atomic_write_text(rdir / "verdict.json", json.dumps(record, indent=2) + "\n")
         atomic_write_text(rdir / "review.md", rendered_md)
 
@@ -1272,7 +1384,8 @@ def resolve_codex_binary() -> Optional[str]:
     return shutil.which("codex")
 
 
-def _build_native_review_prompt(project_dir: Path, request: Dict[str, Any]) -> str:
+def build_review_prompt(project_dir: Path, request: Dict[str, Any]) -> str:
+    """Build the shared review prompt from CODEX_REVIEW.md and untrusted request metadata."""
     brief_path = get_review_template_path("CODEX_REVIEW.md")
     brief = brief_path.read_text(encoding="utf-8") if brief_path.is_file() else ""
     req_json = json.dumps(request, indent=2)
@@ -1285,6 +1398,10 @@ def _build_native_review_prompt(project_dir: Path, request: Dict[str, Any]) -> s
         "```\n"
         "\nReturn ONLY valid JSON matching the provided output schema.\n"
     )
+
+
+def _build_native_review_prompt(project_dir: Path, request: Dict[str, Any]) -> str:
+    return build_review_prompt(project_dir, request)
 
 
 def run_native_codex_review(
@@ -1343,6 +1460,7 @@ def run_native_codex_review(
             timeout=timeout_seconds,
         )
     except subprocess.TimeoutExpired:
+        _set_pending_status(project_dir, wt_id, rid, "unknown_remote")
         return {
             "ok": False,
             "status": "BLOCKED",
@@ -1387,23 +1505,31 @@ def run_native_codex_review(
             "reason": "Structured output from `codex exec` was not a JSON object.",
         }
 
-    # Stamp native execution provenance from actual `codex exec` subprocess metadata
-    # rather than trusting the model's self-reported fields, while preserving any
-    # mismatched `source_mode` so request-binding checks still reject it.
+    # Stamp native execution provenance strictly from observed `codex exec` subprocess headers.
+    # Missing authoritative model or sandbox observations remain unverified (never default to True).
+    # Preserve any mismatched `source_mode` so request-binding checks still reject it.
     header_text = "\n".join(part for part in (proc.stderr, proc.stdout) if part)
     model_match = re.search(r"(?m)^model:\s*([^\r\n]+?)\s*$", header_text)
     sandbox_match = re.search(r"(?m)^sandbox:\s*([^\r\n]+?)\s*$", header_text)
+    model_obs = model_match.group(1).strip() if model_match is not None else None
+    sandbox_obs = sandbox_match.group(1).strip().lower() if sandbox_match is not None else None
     payload.setdefault("source_mode", "native")
-    if model_match is not None or sandbox_match is not None:
-        payload["source_verified"] = True
-    else:
-        payload.setdefault("source_verified", True)
-    if sandbox_match is not None:
-        payload["read_only_enforced"] = sandbox_match.group(1).strip().lower() == "read-only"
-    else:
-        payload.setdefault("read_only_enforced", True)
-    if model_match is not None:
-        payload["model_observed"] = model_match.group(1).strip()
+    payload["source_verified"] = bool(model_obs is not None and sandbox_obs is not None)
+    payload["read_only_enforced"] = bool(sandbox_obs == "read-only")
+    payload["model_observed"] = model_obs if model_obs else "unobserved"
+    transport_evidence = {
+        "transport": "native-exec",
+        "route": route_label,
+        "review_id": rid,
+        "model_requested": request.get("model_requested"),
+        "model_observed": model_obs,
+        "sandbox_observed": sandbox_obs,
+        "source_verified": payload["source_verified"],
+        "read_only_enforced": payload["read_only_enforced"],
+        "source_snapshot": request.get("snapshot"),
+        "returncode": proc.returncode,
+        "recorded_at": _now_iso(),
+    }
 
     try:
         record = record_review_result(
@@ -1414,6 +1540,7 @@ def run_native_codex_review(
             checks_passed=request.get("checks_passed"),
             route_override=route_label,
             trusted_adapter=True,
+            transport_evidence=transport_evidence,
         )
     except ReviewError as exc:
         return {
@@ -1528,19 +1655,37 @@ def derive_review_status(
                 "evidence_paths": [f"{REVIEW_DIR_NAME}/{pending['review_id']}/request.json"],
                 "review_id": pending.get("review_id"),
             }
+        p_status = str(pending.get("status") or "prepared")
+        blocker_msg = f"Review '{pending.get('review_id')}' is pending reviewer output (status: {p_status})."
+        if p_status == "awaiting_input":
+            tid = pending.get("reviewer_thread_id")
+            blocker_msg = (
+                f"Review '{pending.get('review_id')}' is waiting for human input in T3 Code"
+                + (f" (thread '{tid}')" if tid else "")
+                + ". Answer there, then run `ag-init review reconcile`."
+            )
+        elif p_status == "unknown_remote":
+            tid = pending.get("reviewer_thread_id")
+            blocker_msg = (
+                f"Review '{pending.get('review_id')}' has uncertain remote state"
+                + (f" (thread '{tid}')" if tid else "")
+                + ". Run `ag-init review reconcile` or `ag-init review cancel` before retrying."
+            )
         return {
             "status": "UNREVIEWED",
             "exit_code": EXIT_CONFLICT,
             "enabled": True,
             "mode": rcfg.mode,
             "route": pending.get("route"),
+            "pending_status": p_status,
+            "reviewer_thread_id": pending.get("reviewer_thread_id"),
             "model_requested": rcfg.model,
             "model_observed": None,
             "fresh": False,
             "checks_passed": pending.get("checks_passed"),
             "remaining_attempts": remaining,
-            "blocker_summary": f"Review '{pending.get('review_id')}' is pending reviewer output.",
-            "blockers": [f"Review '{pending.get('review_id')}' is pending."],
+            "blocker_summary": blocker_msg,
+            "blockers": [blocker_msg],
             "evidence_paths": [f"{REVIEW_DIR_NAME}/{pending['review_id']}/request.json"],
             "review_id": pending.get("review_id"),
         }

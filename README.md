@@ -48,15 +48,17 @@ ag-init compatibility verify --json
 T3 Code compatibility (`--t3code`), skill profile selection (`--profile`), and automatic review enablement (`ag-init review enable`) operate independently.
 
 - **`--t3code`:** Additively merges a `Doctor` action into root `t3.json` using `https://t3.codes/schema/t3.json`. Adds `Review status` and `Review history` when reviews are enabled. Preserves existing user scripts and reports slug collisions as conflicts instead of overwriting.
-- **`ag-init review enable --mode t3code`:** Writes a managed `AGENTS.md` block and `.agents/skills/ag-t3-review/` (`SKILL.md`, `CODEX_REVIEW.md`, `verdict_schema.json`) for in-thread T3 `delegate_task` handoffs on the shared checkout. Because T3 `delegate_task` narrow runtime modes pause for approval instead of enforcing read-only (and `t3 thread start` lacks a read-only sandbox flag), `read_only: true` blocks in T3 mode unless you explicitly set `review.fallback: native`.
+- **`ag-init review enable --mode t3code`:** Writes a managed `AGENTS.md` block and `.agents/skills/ag-t3-review/` (`SKILL.md`, `CODEX_REVIEW.md`, `verdict_schema.json`). Supports `transport: t3-cli` (direct host CLI dispatch via `t3 thread start|show|configure` on a clean committed checkpoint SHA, requiring `--provider-instance <id>`) and `transport: legacy-delegate` (default on upgrade for advisory manual handoffs without unexpectedly triggering paid CLI calls). Because `t3 v0.1.17` lacks a read-only sandbox flag, `read_only: true` blocks unless you explicitly set `review.fallback: native` or pass `--allow-writable`.
 - **`ag-init review enable --mode native`:** Registers a single `Stop` hook in `.agents/hooks.json` (supporting both Antigravity's named-hook schema and AG Kit's flat `antigravity-hooks.schema.json`) that calls `codex exec -s read-only --ephemeral --output-schema` with bounded timeouts and fixed continuation reasons.
 - **One active trigger:** Switching modes or disabling reviews removes only exact `ag-init`-owned triggers and review actions while leaving user hooks, scripts, instructions, and unrelated skills intact.
-- **Code-derived status:** `APPROVED`, `CHANGES_REQUESTED`, `BLOCKED`, and `UNREVIEWED` are computed from bound local evidence in Git-ignored `.ag-review/`. `review status --json` and `review ci --json` exit `0` only on a fresh, verified `APPROVED` result matching the current repo root, worktree, fingerprint, model, read-only requirement, and test outcome.
+- **Code-derived status & host provenance:** `APPROVED`, `CHANGES_REQUESTED`, `BLOCKED`, and `UNREVIEWED` are computed from bound local evidence in Git-ignored `.ag-review/` (with redacted `transport_evidence.json`). `review status --json` and `review ci --json` exit `0` only on a fresh, verified `APPROVED` result matching the current repo root, worktree, fingerprint, model, host provenance, read-only requirement, and test outcome.
 - **Personal defaults:** Optional `defaults.yaml` under `AG_INIT_CONFIG_DIR`, `%APPDATA%/ag-init`, or `~/.config/ag-init` provides reusable defaults with precedence `CLI > project config > personal defaults > legacy > defaults`.
 
 ```bash
-ag-init review enable --mode t3code
+ag-init review enable --mode t3code --transport t3-cli --provider-instance <id>
 ag-init review enable --mode native
+ag-init review --task "short scope" --base <commit-sha> --tests-passed --json
+ag-init review reconcile --json
 ag-init review prepare --task "short scope" --tests-passed --json
 ag-init review record .ag-review/<review-id>/raw-result.json --json
 ag-init review status --json
@@ -83,7 +85,7 @@ See [docs/t3code-and-review.md](docs/t3code-and-review.md) for the mode comparis
 | `ag-init rules list \| add \| sync` | Manage `AGENTS.md` rules using persisted runtime, language, badges, and profile config |
 | `ag-init measure [--json]` | Report always-loaded bytes, skill counts, duplicates, and labeled token estimates |
 | `ag-init handoff` | Generate a concise session handoff document |
-| `ag-init review [enable\|disable\|prepare\|record\|status\|history\|cancel\|ci\|hook]` | Configure, run, record, inspect, and gate independent code reviews |
+| `ag-init review [enable\|disable\|prepare\|record\|reconcile\|status\|history\|cancel\|ci\|hook]` | Configure, run, reconcile, record, inspect, and gate independent code reviews |
 | `ag-init install` / `ag-init uninstall` / `ag-init update --self` | Manage global `ag-init` installation |
 
 ## Common Options

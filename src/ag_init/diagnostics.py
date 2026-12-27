@@ -633,19 +633,78 @@ def run_doctor(project_dir: Path) -> Dict[str, Any]:
                             fix="Run `ag-init update` so only one review trigger remains active.",
                         )
                     )
-                if cfg.review.read_only and cfg.review.fallback == "disabled":
+                if cfg.review.transport == "t3-cli":
+                    from ag_init.review_adapters.t3_cli import probe_t3_capabilities, resolve_t3_binary
+
+                    t3_bin = resolve_t3_binary()
+                    if not t3_bin:
+                        findings.append(
+                            DoctorFinding(
+                                severity="warning",
+                                code="t3_binary_missing",
+                                message="T3 CLI (`t3`) not found on PATH or AG_INIT_T3_BIN; `t3-cli` reviews cannot run.",
+                                path=CONFIG_REL_PATH,
+                                fix="Install T3 Code CLI or set AG_INIT_T3_BIN.",
+                            )
+                        )
+                    else:
+                        caps = probe_t3_capabilities(t3_bin)
+                        if not caps.has_output_schema or not caps.has_provider or not caps.has_model or not caps.has_json:
+                            findings.append(
+                                DoctorFinding(
+                                    severity="warning",
+                                    code="t3_flags_unsupported",
+                                    message=f"Installed T3 CLI ({caps.version}) is missing required structured review flags.",
+                                    path=CONFIG_REL_PATH,
+                                    fix="Upgrade T3 Code CLI or switch to `review.mode: native`.",
+                                )
+                            )
+                        if cfg.review.read_only and not caps.has_read_only and cfg.review.fallback == "disabled":
+                            findings.append(
+                                DoctorFinding(
+                                    severity="info",
+                                    code="t3_read_only_unverified",
+                                    message=(
+                                        f"T3 CLI ({caps.version}) exposes no enforced read-only sandbox flag; "
+                                        "default `read_only: true` reviews will return BLOCKED."
+                                    ),
+                                    path=CONFIG_REL_PATH,
+                                    fix="Enable `review.fallback: native` or explicitly pass `--allow-writable` (`review.read_only: false`).",
+                                )
+                            )
+                    if not cfg.review.t3_provider_instance:
+                        findings.append(
+                            DoctorFinding(
+                                severity="warning",
+                                code="t3_provider_instance_missing",
+                                message="`review.transport` is `t3-cli` but `review.t3_provider_instance` is empty.",
+                                path=CONFIG_REL_PATH,
+                                fix="Run `ag-init review enable --mode t3code --transport t3-cli --provider-instance <id>`.",
+                            )
+                        )
+                else:
                     findings.append(
                         DoctorFinding(
                             severity="info",
-                            code="t3_read_only_unverified",
-                            message=(
-                                "T3 Code `delegate_task` narrow runtime modes pause for approval rather than "
-                                "enforcing a read-only sandbox; instruction-driven triggers can also be skipped."
-                            ),
+                            code="t3_transport_legacy",
+                            message="T3 review mode uses legacy advisory `delegate_task` + `review record` transport (never auto-dispatches paid CLI calls).",
                             path=CONFIG_REL_PATH,
-                            fix="Enable `review.fallback: native` to run `codex exec -s read-only`, or review limitations explicitly.",
+                            fix="Explicitly opt into `ag-init review enable --mode t3code --transport t3-cli --provider-instance <id>` for external T3 CLI dispatch.",
                         )
                     )
+                    if cfg.review.read_only and cfg.review.fallback == "disabled":
+                        findings.append(
+                            DoctorFinding(
+                                severity="info",
+                                code="t3_read_only_unverified",
+                                message=(
+                                    "T3 Code `delegate_task` narrow runtime modes pause for approval rather than "
+                                    "enforcing a read-only sandbox; instruction-driven triggers can also be skipped."
+                                ),
+                                path=CONFIG_REL_PATH,
+                                fix="Enable `review.fallback: native` to run `codex exec -s read-only`, or review limitations explicitly.",
+                            )
+                        )
             elif cfg.review.mode == "native":
                 if not ag_hooks_has_review:
                     findings.append(
@@ -668,6 +727,19 @@ def run_doctor(project_dir: Path) -> Dict[str, Any]:
                     )
 
             r_status = derive_review_status(root, cfg)
+            if r_status.get("pending_status") in ("awaiting_input", "unknown_remote"):
+                findings.append(
+                    DoctorFinding(
+                        severity="warning",
+                        code="t3_pending_uncertain",
+                        message=(
+                            f"Pending review '{r_status.get('review_id')}' is in state "
+                            f"'{r_status['pending_status']}'."
+                        ),
+                        path=".ag-review/state.json",
+                        fix="Run `ag-init review reconcile --json` or `ag-init review cancel` before retrying.",
+                    )
+                )
             if r_status["status"] != "APPROVED":
                 findings.append(
                     DoctorFinding(

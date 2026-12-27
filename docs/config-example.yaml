@@ -50,6 +50,9 @@ t3code: false
 review:
   enabled: false
   mode: t3code            # t3code | native
+  transport: legacy-delegate  # legacy-delegate (default, safe upgrade) | t3-cli (external T3 CLI dispatch)
+  t3_provider_instance: ""    # required when transport is t3-cli
+  timeout_seconds: 300        # bounded timeout (10-3600); excluded from policy hash
   implementer: antigravity
   reviewer: codex
   model: gpt-6.3-astra

@@ -100,7 +100,8 @@ def provider(monkeypatch):
         calls.append(req)
         result = answer(req)
         Path(args[args.index("-o") + 1]).write_text(json.dumps(result))
-        return subprocess.CompletedProcess(args, 0, "", "")
+        headers = f"model: {req['model_requested']}\nsandbox: read-only\n"
+        return subprocess.CompletedProcess(args, 0, "", headers)
 
     monkeypatch.setattr(rv.subprocess, "run", simulate)
     return calls

@@ -20,3 +20,4 @@ Deliver full Antigravity and Codex compatibility on `ag-init` (working guard hoo
 - Host CLIs present: `node`, `agy`, `codex`, `t3`.
 - Per `AGENTS.md`, deliver phases as sequential focused commits directly on `main` (not separate branches/PRs) unless explicitly requested.
 - External pilot repos (`adm-boundaries`, `pa-watcher`, `journals`) are outside this workspace and will not be touched unless provided and approved.
+- **T3 CLI review adapter (`t3-cli`):** Milestone 1 `src/ag_init/review_adapters/t3_cli.py` adds offline capability probing, clean committed checkpoint enforcement, atomic dispatch claims, stdin prompt delivery, Windows `.cmd` metacharacter guards, host-envelope provenance verification, `review reconcile`, and `legacy-delegate` upgrade default. Verified offline against fake `t3` launchers; live `t3 v0.1.17` JSON output keys have not been live-probed (no paid/live model call launched).

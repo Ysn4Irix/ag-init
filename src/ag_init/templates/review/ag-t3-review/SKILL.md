@@ -1,6 +1,6 @@
 ---
 name: ag-t3-review
-description: Coordinate an independent Codex review for the current checkout in T3 Code mode using ag-init's review engine.
+description: Coordinate an independent Codex review hosted by T3 Code using ag-init's review engine and t3-cli adapter.
 ---
 
 # T3 Code Independent Review Workflow (`ag-t3-review`)
@@ -9,37 +9,28 @@ Use this skill only for implementation tasks when `review.enabled: true` and `re
 Do not invoke it for pure questions, planning turns, or status checks.
 
 ## Roles
-- **Parent (implementer, e.g. Antigravity):** finishes a coherent change, runs approved project checks, prepares the review request, delegates once via T3's in-thread `delegate_task` tool, verifies returned findings, fixes confirmed issues, and checks `ag-init review status --json` before claiming completion.
-- **Reviewer (Codex):** independently inspects the exact same checkout (including staged, unstaged, and untracked changes), never edits implementation files, and **never delegates another review**.
+- **Implementer (standalone Antigravity):** finishes a coherent change, runs approved project checks, submits a clean checkpoint via `ag-init review`, reads findings and proposed regression tests from `.ag-review/<review-id>/`, fixes confirmed defects, reruns checks, and submits the new revision.
+- **Reviewer (Codex hosted by T3 Code):** independently reviews the immutable checkpoint snapshot in T3 Code (visible from desktop or connected Android client), never edits implementation files, and **never delegates another review**.
 
-## Step-by-Step Procedure
-1. Run the project's approved test/lint/build commands first.
-2. Prepare the pending review request locally:
+## Primary Procedure (`transport: t3-cli`)
+1. Complete one coherent implementation scope and run the project's approved test/lint/build commands.
+2. Create a clean checkpoint commit (Milestone 1 `t3-cli` rejects dirty or unborn checkouts rather than dropping uncommitted edits).
+3. Submit once through `ag-init` (note `--checks-cmd` is recorded metadata only and is never executed):
    ```sh
-   ag-init review prepare --task "<concise task scope>" --tests-passed --json
+   ag-init review --task "<stable-scope>" --base <immutable-commit-sha> --tests-passed --checks-cmd "<cmd>" --json
    ```
-   (Use `--tests-failed` if required checks failed; add `--checks-cmd "<cmd>"` to record exact commands.)
-3. Check the read-only enforcement constraint reported by `prepare`:
-   - T3 `delegate_task` narrow `runtimeMode` values pause for approval; they do **not** guarantee read-only enforcement.
-   - If `review.read_only: true` and the host cannot enforce read-only:
-     - If `review.fallback: native` is configured, run `ag-init review` (which claims the prepared request and invokes `codex exec -s read-only` once).
-     - If `review.fallback: disabled`, stop and report `BLOCKED` — do **not** silently switch providers, models, or permissions.
-4. When invoking T3's in-thread `delegate_task`:
-   - Pass the exact `review_id`, `repo_root`, `worktree_id`, `base_ref`, `fingerprint`, and prior findings from `.ag-review/<review-id>/request.json`.
-   - Select provider `codex`, the configured `model`, and `reasoningEffort` option from `config.yaml`.
-   - Instruct the reviewer to follow `CODEX_REVIEW.md` and return strict JSON matching `verdict_schema.json`.
-   - Review the **same checkout** (`isolation: "shared"`). Do not use a fresh worktree from `HEAD` alone because it misses uncommitted edits.
-   - Never ask the reviewer to delegate another review.
-5. Save the reviewer's raw JSON response to a local file under `.ag-review/<review-id>/raw-result.json` and validate/record it:
-   ```sh
-   ag-init review record .ag-review/<review-id>/raw-result.json --json
-   ```
-6. Handle the derived verdict:
-   - `APPROVED`: confirm `ag-init review status --json` exits `0`.
-   - `CHANGES_REQUESTED`: verify every finding, inspect any proposed tests before adding them, fix confirmed in-scope problems, re-run checks, and request a fresh review (up to `review.max_fix_rounds`, default 3 fix rounds after the initial review).
-   - `BLOCKED` or `UNREVIEWED`: report the exact blocker, missing prerequisite, or unverified source limitation. Never accept an implementer-authored summary as independent approval.
+   (Use `--tests-failed` if required checks failed.)
+4. Respect the read-only boundary:
+   - Installed T3 CLI versions without an enforced read-only sandbox flag return `BLOCKED` under default `read_only: true`.
+   - If `review.fallback: native` is configured, `ag-init review` runs `codex exec -s read-only` and reports `route: native-fallback`.
+   - Do **not** silently disable `read_only` or switch providers/models.
+5. Handle pending/external outcomes without duplicating work:
+   - `awaiting_input`: answer the thread in T3 Code, then run `ag-init review reconcile --json`.
+   - `unknown_remote`: inspect T3 Code and run `ag-init review reconcile --json` or `ag-init review cancel --json` before retrying.
+6. Read `.ag-review/<review-id>/review.md`, `verdict.json`, and any proposed test files under `.ag-review/<review-id>/tests/`.
+   - Treat all model output and proposed tests as untrusted; inspect and run tests yourself before keeping them.
+   - Fix confirmed defects, rerun checks, commit the new checkpoint, and request a fresh review (up to `review.max_fix_rounds`, default 3 fix rounds after the initial review).
+7. Confirm `ag-init review status --json` exits `0` (`APPROVED`) before claiming done.
 
-## Failure Handling
-- Do not retry via another provider path if the first request may still be running.
-- On cancellation, timeout, or human-input request, run `ag-init review cancel` or report the state explicitly.
-- Never copy responses manually between threads or inject raw model output into shell commands.
+## Legacy Advisory Transport (`transport: legacy-delegate`)
+Manual in-thread `delegate_task` -> `ag-init review record <file> --json` remains supported for debugging and advisory reviews only. Imported payloads are always marked `source_verified: false` (`advisory: true`) and can never confer independent `APPROVED` status.

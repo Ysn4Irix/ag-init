@@ -66,16 +66,32 @@ def render_t3_review_block(config: ProjectConfig) -> Tuple[str, str, str]:
         if rcfg.fallback == "native"
         else "If read-only host enforcement is unavailable, stop and report `BLOCKED` (never silently switch provider, model, or permissions)."
     )
+    if rcfg.transport == "t3-cli":
+        how_to_run = (
+            f"Load `{T3_REVIEW_SKILL_REL}`, finish a clean checkpoint commit, and run "
+            '`ag-init review --task "<scope>" --base <commit-sha> --tests-passed --json` once '
+            f"(provider instance: `{rcfg.t3_provider_instance or '<unset>'}`). "
+            "Read `.ag-review/<review-id>/review.md` and proposed test files without copy/paste. "
+            "If `awaiting_input` or `unknown_remote`, answer/check in T3 Code and run `ag-init review reconcile` instead of starting a duplicate review."
+        )
+        boundary_note = f"T3 CLI currently exposes no enforced read-only sandbox flag. {fallback_note}"
+    else:
+        how_to_run = (
+            f"Load `{T3_REVIEW_SKILL_REL}` (legacy advisory transport; `review record` cannot approve). "
+            "To enable external T3 CLI dispatch from standalone Antigravity, run "
+            "`ag-init review enable --mode t3code --transport t3-cli --provider-instance <id>`."
+        )
+        boundary_note = f"T3 `delegate_task` narrow runtime modes pause for approval rather than enforcing read-only. {fallback_note}"
     body = "\n".join(
         [
             T3_REVIEW_START,
             "## T3 Code Independent Review",
             "",
-            f"- **Mode:** `t3code` (implementer: `{rcfg.implementer}`, reviewer: `{rcfg.reviewer}`, model: `{rcfg.model}`, effort: `{rcfg.reasoning_effort}`)",
-            f"- **Policy:** read-only `{str(rcfg.read_only).lower()}`, max fix rounds `{rcfg.max_fix_rounds}`, fallback `{rcfg.fallback}`",
+            f"- **Mode / Transport:** `t3code` / `{rcfg.transport}` (implementer: `{rcfg.implementer}`, reviewer: `{rcfg.reviewer}`, model: `{rcfg.model}`, effort: `{rcfg.reasoning_effort}`)",
+            f"- **Policy:** read-only `{str(rcfg.read_only).lower()}`, max fix rounds `{rcfg.max_fix_rounds}`, fallback `{rcfg.fallback}`, timeout `{rcfg.timeout_seconds}s`",
             "- **When to trigger:** After finishing a coherent implementation change and running approved checks (skip planning, status checks, and unchanged code).",
-            f"- **How to run:** Load `{T3_REVIEW_SKILL_REL}`, run `ag-init review prepare --task \"<scope>\" --tests-passed --json`, delegate once in-thread with T3 `delegate_task` on the shared checkout (`isolation: \"shared\"`), save the raw JSON response, and run `ag-init review record <file> --json`.",
-            f"- **Read-only boundary:** T3 `delegate_task` narrow runtime modes pause for approval rather than enforcing read-only. {fallback_note}",
+            f"- **How to run:** {how_to_run}",
+            f"- **Read-only boundary:** {boundary_note}",
             "- **Completion check:** Confirm `ag-init review status --json` exits `0` (`APPROVED`) before claiming done. Never instruct the reviewer to delegate another review.",
             T3_REVIEW_END,
         ]

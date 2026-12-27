@@ -916,15 +916,22 @@ def review_run(
     ctx: typer.Context,
     path: Path = typer.Option(Path("."), "--path", "-p", help="Target project directory", file_okay=False, dir_okay=True),
     task: str = typer.Option("implementation", "--task", help="Concise scope label for this review"),
-    base: Optional[str] = typer.Option(None, "--base", help="Explicit Git base ref/commit"),
+    base: Optional[str] = typer.Option(None, "--base", help="Explicit Git base ref/commit (pinned to resolved SHA)"),
     tests_passed: Optional[bool] = typer.Option(None, "--tests-passed/--tests-failed", help="Record verified check outcome"),
-    checks_cmd: Optional[List[str]] = typer.Option(None, "--checks-cmd", help="Command executed for verification (repeatable)"),
+    checks_cmd: Optional[List[str]] = typer.Option(None, "--checks-cmd", help="Command executed for verification (metadata only; never executed)"),
+    acceptance: Optional[List[str]] = typer.Option(None, "--acceptance", help="Acceptance criterion (repeatable)"),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
-    """Prepare or run an independent review using the configured mode/fallback."""
+    """Prepare or run an independent review using the configured mode/transport/fallback."""
     if ctx.invoked_subcommand is not None:
         return
-    from ag_init.review import ReviewError, derive_review_status, prepare_review_request, run_native_codex_review
+    from ag_init.review import (
+        ReviewError,
+        derive_review_status,
+        prepare_review_request,
+        run_native_codex_review,
+    )
+    from ag_init.review_adapters.t3_cli import preflight_t3_review, run_t3_codex_review
 
     target_dir = path.resolve()
     try:
@@ -941,6 +948,31 @@ def review_run(
             console.print(f"[yellow]{out['reason']}[/yellow]")
         raise typer.Exit(code=EXIT_CONFLICT)
 
+    t3_host_ro: Optional[bool] = None
+    if config.review.mode == "t3code" and config.review.transport == "t3-cli":
+        try:
+            pre = preflight_t3_review(target_dir, config, base_ref=base)
+        except ReviewError as exc:
+            console.print(f"[bold red]Review error:[/bold red] {exc}")
+            raise typer.Exit(code=EXIT_VALIDATION)
+        if not pre["ok"]:
+            if as_json:
+                print(json.dumps({"action": "blocked", **pre}, indent=2))
+            else:
+                console.print(f"[bold]{pre['status']}[/bold]: {pre['reason']}")
+            raise typer.Exit(code=EXIT_CONFLICT)
+        caps = pre.get("capabilities") or {}
+        if pre["route"] == "t3code" and caps.get("has_read_only"):
+            t3_host_ro = True
+        elif pre["route"] == "native-fallback":
+            t3_host_ro = False
+
+    will_dispatch = (
+        config.review.mode == "native"
+        or (config.review.mode == "t3code" and config.review.transport == "t3-cli")
+        or (config.review.mode == "t3code" and config.review.read_only and config.review.fallback == "native")
+    )
+
     try:
         prep = prepare_review_request(
             target_dir,
@@ -949,23 +981,43 @@ def review_run(
             base_ref=base,
             checks_passed=tests_passed,
             checks_commands=checks_cmd,
+            acceptance_criteria=acceptance,
+            host_read_only_enforced=t3_host_ro,
             allow_claim_prepared=True,
+            claim_for_dispatch=will_dispatch,
         )
     except ReviewError as exc:
         console.print(f"[bold red]Review error:[/bold red] {exc}")
         raise typer.Exit(code=EXIT_VALIDATION)
 
-    if prep["action"] == "prepared" and prep["request"]["route"] in ("native", "native-fallback"):
-        res = run_native_codex_review(target_dir, config, prep["request"], route_label=prep["request"]["route"])
-        status_info = derive_review_status(target_dir, config, base_ref=base)
-        out = {"action": "completed" if res.get("ok") else "failed", "result": res, "status_info": status_info}
-        if as_json:
-            print(json.dumps(out, indent=2))
-        else:
-            console.print(f"[bold]Review status:[/bold] {status_info['status']}")
-            if status_info.get("blocker_summary"):
-                console.print(f"  {status_info['blocker_summary']}")
-        raise typer.Exit(code=status_info["exit_code"])
+    if prep["action"] == "prepared":
+        route = prep["request"]["route"]
+        if route in ("native", "native-fallback"):
+            res = run_native_codex_review(target_dir, config, prep["request"], route_label=route)
+            status_info = derive_review_status(target_dir, config, base_ref=base)
+            out = {"action": "completed" if res.get("ok") else "failed", "result": res, "status_info": status_info}
+            if as_json:
+                print(json.dumps(out, indent=2))
+            else:
+                console.print(f"[bold]Review status:[/bold] {status_info['status']}")
+                if status_info.get("blocker_summary"):
+                    console.print(f"  {status_info['blocker_summary']}")
+            raise typer.Exit(code=status_info["exit_code"])
+        if route == "t3code" and config.review.transport == "t3-cli":
+            res = run_t3_codex_review(target_dir, config, prep["request"])
+            status_info = derive_review_status(target_dir, config, base_ref=base)
+            out = {"action": "completed" if res.get("ok") else "failed", "result": res, "status_info": status_info}
+            if as_json:
+                print(json.dumps(out, indent=2))
+            else:
+                console.print(f"[bold]Review status:[/bold] {status_info['status']}")
+                if res.get("reviewer_thread_id"):
+                    console.print(f"  T3 thread: {res['reviewer_thread_id']}")
+                if status_info.get("blocker_summary"):
+                    console.print(f"  {status_info['blocker_summary']}")
+                elif res.get("reason"):
+                    console.print(f"  {res['reason']}")
+            raise typer.Exit(code=status_info["exit_code"])
 
     if as_json:
         print(json.dumps(prep, indent=2))
@@ -981,26 +1033,35 @@ def review_run(
 def review_enable(
     path: Path = typer.Option(Path("."), "--path", "-p", file_okay=False, dir_okay=True),
     mode: str = typer.Option("t3code", "--mode", help="Review mode: 't3code' or 'native'"),
+    transport: Optional[str] = typer.Option(None, "--transport", help="T3 transport: 't3-cli' or 'legacy-delegate'"),
+    provider_instance: Optional[str] = typer.Option(None, "--provider-instance", help="Configured T3 provider instance ID"),
     model: Optional[str] = typer.Option(None, "--model", help="Reviewer model slug"),
     effort: Optional[str] = typer.Option(None, "--effort", help="Reasoning effort level"),
     fallback: Optional[str] = typer.Option(None, "--fallback", help="Fallback policy: 'disabled' or 'native'"),
     max_fix_rounds: Optional[int] = typer.Option(None, "--max-fix-rounds", help="Maximum fix-and-review rounds (default: 3)"),
     read_only: Optional[bool] = typer.Option(None, "--read-only/--allow-writable", help="Require enforced read-only review"),
+    timeout_seconds: Optional[int] = typer.Option(None, "--timeout-seconds", help="Bounded reviewer timeout in seconds (10-3600)"),
     skip_upstream: bool = typer.Option(True, "--skip-upstream/--no-skip-upstream"),
     dry_run: bool = typer.Option(False, "--dry-run"),
 ) -> None:
     """Enable opt-in independent code reviews in `t3code` or `native` mode."""
     target_dir = path.resolve()
+    effective_transport = transport
+    if effective_transport is None and provider_instance and mode.strip().lower() == "t3code":
+        effective_transport = "t3-cli"
     try:
         config, _ = resolve_effective_config(
             target_dir,
             review_enabled=True,
             review_mode=mode,
+            review_transport=effective_transport,
+            review_t3_provider_instance=provider_instance,
             review_model=model,
             review_reasoning_effort=effort,
             review_fallback=fallback,
             review_max_fix_rounds=max_fix_rounds,
             review_read_only=read_only,
+            review_timeout_seconds=timeout_seconds,
         )
         res = execute_workspace_operation(
             target_dir,
@@ -1198,6 +1259,36 @@ def review_cancel(
         print(json.dumps(out, indent=2))
     else:
         console.print(out["reason"])
+        if out.get("warning"):
+            console.print(f"[yellow][!] {out['warning']}[/yellow]")
+
+
+@review_app.command("reconcile")
+def review_reconcile(
+    path: Path = typer.Option(Path("."), "--path", "-p", file_okay=False, dir_okay=True),
+    base: Optional[str] = typer.Option(None, "--base"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Inspect and reconcile a pending external T3 Code review thread without starting a new review."""
+    from ag_init.review import ReviewError, derive_review_status
+    from ag_init.review_adapters.t3_cli import reconcile_t3_review
+
+    target_dir = path.resolve()
+    try:
+        config, _ = resolve_effective_config(target_dir)
+        out = reconcile_t3_review(target_dir, config)
+    except (ConfigError, PathSafetyError, ReviewError) as exc:
+        console.print(f"[bold red]Review error:[/bold red] {exc}")
+        raise typer.Exit(code=EXIT_VALIDATION)
+
+    status_info = derive_review_status(target_dir, config, base_ref=base)
+    payload = {**out, "status_info": status_info}
+    if as_json:
+        print(json.dumps(payload, indent=2))
+    else:
+        console.print(f"[bold]{status_info['status']}[/bold]: {out.get('reason') or status_info.get('blocker_summary') or ''}")
+    if status_info["exit_code"] != EXIT_OK:
+        raise typer.Exit(code=status_info["exit_code"])
 
 
 @review_app.command("ci")
