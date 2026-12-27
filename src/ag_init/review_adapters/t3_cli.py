@@ -568,25 +568,34 @@ def _extract_host_metadata(
     )
     model_obs = _resolve_consistent("model", ("model", "modelSlug", "model_slug"))
     worktree_obs = _resolve_consistent("worktree", ("worktree", "worktreePath", "worktree_path", "cwd"))
-    # `status` progresses over time (e.g. start="running" -> show="completed"), so take the latest state
-    # from show > start > configure rather than treating a normal transition as an identity conflict.
+    # `status` may progress across envelopes (start="running" -> show="completed"),
+    # but mutually contradictory status aliases WITHIN the same envelope fail closed (P1).
     status_obs: Optional[str] = None
-    for env in (show_data, start_data, cfg_data):
+    for env_label, env in (("show", show_data), ("start", start_data), ("configure", cfg_data)):
         if not isinstance(env, dict):
             continue
+        env_statuses: List[Tuple[str, str]] = []
         for sk in ("status", "state", "runStatus", "run_status"):
             sv = env.get(sk)
             if sv is not None and str(sv).strip():
-                status_obs = str(sv).strip().lower()
-                break
-        if status_obs is None and isinstance(env.get("thread"), dict):
+                env_statuses.append((sk, str(sv).strip().lower()))
+        if isinstance(env.get("thread"), dict):
             for sk in ("status", "state", "runStatus", "run_status"):
                 sv = env["thread"].get(sk)
                 if sv is not None and str(sv).strip():
-                    status_obs = str(sv).strip().lower()
-                    break
-        if status_obs is not None:
+                    env_statuses.append((f"thread.{sk}", str(sv).strip().lower()))
+        if not env_statuses:
+            continue
+        distinct_st = {val for _, val in env_statuses}
+        if len(distinct_st) > 1:
+            conflicts.append(
+                f"Conflicting host status aliases in {env_label}: "
+                + ", ".join(f"{k}={v!r}" for k, v in env_statuses)
+            )
+            status_obs = None
             break
+        status_obs = env_statuses[0][1]
+        break
 
     output_candidates: List[Dict[str, Any]] = []
     for _label, env in named_sources:
@@ -865,6 +874,28 @@ def run_t3_codex_review(
     rcfg = config.review
     effective_timeout = float(timeout_seconds if timeout_seconds is not None else rcfg.timeout_seconds)
     base_dir = resolve_t3_base_dir()
+    claim_token = request.get("dispatch_attempt_token")
+
+    # Non-mutating claim & consumption check BEFORE any preflight or binary checks (P4)
+    # so replaying an already-consumed request can never clear an active remote reservation.
+    try:
+        pre_state = load_review_state(project_dir)
+    except ReviewError as exc:
+        return {"ok": False, "status": "BLOCKED", "reason": str(exc)}
+    pre_pending = pre_state.get("pending_request")
+    pre_consumed = set(pre_state.get("consumed_dispatch_tokens") or [])
+    if rid in set(pre_state.get("cancelled_review_ids") or []):
+        return {"ok": False, "status": "BLOCKED", "reason": f"Review '{rid}' was cancelled before launch."}
+    if not isinstance(pre_pending, dict) or pre_pending.get("review_id") != rid:
+        return {"ok": False, "status": "BLOCKED", "reason": f"Review '{rid}' has no active dispatch claim."}
+    if pre_pending.get("launch_consumed") or (claim_token and str(claim_token) in pre_consumed):
+        return {
+            "ok": False,
+            "status": "BLOCKED",
+            "reason": f"Review '{rid}' dispatch claim was already consumed; refusing replay.",
+        }
+    if not claim_token or pre_pending.get("dispatch_attempt_token") != claim_token:
+        return {"ok": False, "status": "BLOCKED", "reason": f"Review '{rid}' claim token mismatch."}
 
     pre = preflight_t3_review(
         project_dir,
@@ -872,7 +903,7 @@ def run_t3_codex_review(
         base_ref=(request.get("snapshot") or {}).get("base_ref"),
     )
     if not pre["ok"] or pre["route"] != "t3code":
-        _release_pending_if_matches(project_dir, wt_id, rid)
+        _release_pending_if_matches(project_dir, wt_id, rid, expected_token=str(claim_token))
         return {
             "ok": False,
             "status": pre["status"],
@@ -882,7 +913,7 @@ def run_t3_codex_review(
 
     t3_bin = resolve_t3_binary()
     if not t3_bin:
-        _release_pending_if_matches(project_dir, wt_id, rid)
+        _release_pending_if_matches(project_dir, wt_id, rid, expected_token=str(claim_token))
         return {"ok": False, "status": "BLOCKED", "reason": "T3 Code CLI (`t3`) not found."}
 
     caps = probe_t3_capabilities(t3_bin)
@@ -905,7 +936,7 @@ def run_t3_codex_review(
         if caps.has_worktree and head_commit:
             _validate_cli_arg("worktree", head_commit, cmd_shim=shim)
     except ReviewError as exc:
-        _release_pending_if_matches(project_dir, wt_id, rid)
+        _release_pending_if_matches(project_dir, wt_id, rid, expected_token=str(claim_token))
         return {"ok": False, "status": "BLOCKED", "reason": str(exc)}
 
     use_start_poll = caps.has_show
@@ -923,7 +954,7 @@ def run_t3_codex_review(
         elif caps.has_sandbox_flag:
             cmd.extend(["--sandbox", "read-only"])
         else:
-            _release_pending_if_matches(project_dir, wt_id, rid)
+            _release_pending_if_matches(project_dir, wt_id, rid, expected_token=str(claim_token))
             return {
                 "ok": False,
                 "status": "BLOCKED",
@@ -966,6 +997,10 @@ def run_t3_codex_review(
         cur_state["pending_request"] = cur_pending
         cur_state["consumed_dispatch_tokens"] = sorted(consumed_tokens | {str(claim_token)})
         cur_state["dispatch_attempts_total"] = int(cur_state.get("dispatch_attempts_total") or 0) + 1
+        d_by_task = dict(cur_state.get("dispatch_attempts_by_task") or {})
+        cur_tkey = str(cur_pending.get("task_key") or "default")
+        d_by_task[cur_tkey] = int(d_by_task.get(cur_tkey, 0)) + 1
+        cur_state["dispatch_attempts_by_task"] = d_by_task
         save_review_state(project_dir, cur_state)
         rdir_pre = _review_dir(project_dir, rid)
         if rdir_pre.is_dir():
@@ -1265,21 +1300,31 @@ def reconcile_t3_review(project_dir: Path, config: ProjectConfig) -> Dict[str, A
             "reviewer_thread_id": thread_id,
             "reason": f"T3 thread '{thread_id}' is waiting for human input in T3 Code.",
         }
-    if term in ("failed", "cancelled"):
+    is_locally_cancelled = (
+        str(pending.get("status") or "") == "cancelled_local"
+        or rid in set(state.get("cancelled_review_ids") or [])
+    )
+    if term in ("failed", "cancelled") or (term == "completed" and is_locally_cancelled):
+        # Release reservation on verified terminal state without accepting a cancelled verdict (P6).
         with worktree_lock(root, wt_id or compute_workspace_snapshot(root).worktree_id):
             cur_state = load_review_state(root)
             cur_pending = cur_state.get("pending_request")
             if isinstance(cur_pending, dict) and cur_pending.get("review_id") == rid:
                 cur_state["pending_request"] = None
+                cancelled_verdict_ignored = term == "completed" and is_locally_cancelled
                 cur_state.setdefault("history", []).append(
                     {
                         "review_id": rid,
                         "timestamp": _now_iso(),
                         "status": "BLOCKED",
                         "verdict": "BLOCKED",
-                        "reason": f"T3 thread '{thread_id}' terminated remotely with state '{term}'.",
-                        "cancellation_state": "cancelled_confirmed" if term == "cancelled" else None,
-                        "remote_stop_confirmed": term == "cancelled",
+                        "reason": (
+                            f"Locally cancelled T3 thread '{thread_id}' completed remotely; verdict discarded and reservation released."
+                            if cancelled_verdict_ignored
+                            else f"T3 thread '{thread_id}' terminated remotely with state '{term}'."
+                        ),
+                        "cancellation_state": "cancelled_confirmed" if (term == "cancelled" or is_locally_cancelled) else None,
+                        "remote_stop_confirmed": term == "cancelled" or is_locally_cancelled,
                         "reviewer_thread_id": thread_id,
                         "round_number": cur_pending.get("round_number"),
                         "fingerprint": (cur_pending.get("snapshot") or {}).get("fingerprint"),
@@ -1291,11 +1336,15 @@ def reconcile_t3_review(project_dir: Path, config: ProjectConfig) -> Dict[str, A
                 )
                 save_review_state(root, cur_state)
         return {
-            "action": term,
+            "action": "cancelled" if (term == "cancelled" or is_locally_cancelled) else term,
             "status": "BLOCKED",
             "review_id": rid,
             "reviewer_thread_id": thread_id,
-            "reason": f"T3 thread '{thread_id}' terminated with state '{term}'. Pending request cleared.",
+            "reason": (
+                f"Locally cancelled T3 thread '{thread_id}' finished remotely; verdict rejected and reservation released."
+                if (term == "completed" and is_locally_cancelled)
+                else f"T3 thread '{thread_id}' terminated with state '{term}'. Pending request cleared."
+            ),
         }
 
     cfg_data: Optional[Dict[str, Any]] = None

@@ -722,11 +722,26 @@ def execute_workspace_operation(
                     for p in sorted((root / ".codex" / "agents").glob("*.toml")):
                         all_wrappers.add(p.relative_to(root).as_posix())
                 # Protect user-authored references outside the managed <!-- antislop:start/end --> block
-                # in root/runtime instructions, rules, workflows, and agent specs (N10).
+                # in root AND nested AGENTS.md/GEMINI.md, plus rules, workflows, and agent specs (N10/P8).
+                import os
+
                 external_texts: Dict[str, str] = {}
-                for inst_rel in ("AGENTS.md", "GEMINI.md"):
-                    inst_p = root / inst_rel
-                    if inst_p.is_file():
+                skip_walk_dirs = {
+                    ".git", "node_modules", ".venv", "venv", "dist", "build",
+                    "__pycache__", ".pytest_cache", ".ag-init-backups", ".ag-kit-backups", ".ag-review",
+                }
+                for dirpath, dirnames, filenames in os.walk(root):
+                    dirnames[:] = sorted(
+                        d for d in dirnames
+                        if d not in skip_walk_dirs and not (Path(dirpath) / d).is_symlink()
+                    )
+                    for fname in filenames:
+                        if fname not in ("AGENTS.md", "GEMINI.md"):
+                            continue
+                        inst_p = Path(dirpath) / fname
+                        if inst_p.is_symlink() or not inst_p.is_file():
+                            continue
+                        inst_rel = inst_p.relative_to(root).as_posix()
                         try:
                             raw_inst = inst_p.read_text(encoding="utf-8", errors="replace")
                             if inst_rel == "AGENTS.md":

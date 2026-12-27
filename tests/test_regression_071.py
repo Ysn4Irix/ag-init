@@ -100,10 +100,11 @@ def provider(monkeypatch):
         calls.append(req)
         result = answer(req)
         Path(args[args.index("-o") + 1]).write_text(json.dumps(result))
+        workdir = args[args.index("-C") + 1]
         headers = (
             "OpenAI Codex v0.180.0\n"
             "--------\n"
-            "workdir: .\n"
+            f"workdir: {workdir}\n"
             f"model: {req['model_requested']}\n"
             "provider: openai\n"
             "sandbox: read-only\n"

@@ -117,6 +117,7 @@ args = sys.argv[1:]
 prompt = sys.stdin.read()
 out_path = args[args.index("-o") + 1]
 model = args[args.index("-m") + 1]
+workdir = args[args.index("-C") + 1]
 m = re.search(r"```json\\s*({{.*?}})\\s*```", prompt, re.DOTALL)
 req = json.loads(m.group(1))
 snap = req["snapshot"]
@@ -125,11 +126,11 @@ if mode == "fail":
     sys.stderr.write("simulated codex error\\n")
     sys.exit(1)
 if mode == "malformed":
-    sys.stderr.write(f"OpenAI Codex v0.180.0\\n--------\\nworkdir: .\\nmodel: {{model}}\\nprovider: openai\\nsandbox: read-only\\nsession id: fake-1\\n--------\\n")
+    sys.stderr.write(f"OpenAI Codex v0.180.0\\n--------\\nworkdir: {{workdir}}\\nmodel: {{model}}\\nprovider: openai\\nsandbox: read-only\\nsession id: fake-1\\n--------\\n")
     open(out_path, "w", encoding="utf-8").write("{{not-json")
     sys.exit(0)
 if mode != "no_headers":
-    sys.stderr.write(f"OpenAI Codex v0.180.0\\n--------\\nworkdir: .\\nmodel: {{model}}\\nprovider: openai\\nsandbox: read-only\\nsession id: fake-1\\n--------\\n")
+    sys.stderr.write(f"OpenAI Codex v0.180.0\\n--------\\nworkdir: {{workdir}}\\nmodel: {{model}}\\nprovider: openai\\nsandbox: read-only\\nsession id: fake-1\\n--------\\n")
 if mode == "changes":
     payload = {{
         "review_id": req["review_id"],

@@ -388,6 +388,7 @@ def _default_state() -> Dict[str, Any]:
         "check_results_meta": {},
         "check_seq": 0,
         "dispatch_attempts_total": 0,
+        "dispatch_attempts_by_task": {},
         "consumed_dispatch_tokens": [],
         "pending_request": None,
         "latest_review_id": None,
@@ -508,13 +509,29 @@ def _set_pending_status(project_dir: Path, worktree_id: str, review_id: str, sta
     _set_pending_fields(project_dir, worktree_id, review_id, status=status)
 
 
-def _release_pending_if_matches(project_dir: Path, worktree_id: str, review_id: str) -> None:
+def _release_pending_if_matches(
+    project_dir: Path,
+    worktree_id: str,
+    review_id: str,
+    *,
+    expected_token: Optional[str] = None,
+) -> bool:
+    """Release an unconsumed pending request conditionally (never erases consumed launches, P4)."""
     with worktree_lock(project_dir, worktree_id):
         state = load_review_state(project_dir)
         pending = state.get("pending_request")
-        if isinstance(pending, dict) and pending.get("review_id") == review_id:
-            state["pending_request"] = None
-            save_review_state(project_dir, state)
+        if not isinstance(pending, dict) or pending.get("review_id") != review_id:
+            return False
+        if pending.get("launch_consumed"):
+            return False
+        token = pending.get("dispatch_attempt_token")
+        if expected_token is not None and token != expected_token:
+            return False
+        if token and token in set(state.get("consumed_dispatch_tokens") or []):
+            return False
+        state["pending_request"] = None
+        save_review_state(project_dir, state)
+        return True
 
 
 def prepare_review_request(
@@ -673,11 +690,12 @@ def prepare_review_request(
         latest_id = state.get("latest_review_id")
         latest_verdict = _load_verdict_file(project_dir, latest_id) if latest_id else None
 
-        # Skip unchanged code when already freshly reviewed for the same task/branch/fingerprint/policy
+        # Skip unchanged code ONLY when a fresh, current-provenance reusable verdict exists (P7).
         if (
             not force
             and rcfg.skip_unchanged_code
             and latest_verdict is not None
+            and int(latest_verdict.get("provenance_version") or 0) >= PROVENANCE_VERSION
             and latest_verdict.get("fingerprint") == snap.fingerprint
             and latest_verdict.get("worktree_id") == snap.worktree_id
             and latest_verdict.get("branch") == snap.branch
@@ -701,6 +719,8 @@ def prepare_review_request(
 
         rounds_by_task = dict(state.get("rounds_by_task") or {})
         completed_for_task = int(rounds_by_task.get(tkey, 0))
+        dispatch_by_task = dict(state.get("dispatch_attempts_by_task") or {})
+        dispatches_for_task = int(dispatch_by_task.get(tkey, 0))
         if completed_for_task >= max_total_rounds:
             return {
                 "action": "blocked",
@@ -710,6 +730,19 @@ def prepare_review_request(
                     f"for this task: 1 initial + {rcfg.max_fix_rounds} fix rounds)."
                 ),
                 "remaining_rounds": 0,
+                "remaining_dispatch_attempts": max(0, max_total_rounds - dispatches_for_task),
+            }
+        # Bound actual consumed review launches per task including failed/cancelled starts (P5).
+        if dispatches_for_task >= max_total_rounds:
+            return {
+                "action": "blocked",
+                "status": "BLOCKED",
+                "reason": (
+                    f"Review dispatch budget exhausted ({dispatches_for_task}/{max_total_rounds} consumed "
+                    f"launch attempt(s) for this task: 1 initial + {rcfg.max_fix_rounds} fix rounds)."
+                ),
+                "remaining_rounds": max(0, max_total_rounds - completed_for_task),
+                "remaining_dispatch_attempts": 0,
             }
 
         no_progress_by_task = dict(state.get("no_progress_by_task") or {})
@@ -1124,6 +1157,43 @@ def _followup_status_map(followup_list: Sequence[Any]) -> Tuple[Dict[str, str], 
     return fixed_ev, unresolved
 
 
+def _reconcile_finding_resolutions(
+    findings_list: Sequence[Any],
+    followup_list: Sequence[Any],
+    blocking_sevs: set[str],
+    prior_blocking_ids: Sequence[str] = (),
+    persisted_unresolved: Sequence[str] = (),
+) -> Tuple[List[str], List[str], List[str]]:
+    """Compute `(open_blocking_ids, conflicting_or_unresolved_followups, unresolved_prior_ids)` jointly (P2).
+
+    Conflicts between `findings` and `followup_table` always resolve conservatively as unresolved.
+    """
+    fixed_followup_ev, unresolved_followup_set = _followup_status_map(followup_list)
+
+    findings_open: set[str] = set()
+    findings_fixed: set[str] = set()
+    for f in findings_list:
+        if not isinstance(f, dict) or f.get("id") is None:
+            continue
+        fid = str(f.get("id"))
+        st = str(f.get("status", "open")).lower()
+        sev = str(f.get("severity", "")).lower()
+        if st == "fixed":
+            findings_fixed.add(fid)
+        elif sev in blocking_sevs:
+            findings_open.add(fid)
+
+    # Any finding marked fixed in one list while open/regressed/unverified/empty-evidence in the other is UNRESOLVED.
+    conflicting_ids = (findings_fixed & unresolved_followup_set) | (findings_open & set(fixed_followup_ev.keys()))
+    strictly_fixed = (findings_fixed | set(fixed_followup_ev.keys())) - findings_open - unresolved_followup_set - conflicting_ids
+
+    open_blocking_ids = sorted(findings_open | conflicting_ids)
+    unresolved_followups = sorted(unresolved_followup_set | conflicting_ids)
+    all_prior = {str(x) for x in prior_blocking_ids} | {str(x) for x in persisted_unresolved}
+    unresolved_prior = sorted(all_prior - strictly_fixed)
+    return open_blocking_ids, unresolved_followups, unresolved_prior
+
+
 def _derive_status_from_verdict(
     verdict: Dict[str, Any],
     rcfg: ReviewConfig,
@@ -1168,38 +1238,20 @@ def _derive_status_from_verdict(
 
     blocking_sevs = {s.lower() for s in rcfg.blocking_severities}
     findings_list = [f for f in (verdict.get("findings") or []) if isinstance(f, dict)]
-    open_blockers = [
-        f for f in findings_list
-        if str(f.get("severity", "")).lower() in blocking_sevs
-        and str(f.get("status", "open")).lower() != "fixed"
-    ]
-    fixed_in_findings = {
-        str(f.get("id")) for f in findings_list if str(f.get("status", "")).lower() == "fixed"
-    }
-
-    # Reconcile follow-up table against unresolved / prior blocking findings using one shared rule (N5).
     followup_list = [row for row in (verdict.get("followup_table") or []) if isinstance(row, dict)]
-    fixed_followup_ev, unresolved_followup_set = _followup_status_map(followup_list)
-    unresolved_followups = sorted(
-        fid for fid in unresolved_followup_set if fid not in fixed_in_findings
-    )
     persisted_unresolved = [str(x) for x in (verdict.get("unresolved_blocking_ids") or [])]
-    missing_prior_blockers = sorted(
-        {
-            str(pid)
-            for pid in (prior_blocking_ids or ())
-            if str(pid) not in fixed_in_findings and str(pid) not in fixed_followup_ev
-        }
-        | {
-            pid
-            for pid in persisted_unresolved
-            if pid not in fixed_in_findings and pid not in fixed_followup_ev
-        }
+
+    open_blocker_ids, unresolved_followups, missing_prior_blockers = _reconcile_finding_resolutions(
+        findings_list,
+        followup_list,
+        blocking_sevs,
+        prior_blocking_ids=prior_blocking_ids or (),
+        persisted_unresolved=persisted_unresolved,
     )
-    if open_blockers:
+    if open_blocker_ids:
         blockers.append(
-            f"{len(open_blockers)} unresolved blocking finding(s): "
-            + ", ".join(str(f.get("id")) for f in open_blockers[:5])
+            f"{len(open_blocker_ids)} unresolved blocking finding(s): "
+            + ", ".join(open_blocker_ids[:5])
         )
     if unresolved_followups:
         blockers.append(
@@ -1219,7 +1271,7 @@ def _derive_status_from_verdict(
         return "UNREVIEWED", blockers, stale
     if rcfg.read_only and not verdict.get("read_only_enforced", False):
         return "BLOCKED", blockers, stale
-    if open_blockers or unresolved_followups or missing_prior_blockers:
+    if open_blocker_ids or unresolved_followups or missing_prior_blockers:
         return "CHANGES_REQUESTED", blockers, stale
     if reviewer_verdict == "BLOCKED":
         blockers.append("Reviewer returned BLOCKED.")
@@ -1380,8 +1432,7 @@ def record_review_result(
             prior_blocking_ids=prior_blocking_ids,
         )
 
-        # Only fresh, verified, matching-model reviews may update authoritative blockers (N6).
-        fixed_followup_ev, unresolved_followup_set = _followup_status_map(sanitized.get("followup_table") or [])
+        # Only fresh, verified, matching-model reviews may update authoritative blockers (N6/P2).
         is_authoritative = (
             bool(sanitized.get("source_verified", False))
             and not stale
@@ -1391,25 +1442,13 @@ def record_review_result(
         open_by_task = dict(state.get("open_findings_by_task") or {})
         open_records_by_task = dict(state.get("open_finding_records_by_task") or {})
         if is_authoritative:
-            fixed_ids = {
-                str(f.get("id"))
-                for f in (sanitized.get("findings") or [])
-                if isinstance(f, dict) and str(f.get("status", "")).lower() == "fixed"
-            } | set(fixed_followup_ev.keys())
-            open_blocking_ids = sorted(
-                (
-                    {
-                        str(f.get("id"))
-                        for f in (sanitized.get("findings") or [])
-                        if isinstance(f, dict)
-                        and str(f.get("severity", "")).lower() in blocking_sevs
-                        and str(f.get("status", "open")).lower() != "fixed"
-                    }
-                    | unresolved_followup_set
-                    | set(prior_blocking_ids)
-                )
-                - fixed_ids
+            rec_open_ids, rec_unres_fu, rec_unres_prior = _reconcile_finding_resolutions(
+                sanitized.get("findings") or [],
+                sanitized.get("followup_table") or [],
+                blocking_sevs,
+                prior_blocking_ids=prior_blocking_ids,
             )
+            open_blocking_ids = sorted(set(rec_open_ids) | set(rec_unres_fu) | set(rec_unres_prior))
             prior_rec_map: Dict[str, Dict[str, Any]] = {
                 str(k): v
                 for k, v in (open_records_by_task.get(tkey) or {}).items()
@@ -1556,20 +1595,32 @@ def _build_native_review_prompt(project_dir: Path, request: Dict[str, Any]) -> s
     return build_review_prompt(project_dir, request)
 
 
-def _parse_codex_stderr_banner(stderr_text: str) -> Tuple[Optional[str], Optional[str]]:
-    """Parse model/sandbox strictly from a structured `codex exec` stderr session banner (R7/N7).
+def _parse_codex_stderr_banner(stderr_text: str) -> Dict[str, Optional[str]]:
+    """Parse session metadata strictly from a structured `codex exec` stderr banner (R7/N7/P3).
 
     Requires the `OpenAI Codex` banner header line AND at least one session metadata field
     (`workdir`, `provider`, or `session id`) inside the contiguous leading banner block.
-    Bare `model:` / `sandbox:` lines, stdout text, post-separator content, and duplicate
-    conflicting entries all fail closed to `(None, None)`.
+    Returns `model`, `sandbox`, `workdir`, `provider`, and `session_id`; conflicting duplicates
+    yield `None`. Bare `model:` / `sandbox:` lines, stdout, and post-separator text are rejected.
     """
+    empty: Dict[str, Optional[str]] = {
+        "model": None,
+        "sandbox": None,
+        "workdir": None,
+        "provider": None,
+        "session_id": None,
+    }
     if not stderr_text:
-        return None, None
+        return empty
     saw_banner_title = False
     saw_session_meta = False
-    models: set[str] = set()
-    sandboxes: set[str] = set()
+    collected: Dict[str, set[str]] = {
+        "model": set(),
+        "sandbox": set(),
+        "workdir": set(),
+        "provider": set(),
+        "session_id": set(),
+    }
     header_kv_re = re.compile(
         r"^(model|sandbox|provider|workdir|approval|reasoning[a-z ]*|session id):\s*(.+?)\s*$",
         re.IGNORECASE,
@@ -1577,12 +1628,11 @@ def _parse_codex_stderr_banner(stderr_text: str) -> Tuple[Optional[str], Optiona
     for raw_line in stderr_text.splitlines():
         line = raw_line.strip()
         if not line:
-            if saw_banner_title or models or sandboxes:
+            if saw_banner_title or any(collected.values()):
                 break
             continue
         if line.startswith("---") or line.startswith("==="):
-            if saw_banner_title and not (models or sandboxes):
-                # Real codex-cli places a separator right after the title before metadata keys.
+            if saw_banner_title and not any(collected.values()):
                 continue
             break
         if line.lower().startswith("openai codex"):
@@ -1593,17 +1643,27 @@ def _parse_codex_stderr_banner(stderr_text: str) -> Tuple[Optional[str], Optiona
             break
         key = m.group(1).strip().lower()
         val = m.group(2).strip()
-        if key in ("workdir", "provider", "session id") and val:
+        if not val:
+            continue
+        if key == "model":
+            collected["model"].add(val)
+        elif key == "sandbox":
+            collected["sandbox"].add(val.lower())
+        elif key == "workdir":
             saw_session_meta = True
-        elif key == "model" and val:
-            models.add(val)
-        elif key == "sandbox" and val:
-            sandboxes.add(val.lower())
+            collected["workdir"].add(val)
+        elif key == "provider":
+            saw_session_meta = True
+            collected["provider"].add(val)
+        elif key == "session id":
+            saw_session_meta = True
+            collected["session_id"].add(val)
     if not saw_banner_title or not saw_session_meta:
-        return None, None
-    model_obs = next(iter(models)) if len(models) == 1 else None
-    sandbox_obs = next(iter(sandboxes)) if len(sandboxes) == 1 else None
-    return model_obs, sandbox_obs
+        return empty
+    return {
+        k: (next(iter(vals)) if len(vals) == 1 else None)
+        for k, vals in collected.items()
+    }
 
 
 def run_native_codex_review(
@@ -1618,8 +1678,14 @@ def run_native_codex_review(
     rid = str(request["review_id"])
     wt_id = str((request.get("snapshot") or {}).get("worktree_id") or compute_workspace_snapshot(project_dir).worktree_id)
     codex_bin = resolve_codex_binary()
+    claim_token = request.get("dispatch_attempt_token")
     if not codex_bin:
-        _release_pending_if_matches(project_dir, wt_id, rid)
+        _release_pending_if_matches(
+            project_dir,
+            wt_id,
+            rid,
+            expected_token=str(claim_token) if claim_token else None,
+        )
         return {
             "ok": False,
             "status": "BLOCKED",
@@ -1676,6 +1742,10 @@ def run_native_codex_review(
         if claim_token:
             cur_state["consumed_dispatch_tokens"] = sorted(consumed_tokens | {str(claim_token)})
         cur_state["dispatch_attempts_total"] = int(cur_state.get("dispatch_attempts_total") or 0) + 1
+        d_by_task = dict(cur_state.get("dispatch_attempts_by_task") or {})
+        cur_tkey = str(cur_pending.get("task_key") or "default")
+        d_by_task[cur_tkey] = int(d_by_task.get(cur_tkey, 0)) + 1
+        cur_state["dispatch_attempts_by_task"] = d_by_task
         save_review_state(project_dir, cur_state)
         rdir_pre = _review_dir(project_dir, rid)
         if rdir_pre.is_dir():
@@ -1736,21 +1806,38 @@ def run_native_codex_review(
             "reason": "Structured output from `codex exec` was not a JSON object.",
         }
 
-    # Stamp native execution provenance strictly from the leading `codex exec` stderr banner (R7).
-    # Never scan stdout (where tool/model text may appear). Missing or conflicting entries fail closed.
-    # Preserve any mismatched `source_mode` so request-binding checks still reject it.
-    model_obs, sandbox_obs = _parse_codex_stderr_banner(proc.stderr or "")
+    # Stamp native execution provenance strictly from the leading `codex exec` stderr banner (R7/N7/P3).
+    # Verify observed canonical workdir matches requested project directory when present (and fail closed if missing/mismatched).
+    banner = _parse_codex_stderr_banner(proc.stderr or "")
+    model_obs = banner["model"]
+    sandbox_obs = banner["sandbox"]
+    workdir_obs = banner["workdir"]
+    workdir_match = False
+    if workdir_obs:
+        try:
+            workdir_match = os.path.normcase(str(Path(workdir_obs).resolve())) == os.path.normcase(
+                str(project_dir.resolve())
+            )
+        except OSError:
+            workdir_match = False
     payload.setdefault("source_mode", "native")
-    payload["source_verified"] = bool(model_obs is not None and sandbox_obs is not None)
+    payload["source_verified"] = bool(
+        model_obs is not None and sandbox_obs is not None and workdir_match
+    )
     payload["read_only_enforced"] = bool(sandbox_obs == "read-only")
     payload["model_observed"] = model_obs if model_obs else "unobserved"
     transport_evidence = {
         "transport": "native-exec",
         "route": route_label,
         "review_id": rid,
+        "provenance_version": PROVENANCE_VERSION,
         "model_requested": request.get("model_requested"),
         "model_observed": model_obs,
         "sandbox_observed": sandbox_obs,
+        "workdir_observed": workdir_obs,
+        "workdir_match": workdir_match,
+        "provider_observed": banner["provider"],
+        "session_id_observed": banner["session_id"],
         "source_verified": payload["source_verified"],
         "read_only_enforced": payload["read_only_enforced"],
         "source_snapshot": request.get("snapshot"),
