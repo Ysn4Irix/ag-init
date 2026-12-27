@@ -2,6 +2,25 @@
 
 All notable changes to `ag-init` are documented in this file.
 
+## 0.10.3 - 2026-12-27
+
+### Fixed
+- **T3 CLI status aliases, conditional release, and terminal cancelled reconciliation (P1, P4, P6):**
+  - Collected all `status`/`state`/`runStatus`/`run_status` aliases (top-level and nested `thread`) per envelope so contradictory status aliases inside one envelope fail closed while preserving `start` → `show` progression.
+  - Added a non-mutating claim & consumption check at the top of `run_t3_codex_review()` before preflight/binary checks, and made `_release_pending_if_matches()` refuse to release consumed launches or mismatched claim tokens across both T3 and native routes.
+  - Updated `reconcile_t3_review()` so a verified terminal `completed` response for a locally cancelled request releases the reservation and records `cancelled_confirmed` history without accepting the cancelled verdict.
+- **Unified finding resolution, native workdir binding, dispatch attempt budget, and provenance reuse (P2, P3, P5, P7):**
+  - Added `_reconcile_finding_resolutions()` shared by `_derive_status_from_verdict()` and `record_review_result()` so conflicts between `findings` and `followup_table` (e.g. finding marked `fixed` alongside `still_open` follow-up) always resolve conservatively as unresolved.
+  - Updated `_parse_codex_stderr_banner()` to return `workdir`, `provider`, and `session_id`; `run_native_codex_review()` now fails closed unless observed canonical `workdir` matches the requested project directory.
+  - Enforced task-scoped `dispatch_attempts_by_task` against `1 + max_fix_rounds` in `prepare_review_request()` so consumed failed/cancelled launches are bounded across restarts and recovery.
+  - Required `provenance_version >= 2` for `skip_unchanged_code` reuse so downgraded legacy approvals trigger fresh review instead of `skipped_unchanged`.
+- **Nested instruction reference protection (P8):**
+  - Walked the project tree (excluding `.git`, dependency/build dirs, backups, `.ag-review`, and symlinks) to scan all nested `AGENTS.md` and `GEMINI.md` files (resolving relative links against each containing file) before retiring `antislop-ai` skills.
+- Added `tests/test_regression_0102.py` (all 43 independent `0.10.2` offline regression scenarios) and updated fake `codex exec` banners in `test_review_engine.py` and `test_regression_071.py` to emit `-C` `workdir`.
+
+### Notes
+- Verified offline: `109 passed in 326.19s` across `test_regression_0102.py`, `test_review_engine.py`, `test_regression_071.py`, `test_t3_review_adapter.py`, `test_t3code_integration.py`, and `test_acceptance.py` (excluding `test_full_init_update_rollback_dry_run_offline`). Live `t3-cli` / `codex` execution and real `t3 v0.1.17`/`v0.1.18` response contracts remain unprobed live (no paid/live model call launched); native `stderr` banner parsing is best-effort rather than cryptographically attested.
+
 ## 0.10.2 - 2026-12-27
 
 ### Fixed
