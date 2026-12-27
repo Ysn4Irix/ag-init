@@ -2,6 +2,27 @@
 
 All notable changes to `ag-init` are documented in this file.
 
+## 0.10.2 - 2026-12-27
+
+### Fixed
+- **T3 CLI nested identity, terminal state, and reconciliation guards (N1–N3):**
+  - Updated `_extract_host_metadata()` to collect all top-level and nested (`thread`, `config`, `providerConfig`, `metadata`) occurrences so intra-envelope contradictions fail closed.
+  - Required an observed matching `thread_id_observed` and verified terminal `completed` status inside `_finalize_t3_result()` (blocking unfinished `--wait` responses and missing-ID terminal envelopes).
+  - Checked `conflicts` and `thread_id_observed` in `reconcile_t3_review()` before any lifecycle transition so mismatched-thread cancellations can never clear an active pending reservation.
+- **Single-use dispatch claims, authoritative blocker preservation, and provenance v2 (N4–N7):**
+  - Enforced single-consumption dispatch claim tokens (`launch_consumed`, `consumed_dispatch_tokens`) atomically under `worktree_lock` across both `run_t3_codex_review()` and `run_native_codex_review()` so tokens cannot be replayed and cancelled native requests cannot launch.
+  - Unified follow-up resolution in `_followup_status_map()` across `_derive_status_from_verdict()` and `record_review_result()`, rejecting empty evidence or conflicting statuses for a finding ID.
+  - Prevented unverified, stale, or mismatched-model results from clearing authoritative `open_findings_by_task` / `open_finding_records_by_task` or resetting no-progress counters.
+  - Tightened `_parse_codex_stderr_banner()` to require an `OpenAI Codex` banner title and at least one session metadata key (`workdir`, `provider`, `session id`) before accepting `model:` / `sandbox:` entries (rejecting bare two-line stderr output).
+  - Added `PROVENANCE_VERSION = 2` so pre-v2 legacy approvals are downgraded conservatively to `UNREVIEWED` on status derivation.
+- **Complete Antislop retirement edge cases (N9–N10):**
+  - Always scanned `.agents/skills`, `.codex/skills`, and `.gemini/skills` (case-insensitive `antislop*` prefix) regardless of existing package/ownership state, emitting explicit `conflict` (`exit_code == 2`) when untracked legacy skills survive.
+  - Seeded root/runtime instruction files (`AGENTS.md` outside the managed `<!-- antislop:start/end -->` block, `GEMINI.md`, `.agents/agents/*.md`, `.agents/rules/*.md`, `.agents/workflows/*.md`, `.codex/rules/*.md`) in retirement reference protection so user-authored links are never silently broken.
+- Added `tests/test_regression_0101.py` (all 34 independent `0.10.1` offline regression scenarios) and updated `test_review_engine.py`, `test_regression_071.py`, `test_acceptance.py` (case 4 for N9), and `test_runtime_compatibility.py` (renamed custom local skill from `antislop-pixel` to `team-pixel`).
+
+### Notes
+- Verified offline: `104 passed in 323.03s` across `test_regression_0101.py`, `test_review_engine.py`, `test_regression_071.py`, `test_t3_review_adapter.py`, `test_t3code_integration.py`, `test_runtime_compatibility.py`, and `test_acceptance.py` (excluding `test_full_init_update_rollback_dry_run_offline`). Live `t3-cli` / `codex` execution and real `t3 v0.1.17`/`v0.1.18` response shapes remain unprobed live (no paid/live model call launched). Native `stderr` banner parsing is best-effort rather than cryptographically signed.
+
 ## 0.10.1 - 2026-12-27
 
 ### Fixed

@@ -10,7 +10,7 @@ CLI to install, update, validate, migrate, and restore project-local AI tooling 
 
 `ag-init` keeps upstream AG Kit and Impeccable (`pbakaus/impeccable`) independently updatable inside one shared `.agents/skills/` tree, with optional T3 Code project actions and an offline-safe independent code review engine.
 
-Current version: `0.10.1` · Python `>= 3.10` · License: MIT
+Current version: `0.10.2` · Python `>= 3.10` · License: MIT
 
 ## Why `ag-init`
 
