@@ -2,6 +2,31 @@
 
 All notable changes to `ag-init` are documented in this file.
 
+## 0.10.1 - 2026-12-27
+
+### Fixed
+- **T3 CLI isolation, provenance, and read-only enforcement (R1–R3, R9–R11):**
+  - Required verified observed reviewer worktree matching `head_commit` and `base_ref`, clean state, and distinct identity from source checkout (and blocked writable launches lacking `--worktree` isolation before spawn).
+  - Cross-checked all T3 host envelopes (`start`, `show`, `configure`) for consistent `thread_id`, `provider`, `model`, `reasoning_effort`, `sandbox`, `readOnlyEnforced`, `worktree`, and structured `output` (preserving normal `status` progression `show > start > configure`).
+  - Distinguished `has_read_only_flag` (`--read-only`) vs `has_sandbox_flag` (`--sandbox`) and passed the actual enforced switch on launch (blocking if ambiguous); removed bare `"idle"` from completed states.
+  - Updated `CODEX_REVIEW.md` to separate isolated-worktree (`t3-cli`) scope rules from shared-checkout identity checks.
+  - Replaced `subprocess.run(capture_output=True)` in `_run_bounded()` with continuously draining memory-bounded pipe threads and enforced one monotonic deadline across polling and `configure` queries.
+- **Shared review lifecycle, check evidence, findings, and binding (R4–R8):**
+  - Retained `cancelled_local` external reservations until reconciled or explicitly cleared with `ag-init review cancel --confirm-remote-stopped`; preserved ambiguous start failures without a thread ID as `unknown_remote`; verified claim token and cancellation state immediately before spawn; added `dispatch_attempts_total` and `claim_for_dispatch=True` in `handle_antigravity_stop_hook()`.
+  - Added generation-tracked `check_results_meta` and `checks_from_request=True` so older pending `checks_passed` values never overwrite newer failed checks.
+  - Persisted `prior_blocking_ids`, `unresolved_blocking_ids`, and `open_finding_records_by_task` across `record`, `derive_review_status`, `ci`, and subsequent requests so omitted prior blockers cannot be dropped.
+  - Restricted native `codex exec` banner parsing to leading `stderr` session headers (`_parse_codex_stderr_banner()`, never scanning `stdout` or post-separator text, rejecting duplicate conflicting values).
+  - Strictly bound `fingerprint`, `repo_root`, and `worktree_id` in `record_review_result()` against the pending snapshot.
+- **Complete Antislop AI retirement and Impeccable replacement (R13–R16):**
+  - Normalized and removed stale `antislop-ai` entries/aliases from `enabled_integrations` and `pinned_packages` before registry dependency resolution during full updates, and returned a clear retirement error for explicit install requests.
+  - Archived user-modified retired `antislop-ai` files verbatim under `.ag-init-backups/retired-antislop/` (outside all active skill-discovery roots) before removing them, and emitted explicit `conflict` entries (exit `2`) when retained references, scan errors, or untracked `antislop*` skills survive.
+  - Removed retired executable helpers (`get_bundled_skills_dir`, `generate_antislop_pointer`, `update_antislop_pointer`, `extract_skills_from_tarball`, `copy_bundled_skills`, `download_and_extract_npm_skills`, `run_antislop`, `stage_antislop`) from `src/ag_init/runner.py` and isolated historical test seeding inside `tests/legacy_antislop_helpers.py`.
+  - Updated `migrate.py` to retain historical hash ownership strictly for safe retirement via `update`/`packages remove` without re-registering `antislop-ai` as an active package in `state.packages`.
+- Added `tests/test_regression_0100.py` (all 23 independent `0.10.0` offline regression tests).
+
+### Notes
+- Verified offline: `tests/test_regression_0100.py` (`23 passed`), `test_review_engine.py`, `test_t3_review_adapter.py`, `test_t3code_integration.py`, `test_regression_071.py`, `test_runner.py`, `test_runtime_compatibility.py`, `test_review_fixes.py`, `test_regression_061..069.py` (with `063` and `065` re-run green after the `migrate.py` refinement). Live `t3-cli` execution and live `t3 v0.1.17`/`v0.1.18` response shapes were not live-probed (no paid/live model call launched).
+
 ## 0.10.0 - 2026-12-27
 
 ### Added
